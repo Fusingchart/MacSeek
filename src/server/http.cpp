@@ -1,15 +1,20 @@
 #include "server/http.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <system_error>
 
 #include "model/ds41.hpp"
 #include "model/vision.hpp"
@@ -50,20 +55,109 @@ Finish EchoBackend::generate(const std::vector<int32_t>& prompt, const GenParams
 // HTTP plumbing
 // ---------------------------------------------------------------------------------------------------------------
 
-bool send_all(int fd, const void* p, size_t n) {
-  const char* c = (const char*)p;
-  while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
-    if (k < 0) {
-      if (errno == EINTR) continue;
-      return false;
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+int send_flags(bool nonblock) {
+  int flags = 0;
+#ifdef MSG_NOSIGNAL
+  flags |= MSG_NOSIGNAL;
+#endif
+  if (nonblock) flags |= MSG_DONTWAIT;
+  return flags;
+}
+
+int remaining_ms(SteadyClock::time_point deadline) {
+  auto now = SteadyClock::now();
+  if (now >= deadline) return 0;
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+  if (ms <= 0) return 1;
+  return ms > 2147483647LL ? 2147483647 : (int)ms;
+}
+
+bool set_sock_timeout(int fd, int opt, int ms) {
+  if (ms <= 0) return true;
+  struct timeval tv{};
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  return ::setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0;
+}
+
+bool recv_chunk(int fd, std::string& buf, bool has_deadline, SteadyClock::time_point deadline, bool* timed_out) {
+  *timed_out = false;
+  char tmp[65536];
+  while (true) {
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, has_deadline ? MSG_DONTWAIT : 0);
+    if (k > 0) {
+      buf.append(tmp, (size_t)k);
+      return true;
     }
-    c += k;
-    n -= (size_t)k;
+    if (k == 0) return false;
+    if (errno == EINTR) continue;
+    if (has_deadline && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int rem = remaining_ms(deadline);
+      if (rem <= 0) {
+        *timed_out = true;
+        return false;
+      }
+      struct pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      int rc = ::poll(&pfd, 1, rem);
+      if (rc == 0) {
+        *timed_out = true;
+        return false;
+      }
+      if (rc < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (pfd.revents & POLLNVAL) return false;
+      continue;
+    }
+    return false;
+  }
+}
+
+}  // namespace
+
+bool send_all(int fd, const void* p, size_t n, int timeout_ms) {
+  const char* c = (const char*)p;
+  const bool has_deadline = timeout_ms >= 0;
+  const auto deadline = has_deadline ? SteadyClock::now() + std::chrono::milliseconds(timeout_ms) : SteadyClock::time_point{};
+  const int flags = send_flags(has_deadline);
+  while (n) {
+    ssize_t k = ::send(fd, c, n, flags);
+    if (k > 0) {
+      c += k;
+      n -= (size_t)k;
+      continue;
+    }
+    if (k == 0) return false;
+    if (errno == EINTR) continue;
+    if (has_deadline && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int rem = remaining_ms(deadline);
+      if (rem <= 0) return false;
+      struct pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      int rc = ::poll(&pfd, 1, rem);
+      if (rc == 0) return false;
+      if (rc < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+      continue;
+    }
+    return false;
   }
   return true;
 }
-static bool send_str(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
+static bool send_str(int fd, const std::string& s, int timeout_ms = -1) {
+  return send_all(fd, s.data(), s.size(), timeout_ms);
+}
 
 static std::string lower(std::string s) {
   for (char& c : s) c = (char)tolower((unsigned char)c);
@@ -74,26 +168,42 @@ static std::string trim(const std::string& s) {
   return a == std::string::npos ? "" : s.substr(a, b - a + 1);
 }
 
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err) {
-  auto fill = [&]() {
-    char tmp[65536];
-    ssize_t k;
-    do { k = ::recv(fd, tmp, sizeof tmp, 0); } while (k < 0 && errno == EINTR);
-    if (k <= 0) return false;
-    buf.append(tmp, (size_t)k);
-    return true;
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  ReadTimeouts timeouts, ReadError* err_kind) {
+  auto set_err = [&](ReadError kind, const std::string& msg) {
+    if (err_kind) *err_kind = kind;
+    if (err) *err = msg;
+    return false;
   };
+  if (err_kind) *err_kind = ReadError::None;
+
+  if (buf.empty() && timeouts.idle_ms >= 0) {
+    bool timed_out = false;
+    auto idle_deadline = SteadyClock::now() + std::chrono::milliseconds(timeouts.idle_ms);
+    if (!recv_chunk(fd, buf, true, idle_deadline, &timed_out)) {
+      return set_err(timed_out ? ReadError::IdleTimeout : ReadError::Closed, "");
+    }
+  }
+
+  const bool has_hdr_deadline = timeouts.header_ms >= 0;
+  const auto hdr_deadline =
+      has_hdr_deadline ? SteadyClock::now() + std::chrono::milliseconds(timeouts.header_ms) : SteadyClock::time_point{};
   size_t hdr_end;
   while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-    if (buf.size() > (1u << 20)) { if (err) *err = "header too large"; return false; }
-    if (!fill()) { if (err) *err = buf.empty() ? "" : "connection closed in headers"; return false; }
+    if (buf.size() > (1u << 20)) return set_err(ReadError::TooLarge, "header too large");
+    bool timed_out = false;
+    if (!recv_chunk(fd, buf, has_hdr_deadline, hdr_deadline, &timed_out)) {
+      if (timed_out) return set_err(ReadError::Timeout, "request header timeout");
+      return set_err(buf.empty() ? ReadError::Closed : ReadError::BadRequest,
+                     buf.empty() ? "" : "connection closed in headers");
+    }
   }
   std::string head = buf.substr(0, hdr_end);
   size_t le = head.find("\r\n");
   std::string line = head.substr(0, le);
   rq = HttpRequest();
   size_t a = line.find(' '), b = line.rfind(' ');
-  if (a == std::string::npos || b == a) { if (err) *err = "bad request line"; return false; }
+  if (a == std::string::npos || b == a) return set_err(ReadError::BadRequest, "bad request line");
   rq.method = line.substr(0, a);
   std::string target = line.substr(a + 1, b - a - 1);
   rq.version = line.substr(b + 1);
@@ -110,16 +220,23 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
     pos = e + 2;
   }
   if (lower(rq.header("transfer-encoding")).find("chunked") != std::string::npos) {
-    if (err) *err = "chunked request bodies not supported";
-    return false;
+    return set_err(ReadError::BadRequest, "chunked request bodies not supported");
   }
   size_t clen = 0;
   std::string cl = rq.header("content-length");
   if (!cl.empty()) clen = (size_t)strtoull(cl.c_str(), nullptr, 10);
-  if (clen > max_body) { if (err) *err = "body too large"; return false; }
+  if (clen > max_body) return set_err(ReadError::TooLarge, "body too large");
   size_t body_start = hdr_end + 4;
-  while (buf.size() < body_start + clen)
-    if (!fill()) { if (err) *err = "connection closed in body"; return false; }
+  const bool has_body_deadline = timeouts.body_ms >= 0;
+  const auto body_deadline =
+      has_body_deadline ? SteadyClock::now() + std::chrono::milliseconds(timeouts.body_ms) : SteadyClock::time_point{};
+  while (buf.size() < body_start + clen) {
+    bool timed_out = false;
+    if (!recv_chunk(fd, buf, has_body_deadline, body_deadline, &timed_out)) {
+      if (timed_out) return set_err(ReadError::Timeout, "request body timeout");
+      return set_err(ReadError::BadRequest, "connection closed in body");
+    }
+  }
   rq.body = buf.substr(body_start, clen);
   buf.erase(0, body_start + clen);
   return true;
@@ -132,21 +249,23 @@ static const char* status_text(int code) {
     case 400: return "Bad Request";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
     case 413: return "Payload Too Large";
     case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
     default: return "Error";
   }
 }
 
 static bool send_response(int fd, int code, const std::string& body, bool keep_alive,
-                          const char* ctype = "application/json") {
+                          const char* ctype = "application/json", int timeout_ms = -1) {
   std::string h = "HTTP/1.1 " + std::to_string(code) + " " + status_text(code) + "\r\n";
   h += std::string("Content-Type: ") + ctype + "\r\n";
   h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   h += "Access-Control-Allow-Origin: *\r\n";
   h += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   h += "\r\n";
-  return send_str(fd, h) && send_str(fd, body);
+  return send_str(fd, h, timeout_ms) && send_str(fd, body, timeout_ms);
 }
 
 static std::string error_json(const std::string& msg, const char* type = "invalid_request_error") {
@@ -160,26 +279,27 @@ static std::string error_json(const std::string& msg, const char* type = "invali
 // SSE over chunked transfer encoding
 struct SseWriter {
   int fd;
+  int timeout_ms = -1;
   bool ok = true;
   bool begin(bool keep_alive) {
     std::string h =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\nTransfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    return ok = send_str(fd, h);
+    return ok = send_str(fd, h, timeout_ms);
   }
   bool chunk(const std::string& data) {
     if (!ok) return false;
     char len[32];
     snprintf(len, sizeof len, "%zx\r\n", data.size());
-    ok = send_str(fd, std::string(len) + data + "\r\n");
+    ok = send_str(fd, std::string(len) + data + "\r\n", timeout_ms);
     return ok;
   }
   bool event(const std::string& json) { return chunk("data: " + json + "\n\n"); }
   bool end() {
     if (!ok) return false;
     chunk("data: [DONE]\n\n");
-    ok = ok && send_str(fd, "0\r\n\r\n");
+    ok = ok && send_str(fd, "0\r\n\r\n", timeout_ms);
     return ok;
   }
 };
@@ -190,14 +310,37 @@ struct SseWriter {
 
 Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t), be_(b), cfg_(std::move(cfg)) {
   if (cfg_.model_name.empty()) cfg_.model_name = be_.model_id();
+  max_conns_ = std::max(1, cfg_.max_connections);
 }
-Server::~Server() { stop(); }
+Server::~Server() {
+  stop();
+  if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
+  if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
+}
 
 bool Server::start(std::string* err) {
+  if (wake_pipe_[0] < 0) {
+    if (::pipe(wake_pipe_) != 0) {
+      if (err) *err = std::string("pipe() failed: ") + strerror(errno);
+      return false;
+    }
+    fcntl(wake_pipe_[0], F_SETFL, O_NONBLOCK);
+    fcntl(wake_pipe_[1], F_SETFL, O_NONBLOCK);
+    fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+    fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
+  } else {
+    char drain[64];
+    while (::read(wake_pipe_[0], drain, sizeof drain) > 0) {}
+  }
+
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd_ < 0) { if (err) *err = "socket() failed"; return false; }
   int one = 1;
   setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  int lflags = fcntl(listen_fd_, F_GETFL, 0);
+  if (lflags >= 0) fcntl(listen_fd_, F_SETFL, lflags | O_NONBLOCK);
+  fcntl(listen_fd_, F_SETFD, FD_CLOEXEC);
+
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons((uint16_t)cfg_.port);
@@ -208,7 +351,7 @@ bool Server::start(std::string* err) {
     listen_fd_ = -1;
     return false;
   }
-  if (::listen(listen_fd_, 64) != 0) {
+  if (::listen(listen_fd_, std::max(64, max_conns_)) != 0) {
     if (err) *err = "listen() failed";
     ::close(listen_fd_);
     listen_fd_ = -1;
@@ -218,56 +361,205 @@ bool Server::start(std::string* err) {
   getsockname(listen_fd_, (sockaddr*)&addr, &len);
   port_ = ntohs(addr.sin_port);
   stopping_ = false;
-  accept_thr_ = std::thread([this] { accept_loop(); });
+
+  const int n_workers = std::max(1, std::min(cfg_.worker_threads, max_conns_));
+  try {
+    workers_.reserve((size_t)n_workers);
+    for (int i = 0; i < n_workers; i++) {
+      workers_.emplace_back([this] { worker_loop(); });
+    }
+    accept_thr_ = std::thread([this] { accept_loop(); });
+  } catch (const std::system_error& e) {
+    if (err) *err = std::string("failed to start server thread: ") + e.what();
+    stop();
+    return false;
+  }
   return true;
 }
 
 void Server::stop() {
   std::lock_guard<std::mutex> lk(stop_mu_);
-  if (listen_fd_ < 0 && !accept_thr_.joinable()) return;
-  stopping_ = true;
+  if (listen_fd_ < 0 && !accept_thr_.joinable() && workers_.empty()) {
+    stopping_ = true;
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> plk(pool_mu_);
+    stopping_ = true;
+    for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+  }
+  pool_cv_.notify_all();
+  if (wake_pipe_[1] >= 0) {
+    char b = 1;
+    ssize_t ignored = ::write(wake_pipe_[1], &b, 1);
+    (void)ignored;
+  }
+  if (accept_thr_.joinable()) accept_thr_.join();
   if (listen_fd_ >= 0) {
     ::shutdown(listen_fd_, SHUT_RDWR);
     ::close(listen_fd_);
     listen_fd_ = -1;
   }
-  if (accept_thr_.joinable()) accept_thr_.join();
-  for (int i = 0; i < 500 && active_.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  for (auto& w : workers_) {
+    if (w.joinable()) w.join();
+  }
+  workers_.clear();
+  {
+    std::lock_guard<std::mutex> plk(pool_mu_);
+    while (!pending_fds_.empty()) {
+      int fd = pending_fds_.front();
+      pending_fds_.pop_front();
+      active_fds_.erase(fd);
+      active_--;
+      ::close(fd);
+    }
+  }
 }
 
 void Server::wait() {
-  while (!stopping_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  wait(nullptr, -1);
+}
+
+void Server::wait(const volatile sig_atomic_t* stop_flag, int wake_fd) {
+  while (!stopping_.load(std::memory_order_acquire)) {
+    if (stop_flag && *stop_flag != 0) break;
+    struct pollfd pfds[2]{};
+    nfds_t nfds = 0;
+    if (wake_pipe_[0] >= 0) {
+      pfds[nfds].fd = wake_pipe_[0];
+      pfds[nfds].events = POLLIN;
+      nfds++;
+    }
+    if (wake_fd >= 0) {
+      pfds[nfds].fd = wake_fd;
+      pfds[nfds].events = POLLIN;
+      nfds++;
+    }
+    if (nfds == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
+    }
+    int rc = ::poll(pfds, nfds, 100);
+    if (rc < 0 && errno != EINTR) break;
+    if (wake_fd >= 0) {
+      for (nfds_t i = 0; i < nfds; i++) {
+        if (pfds[i].fd == wake_fd && (pfds[i].revents & POLLIN)) {
+          char drain[64];
+          while (::read(wake_fd, drain, sizeof drain) > 0) {}
+        }
+      }
+    }
+  }
+}
+
+void Server::close_client_fd(int fd) {
+  {
+    std::lock_guard<std::mutex> plk(pool_mu_);
+    active_fds_.erase(fd);
+    active_--;
+  }
+  ::close(fd);
+}
+
+void Server::worker_loop() {
+  while (true) {
+    int fd = -1;
+    {
+      std::unique_lock<std::mutex> lk(pool_mu_);
+      pool_cv_.wait(lk, [&] { return stopping_.load(std::memory_order_relaxed) || !pending_fds_.empty(); });
+      if (stopping_.load(std::memory_order_relaxed)) return;
+      fd = pending_fds_.front();
+      pending_fds_.pop_front();
+    }
+    serve_conn(fd);
+    close_client_fd(fd);
+  }
 }
 
 void Server::accept_loop() {
-  while (!stopping_) {
-    int fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (fd < 0) {
-      if (stopping_) break;
-      if (errno == EINTR || errno == ECONNABORTED) continue;
+  while (!stopping_.load(std::memory_order_relaxed)) {
+    struct pollfd pfds[2]{};
+    pfds[0].fd = listen_fd_;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = wake_pipe_[0];
+    pfds[1].events = POLLIN;
+    int rc = ::poll(pfds, 2, -1);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
       break;
     }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    active_++;
-    std::thread([this, fd] {
-      serve_conn(fd);
-      ::close(fd);
-      active_--;
-    }).detach();
+    if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
+    if (!(pfds[0].revents & POLLIN)) continue;
+
+    while (!stopping_.load(std::memory_order_relaxed)) {
+      int fd = ::accept(listen_fd_, nullptr, nullptr);
+      if (fd < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        if (errno == EINTR || errno == ECONNABORTED) continue;
+        return;
+      }
+      int cflags = fcntl(fd, F_GETFL, 0);
+      if (cflags >= 0 && (cflags & O_NONBLOCK)) fcntl(fd, F_SETFL, cflags & ~O_NONBLOCK);
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
+      int one = 1;
+#ifdef SO_NOSIGPIPE
+      setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      int rcv_to = std::max({cfg_.header_timeout_ms, cfg_.body_timeout_ms, cfg_.keep_alive_timeout_ms});
+      int snd_to = std::max({cfg_.write_timeout_ms, cfg_.sse_write_timeout_ms});
+      if (rcv_to > 0) set_sock_timeout(fd, SO_RCVTIMEO, std::max(rcv_to, 1000));
+      if (snd_to > 0) set_sock_timeout(fd, SO_SNDTIMEO, std::max(snd_to, 1000));
+
+      bool accepted = false;
+      {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        if (!stopping_.load(std::memory_order_relaxed) && (int)active_fds_.size() < max_conns_) {
+          active_fds_.insert(fd);
+          pending_fds_.push_back(fd);
+          active_++;
+          accepted = true;
+        }
+      }
+      if (accepted) {
+        pool_cv_.notify_one();
+      } else {
+        if (!stopping_.load(std::memory_order_relaxed)) {
+          int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
+          send_response(fd, 503, error_json("server busy: max connections reached", "server_error"),
+                        false, "application/json", reject_to);
+        }
+        ::close(fd);
+      }
+    }
   }
 }
 
 void Server::serve_conn(int fd) {
   std::string buf;
-  while (!stopping_) {
+  bool first_req = true;
+  while (!stopping_.load(std::memory_order_relaxed)) {
     HttpRequest rq;
     std::string err;
-    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err)) {
-      if (!err.empty()) send_response(fd, err == "body too large" ? 413 : 400, error_json(err), false);
+    ReadError err_kind = ReadError::None;
+    ReadTimeouts rt;
+    rt.idle_ms = first_req ? -1 : cfg_.keep_alive_timeout_ms;
+    rt.header_ms = cfg_.header_timeout_ms;
+    rt.body_ms = cfg_.body_timeout_ms;
+    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err, rt, &err_kind)) {
+      if (stopping_.load(std::memory_order_relaxed) || err_kind == ReadError::Closed ||
+          err_kind == ReadError::IdleTimeout) {
+        return;
+      }
+      int code = 400;
+      if (err_kind == ReadError::Timeout) code = 408;
+      else if (err_kind == ReadError::TooLarge) code = 413;
+      if (!err.empty()) {
+        send_response(fd, code, error_json(err), false, "application/json", cfg_.write_timeout_ms);
+      }
       return;
     }
+    first_req = false;
     std::string conn = lower(rq.header("connection"));
     bool keep_alive = rq.version == "HTTP/1.1" ? conn != "close" : conn == "keep-alive";
     if (!handle(fd, rq, keep_alive) || !keep_alive) return;
@@ -275,25 +567,28 @@ void Server::serve_conn(int fd) {
 }
 
 bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
+  const int wto = cfg_.write_timeout_ms;
   if (rq.method == "OPTIONS") {
     std::string h =
         "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, "
         "OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\n\r\n";
-    return send_str(fd, h);
+    return send_str(fd, h, wto);
   }
-  if (rq.path == "/health" || rq.path == "/v1/health") return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive);
+  if (rq.path == "/health" || rq.path == "/v1/health")
+    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, "application/json", wto);
   if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
     std::string html;
     if (!cfg_.ui_path.empty()) {
       FILE* f = fopen(cfg_.ui_path.c_str(), "rb");
       if (f) { char b[65536]; size_t k; while ((k = fread(b, 1, sizeof b, f)) > 0) html.append(b, k); fclose(f); }
     }
-    if (html.empty()) return send_response(fd, 404, error_json("no UI file (serve --ui PATH)"), keep_alive);
+    if (html.empty()) return send_response(fd, 404, error_json("no UI file (serve --ui PATH)"), keep_alive, "application/json", wto);
     std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
                     std::to_string(html.size()) + (keep_alive ? "\r\nConnection: keep-alive" : "\r\nConnection: close") + "\r\n\r\n";
-    return send_str(fd, h) && send_str(fd, html);
+    return send_str(fd, h, wto) && send_str(fd, html, wto);
   }
-  if (rq.path == "/v1/stats" || rq.path == "/stats") return send_response(fd, 200, be_.status_json(), keep_alive);
+  if (rq.path == "/v1/stats" || rq.path == "/stats")
+    return send_response(fd, 200, be_.status_json(), keep_alive, "application/json", wto);
   if (rq.path == "/props" || rq.path == "/v1/props") {
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
@@ -306,10 +601,10 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
                           "tools", "tool_choice", "response_format"})
       sp.push_back(Value(k));
     r.set("supported_params", std::move(sp));
-    return send_response(fd, 200, r.dump(), keep_alive);
+    return send_response(fd, 200, r.dump(), keep_alive, "application/json", wto);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
-    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive);
+    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive, "application/json", wto);
     Value m = Value::object();
     m.set("id", Value(cfg_.model_name));
     m.set("object", Value("model"));
@@ -320,17 +615,17 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     Value r = Value::object();
     r.set("object", Value("list"));
     r.set("data", std::move(data));
-    return send_response(fd, 200, r.dump(), keep_alive);
+    return send_response(fd, 200, r.dump(), keep_alive, "application/json", wto);
   }
   if (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
+    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, "application/json", wto);
     return handle_chat(fd, rq, keep_alive);
   }
   if (rq.path == "/v1/completions" || rq.path == "/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
+    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, "application/json", wto);
     return handle_completion(fd, rq, keep_alive);
   }
-  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive);
+  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, "application/json", wto);
 }
 
 namespace {
@@ -453,15 +748,16 @@ struct TextStream {
 }  // namespace
 
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
+  const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
   if (!json::parse(rq.body, body, &err) || !body.is_object())
-    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
+    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, "application/json", wto);
   chat::Options opt;
   std::string prompt;
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
-    return send_response(fd, 400, error_json(err), keep_alive);
+    return send_response(fd, 400, error_json(err), keep_alive, "application/json", wto);
   const bool thinking = opt.thinking_mode == "thinking";
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
@@ -470,7 +766,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     int status = 400;
     if (!be_.prepare_images(image_blocks, raw_ids, ids, gp.images, &err, &status)) {
       const int code = (status >= 400 && status < 500) ? status : 400;
-      return send_response(fd, code, error_json(err), keep_alive);
+      return send_response(fd, code, error_json(err), keep_alive, "application/json", wto);
     }
   } else {
     ids = std::move(raw_ids);
@@ -489,7 +785,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   int phase = thinking ? 0 : 1;
   size_t content_start = 0;  // byte offset in ts.text where content begins
   int n_gen = 0;
-  SseWriter sse{fd};
+  SseWriter sse{fd, cfg_.sse_write_timeout_ms};
   auto chunk_json = [&](const Value& delta, const Value& finish) {
     Value ch = Value::object();
     ch.set("id", Value(id));
@@ -540,13 +836,14 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
-    sse.event(chunk_json(d, Value()));
+    if (!sse.event(chunk_json(d, Value()))) return false;
   }
 
   Finish fin;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
+      if (stopping_.load(std::memory_order_relaxed)) return false;
       if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
       n_gen++;
       if (thinking && phase == 0 && tok == think_end_id) {
@@ -564,6 +861,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
   }
+  if (stream && !sse.ok) return false;
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
 
@@ -658,14 +956,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("choices", std::move(choices));
   r.set("usage", std::move(u));
   r.set("timings", timings_json(be_.last_stats()));
-  return send_response(fd, 200, r.dump(), keep_alive);
+  return send_response(fd, 200, r.dump(), keep_alive, "application/json", wto);
 }
 
 bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
+  const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
   if (!json::parse(rq.body, body, &err) || !body.is_object())
-    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
+    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, "application/json", wto);
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
   if (pr.is_string()) {
@@ -675,7 +974,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
-    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
+    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive, "application/json", wto);
   }
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
   const bool stream = body["stream"].as_bool(false);
@@ -683,7 +982,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, parse_stop(body));
   int n_gen = 0;
-  SseWriter sse{fd};
+  SseWriter sse{fd, cfg_.sse_write_timeout_ms};
   auto chunk_json = [&](const std::string& text, const Value& finish) {
     Value c = Value::object();
     c.set("index", Value(0));
@@ -712,6 +1011,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
+      if (stopping_.load(std::memory_order_relaxed)) return false;
       if (tok_.is_eog(tok)) return true;
       n_gen++;
       bool go = ts.push(tok);
@@ -722,6 +1022,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
   }
+  if (stream && !sse.ok) return false;
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
   if (stream) {
@@ -736,7 +1037,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   u.set("total_tokens", Value((long long)ids.size() + n_gen));
   r.set("usage", std::move(u));
   r.set("timings", timings_json(be_.last_stats()));
-  return send_response(fd, 200, r.dump(), keep_alive);
+  return send_response(fd, 200, r.dump(), keep_alive, "application/json", wto);
 }
 
 bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
