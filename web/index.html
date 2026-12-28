@@ -4,14 +4,40 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MACSEEK</title>
+<script>
+try {
+  const p = JSON.parse(localStorage.getItem("macseek.prefs") || "{}");
+  if (p && (p.theme === "light" || p.theme === "dark")) document.documentElement.setAttribute("data-theme", p.theme);
+} catch {}
+</script>
 <style>
 :root {
+  color-scheme: light dark;
   --ink: #000;
   --paper: #fff;
   --mute: #6b6b6b;
+  --code-bg: #ececec;
   --rule: 2px solid var(--ink);
   --hair: 1px solid var(--ink);
   --mono: "Berkeley Mono", "JetBrains Mono", "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #fff;
+    --paper: #000;
+    --mute: #9a9a9a;
+    --code-bg: #1c1c1c;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #fff;
+  --paper: #000;
+  --mute: #9a9a9a;
+  --code-bg: #1c1c1c;
 }
 * { box-sizing: border-box; border-radius: 0 !important; }
 html, body { height: 100%; margin: 0; }
@@ -20,6 +46,8 @@ body {
   display: grid; grid-template-rows: auto 1fr; overflow: hidden;
 }
 button, input, textarea, select { font: inherit; color: inherit; }
+:focus:not(:focus-visible) { outline: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 ::selection { background: var(--ink); color: var(--paper); }
 
 /* ---------- top bar ---------- */
@@ -27,20 +55,21 @@ header {
   display: grid; grid-template-columns: auto 1fr auto; align-items: stretch; border-bottom: var(--rule);
   text-transform: uppercase; letter-spacing: .08em; font-size: 12px;
 }
-header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; }
-header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; }
-header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; }
+header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
+header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
+header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
 header .status > span:first-child { border-left: none; }
+header .status > #model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-pressed="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover, header .acts button[aria-expanded="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover:focus-visible, header .acts button[aria-expanded="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
 @keyframes blink { 50% { background: transparent; } }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
 
 /* ---------- layout ---------- */
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
@@ -59,24 +88,29 @@ main.nosettings .chat { border-right: none; }
 .msg .who .n { font-size: 22px; font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
-.msg .tools { display: flex; gap: 0; margin-top: 12px; }
-.msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
+.msg .tools { display: flex; flex-wrap: wrap; gap: 0; margin-top: 12px; }
+.msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: 28px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
 .msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:focus-visible { position: relative; z-index: 1; }
+.msg .tools button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
 details.think { border: var(--hair); margin: 0 0 12px; }
 details.think summary { cursor: pointer; padding: 4px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
-  list-style: none; display: flex; justify-content: space-between; }
+  list-style: none; display: flex; justify-content: space-between; align-items: center; }
 details.think summary::-webkit-details-marker { display: none; }
 details.think summary::after { content: "+"; font-weight: 700; }
 details.think[open] summary::after { content: "−"; }
 details.think[open] summary { border-bottom: var(--hair); background: var(--ink); color: var(--paper); }
+details.think summary:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+details.think[open] summary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-wrap; font-size: 13px; max-height: 360px; overflow-y: auto; }
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
 .cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
+@media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
 .err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
 
 /* markdown */
@@ -85,29 +119,36 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
 .body li > ul, .body li > ol { margin-bottom: 0; }
-.body code { background: #ececec; padding: 0 3px; font-size: 13px; }
-.body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
-.body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
-  padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
+.body code { background: var(--code-bg); padding: 0 3px; font-size: 13px; }
+.body pre { border: var(--hair); margin: 0 0 .8em; }
+.body pre .lang { display: block; background: var(--ink); color: var(--paper); font-size: 10px; line-height: 1.4;
+  padding: 2px 10px; text-transform: uppercase; letter-spacing: .1em; border-bottom: var(--hair); }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
-.body .table-wrap { overflow-x: auto; margin: 0 0 .8em; }
+.body .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 .8em; }
+.body .table-wrap:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .body table { border-collapse: collapse; margin: 0; overflow-wrap: normal; }
-.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; }
+.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; overflow-wrap: normal; word-break: normal; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
+.body a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* ---------- composer ---------- */
 form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(--rule); }
-#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; outline: none; background: var(--paper); }
+#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; background: var(--paper); }
+#input:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; }
 #send { border: none; border-left: var(--rule); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 120px; }
 #send:hover { background: var(--paper); color: var(--ink); }
+#send:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+#send:hover:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #send.stop { background: var(--paper); color: var(--ink); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
+#send.stop:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+#send.stop:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
-  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -119,24 +160,45 @@ aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field label { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
   display: flex; flex-direction: column; justify-content: center; }
 .field label small { text-transform: none; letter-spacing: 0; color: var(--mute); font-size: 10px; }
-.field input { border: none; padding: 6px 10px; width: 100%; text-align: right; outline: none; font-variant-numeric: tabular-nums; background: var(--paper); }
+.field input { border: none; padding: 6px 10px; width: 100%; text-align: right; font-variant-numeric: tabular-nums; background: var(--paper); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
-textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; }
+.field input:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; background: var(--paper); }
+textarea.box:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: 11px;
   text-transform: uppercase; letter-spacing: .1em; }
 .seg button:last-child { border-right: none; }
-.seg button:hover { outline: 2px solid var(--ink); outline-offset: -4px; }
+.seg button:hover, .seg button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.seg button[aria-pressed="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .row-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: var(--hair); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
 .row-btns button + button { border-left: var(--hair); }
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
+.row-btns button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
-code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
-code.api:hover { background: var(--ink); color: var(--paper); }
+button.api { display: flex; align-items: center; width: 100%; border: none; border-top: var(--hair); background: var(--paper);
+  padding: 8px 10px; font-size: 11px; text-align: left; word-break: break-all; cursor: copy; }
+button.api code { font: inherit; word-break: break-all; }
+button.api:hover { background: var(--ink); color: var(--paper); }
+button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 
+@media (pointer: coarse), (max-width: 860px) {
+  header .acts button,
+  .msg .tools button,
+  details.think summary,
+  .seg button,
+  .row-btns button,
+  button.api,
+  .field input { min-height: 44px; }
+  .msg .tools button { padding: 8px 12px; }
+}
+
+@media (max-width: 1020px) {
+  header .status > span:nth-child(n+3) { display: none; }
+}
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
   main aside { display: none; }
@@ -144,13 +206,24 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   main.showsettings-mobile aside { display: block; }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
-  header .status > span:nth-child(n+3) { display: none; }
+}
+@media (max-width: 480px) {
+  .hint { padding: 4px 12px; }
+  .hint .hint-extra { display: none; }
+}
+@media (max-width: 420px) {
+  header .brand { padding: 10px 10px; letter-spacing: .12em; }
+  header .status > span { padding: 10px 8px; }
+  header .status > span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  header .status > #model { display: none; }
+  header .acts button { padding: 0 10px; letter-spacing: .06em; }
 }
 
 @media (forced-colors: active) {
   .dot { forced-color-adjust: none; background: CanvasText; }
   .dot.off { background: Canvas; outline: 1px solid CanvasText; }
   .progress i { forced-color-adjust: none; background: Highlight; }
+  header .acts button[aria-expanded="true"],
   header .acts button[aria-pressed="true"],
   .seg button[aria-pressed="true"] {
     forced-color-adjust: none;
@@ -176,12 +249,14 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   header .acts button:focus-visible,
   .seg button:focus-visible,
   .row-btns button:focus-visible,
+  button.api:focus-visible,
   #send:focus-visible,
   .msg .tools button:focus-visible,
   details.think summary:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
+  header .acts button[aria-expanded="true"]:focus-visible,
   header .acts button[aria-pressed="true"]:focus-visible,
   .seg button[aria-pressed="true"]:focus-visible {
     outline: 2px solid HighlightText;
@@ -200,38 +275,41 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span>LAST <b id="lastspeed">—</b></span>
   </div>
   <div class="acts">
-    <button id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
-    <button id="togglesettings" aria-pressed="true">SETTINGS</button>
+    <button type="button" id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
+    <button type="button" id="togglesettings" aria-controls="settings" aria-expanded="true">SETTINGS</button>
   </div>
 </header>
 <main id="main">
   <div class="chat">
     <div id="log"></div>
     <form id="composer" autocomplete="off">
-      <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
+      <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
-      <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
+      <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
   </div>
-  <aside id="settings">
+  <aside id="settings" aria-label="Settings">
     <section>
-      <h2><span>01</span><em>MODE</em></h2>
-      <div class="seg" id="seg-mode">
-        <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
+      <h2><span>01</span><em>MODE · THEME</em></h2>
+      <div class="seg" id="seg-mode" role="group" aria-label="Thinking mode">
+        <button type="button" data-v="thinking">THINK</button><button type="button" data-v="chat">CHAT</button>
       </div>
-      <div class="seg" id="seg-effort">
-        <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
+      <div class="seg" id="seg-effort" role="group" aria-label="Reasoning effort">
+        <button type="button" data-v="low">LOW</button><button type="button" data-v="high">HIGH</button><button type="button" data-v="max">MAX</button>
+      </div>
+      <div class="seg" id="seg-theme" role="group" aria-label="Theme">
+        <button type="button" data-v="auto">AUTO</button><button type="button" data-v="light">LIGHT</button><button type="button" data-v="dark">DARK</button>
       </div>
     </section>
     <section>
       <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
-      <textarea class="box" id="system" placeholder="Optional system prompt"></textarea>
+      <textarea class="box" id="system" aria-label="System prompt" placeholder="Optional system prompt"></textarea>
     </section>
     <section>
       <h2><span>03</span><em>SAMPLING</em></h2>
       <div id="fields"></div>
-      <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
-      <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
+      <div class="field"><label for="f-stop">STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
+      <div class="row-btns"><button type="button" id="resetdefaults">RESET DEFAULTS</button><button type="button" id="greedy">GREEDY</button></div>
     </section>
     <section>
       <h2><span>04</span><em>ENGINE</em></h2>
@@ -245,8 +323,8 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
-      <code class="api" id="api-base"></code>
-      <code class="api" id="api-curl"></code>
+      <button type="button" class="api" id="api-base" aria-label="Copy API base URL"><code></code></button>
+      <button type="button" class="api" id="api-curl" aria-label="Copy sample curl command"><code></code></button>
     </section>
   </aside>
 </main>
@@ -271,13 +349,19 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
 };
 const savedPrefs = store.get("prefs", null);
 const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
 let userEditedMaxTokens = false;
 let serverProps = null;
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
+let prefs = Object.assign({ mode: "thinking", effort: "high", theme: "auto", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
+if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
+function applyTheme(t) {
+  const v = t === "light" || t === "dark" ? t : "auto";
+  if (v === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", v);
+}
 let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
 
 function currentModel() {
@@ -295,22 +379,29 @@ function renderFields() {
   });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
-  for (const seg of ["mode", "effort"])
+  applyTheme(prefs.theme);
+  for (const seg of ["mode", "effort", "theme"])
     document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === prefs[seg])));
 }
 function savePrefs() { store.set("prefs", prefs); }
-for (const seg of ["mode", "effort"])
+for (const seg of ["mode", "effort", "theme"])
   document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
 $("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
 $("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
-$("#togglesettings").addEventListener("click", (e) => {
+const mobileMQ = matchMedia("(max-width: 860px)");
+let settingsOpen = !mobileMQ.matches;
+function setSettingsOpen(open) {
+  settingsOpen = open;
   const m = $("#main");
-  if (matchMedia("(max-width: 860px)").matches) m.classList.toggle("showsettings-mobile");
-  else m.classList.toggle("nosettings");
-  e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
-});
+  m.classList.remove("nosettings", "showsettings-mobile");
+  if (mobileMQ.matches) m.classList.toggle("showsettings-mobile", open);
+  else m.classList.toggle("nosettings", !open);
+  $("#togglesettings").setAttribute("aria-expanded", String(open));
+}
+mobileMQ.addEventListener("change", () => setSettingsOpen(!mobileMQ.matches));
+$("#togglesettings").addEventListener("click", () => setSettingsOpen(!settingsOpen));
 
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -442,8 +533,8 @@ function metaHtml(m) {
 }
 function toolsHtml(role, idx) {
   return `<div class="tools">` +
-    (role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
+    (role === "assistant" ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>` : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
+    `<button type="button" data-act="del" data-i="${idx}">DELETE</button></div>`;
 }
 function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
 function ensureThinkSlot(slots, state, openByDefault) {
@@ -795,6 +886,7 @@ async function refreshStats() {
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
     $("#model").textContent = s.model;
+    $("#model").title = s.model || "";
     $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
     const l = s.last || {};
     $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
@@ -812,8 +904,8 @@ setInterval(refreshStats, 1500);
 // ---------- server props & capabilities ----------
 function renderApiBox() {
   const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
-  $("#api-base").textContent = BASE + "/v1";
-  $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  $("#api-base code").textContent = BASE + "/v1";
+  $("#api-curl code").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
 }
 function renderCapabilities() {
   if (!serverProps) return;
@@ -856,9 +948,9 @@ async function loadProps() {
 
 // ---------- API box ----------
 renderApiBox();
-document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
+document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", () => navigator.clipboard.writeText(b.querySelector("code").textContent)));
 
-renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
+setSettingsOpen(!mobileMQ.matches); renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

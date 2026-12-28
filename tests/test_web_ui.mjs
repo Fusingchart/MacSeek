@@ -9,9 +9,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.resolve(__dirname, "../web/index.html");
 
 function extractScript(html) {
-  const m = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(m, "Expected <script> block in web/index.html");
-  return m[1];
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length > 0, "Expected <script> block in web/index.html");
+  return scripts[scripts.length - 1];
 }
 
 // Lightweight DOM shim with mutation tracking for testing web/index.html in Node.
@@ -115,6 +115,11 @@ class MockElement extends MockNode {
         const add = force === undefined ? !has : Boolean(force);
         if (add) set.add(cls);
         else set.delete(cls);
+        this.className = [...set].join(" ");
+      },
+      remove: (...classes) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const cls of classes) set.delete(cls);
         this.className = [...set].join(" ");
       },
       contains: (cls) => this.className.split(/\s+/).includes(cls),
@@ -229,6 +234,9 @@ function createHarness(initialMsgs = []) {
   ]) {
     makeEl(id, id === "input" || id === "system" ? "textarea" : id === "composer" ? "form" : "div");
   }
+  for (const id of ["api-base", "api-curl"]) {
+    byId.get(id).appendChild(new MockElement("code"));
+  }
 
   const storage = new Map();
   if (initialMsgs.length) {
@@ -240,11 +248,17 @@ function createHarness(initialMsgs = []) {
   const docListeners = new Map();
 
   const document = {
+    documentElement: new MockElement("html"),
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
-      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+      if (sel.startsWith("#")) {
+        const parts = sel.trim().split(/\s+/);
+        let cur = byId.get(parts[0].slice(1)) || null;
+        for (let i = 1; i < parts.length && cur; i++) cur = cur.querySelector(parts[i]);
+        return cur;
+      }
       return null;
     },
     querySelectorAll: () => [],
@@ -276,7 +290,7 @@ function createHarness(initialMsgs = []) {
     navigator: {
       clipboard: { writeText: async (t) => copied.push(t) },
     },
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -629,7 +643,7 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(uNode.dataset.i, "0");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button data-act="edit" data-i="0">EDIT</button><button data-act="del" data-i="0">DELETE</button></div>'
+    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0">EDIT</button><button type="button" data-act="del" data-i="0">DELETE</button></div>'
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
@@ -644,6 +658,6 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button data-act="copy" data-i="1">COPY</button><button data-act="regen" data-i="1">REGEN</button><button data-act="del" data-i="1">DELETE</button></div>'
+    '<div class="tools"><button type="button" data-act="copy" data-i="1">COPY</button><button type="button" data-act="regen" data-i="1">REGEN</button><button type="button" data-act="del" data-i="1">DELETE</button></div>'
   );
 });
