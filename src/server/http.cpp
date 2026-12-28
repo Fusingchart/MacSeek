@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <ctime>
 
@@ -826,19 +827,31 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
     if (err) *err = "invalid model_dim or segment bounds for image slice";
     return false;
   }
+  const int64_t seg_start = (int64_t)seg_off;
+  const int64_t seg_end = seg_start + (int64_t)seg_len;
+  if (seg_end > (int64_t)INT_MAX) {
+    if (err) *err = "segment bounds overflow int32 for image slice";
+    return false;
+  }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (size_t idx = 0; idx < images.size(); idx++) {
     const auto& cur = images[idx];
     if (cur.start < 0 || cur.n_tokens <= 0 || !cur.embeds) {
       if (err) *err = "invalid ImageAttachment metadata or null embedding buffer";
       return false;
     }
-    if (idx > 0 && cur.start < prev_end) {
+    const int64_t cur_start = (int64_t)cur.start;
+    const int64_t cur_end = cur_start + (int64_t)cur.n_tokens;
+    if (cur_end > (int64_t)INT_MAX) {
+      if (err) *err = "ImageAttachment span end exceeds INT_MAX";
+      return false;
+    }
+    if (idx > 0 && cur_start < prev_end) {
       if (err) *err = "overlapping or unsorted ImageAttachment spans";
       return false;
     }
-    prev_end = cur.start + cur.n_tokens;
+    prev_end = cur_end;
     if ((size_t)cur.n_tokens > cur.embeds_len / dim) {
       if (err) {
         *err = "image embedding buffer length (" + std::to_string(cur.embeds_len) +
@@ -846,10 +859,10 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
       }
       return false;
     }
-    const int lo = std::max(seg_off, cur.start);
-    const int hi = std::min(seg_off + seg_len, cur.start + cur.n_tokens);
+    const int64_t lo = std::max(seg_start, cur_start);
+    const int64_t hi = std::min(seg_end, cur_end);
     if (hi > lo) {
-      const size_t row0 = (size_t)(lo - cur.start);
+      const size_t row0 = (size_t)(lo - cur_start);
       const size_t sub_tokens = (size_t)(hi - lo);
       const size_t off = row0 * dim;
       const size_t rem = cur.embeds_len - off;
@@ -857,7 +870,7 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
         if (err) *err = "image embedding slice exceeds attachment buffer length";
         return false;
       }
-      out_spans.push_back(ds41::VlSpan{lo - seg_off, hi - lo, cur.embeds + off, rem});
+      out_spans.push_back(ds41::VlSpan{(int)(lo - seg_start), (int)(hi - lo), cur.embeds + off, rem});
     }
   }
   return true;
