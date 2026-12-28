@@ -91,9 +91,9 @@ serializer matching Python `json.dumps(ensure_ascii=False)`; also used by the se
 
 ## HTTP server (`ms::server`)
 
-`Server(tokenizer, backend, ServerConfig{host, port (0 = ephemeral), model_name, default_max_tokens, ui_path})`,
+`Server(tokenizer, backend, ServerConfig{host, port (0 = ephemeral), model_name, default_max_tokens, ui_path, api_key, cors_origins})`,
 `start()`, `stop()`, `wait()`. Dependency-free POSIX sockets, thread per connection, HTTP/1.1 keep-alive,
-SSE via chunked transfer encoding, CORS `*`, one generation at a time (mutex around the backend).
+SSE via chunked transfer encoding, opt-in Bearer API-key auth, same-origin-by-default scoped CORS, one generation at a time (mutex around the backend).
 - `GET /` (web chat UI from `ui_path`, default `web/index.html`), `GET /v1/models`, `GET /health`, `GET /props`,
   `GET /v1/stats` (live engine state).
 - `POST /v1/chat/completions`: messages -> `chat::format_request` -> `encode` (+ multimodal image attachment expansion
@@ -120,7 +120,7 @@ option (sets `MACSEEK_ENGRAM` for external standalone Engram tables).
 macseek tokenize    [-m GGUF] (-p TEXT | -f FILE | --stdin) [--no-parse-special] [--bos] [--pieces] [--count] [--bench N]
 macseek detok       [-m GGUF] (IDS... | -f FILE | --stdin) [--no-special] [--stream]
 macseek chat-format [-m GGUF] (-f REQ.json | --stdin) [--thinking-mode M] [--effort E] [--no-drop-thinking] [--no-gen-prompt] [--ids] [--batch]
-macseek serve       [-m GGUF] [--mmproj GGUF] [--engram GGUF] [--spec K] [--host H] [--port P] [--max-tokens N] [--ui PATH] [--model-id ID] [--echo]
+macseek serve       [-m GGUF] [--mmproj GGUF] [--engram GGUF] [--spec K] [--host H] [--port P] [--max-tokens N] [--ui PATH] [--model-id ID] [--api-key KEY] [--cors-origin ORIGIN] [--echo]
 macseek gen         (-p TEXT | --ids FILE) [--chat] [-n N] [--temp T] [--ignore-eos] [--spec K] [--state FILE] [--quiet] [--out FILE] [--stats]
 macseek bench       --ids FILE [--state FILE] [--decode N] [--prefill N] [--warm N] [--verify-exact K] [--spec K] [--spec-bigram 0|1] [--spec-byte 0|1] [--warm-ctrl 0|1] [--verify K] [--save-routing FILE] [--stats]
 macseek logits      --ids FILES --out FILES [--decode K] [--stats]

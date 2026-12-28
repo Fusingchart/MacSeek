@@ -536,13 +536,12 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     CHECK(srv.start());
     int port = srv.port();
 
-    // OPTIONS CORS preflight -> 204
+    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH)
     Resp opt = http_req(port, "OPTIONS", "/v1/chat/completions");
     CHECK_EQ(opt.status, 204);
     std::string lh = lower_copy(opt.headers);
-    CHECK(lh.find("access-control-allow-origin: *") != std::string::npos);
-    CHECK(lh.find("access-control-allow-methods: get, post, options") != std::string::npos);
-    CHECK(lh.find("access-control-allow-headers: *") != std::string::npos);
+    CHECK(lh.find("access-control-allow-origin") == std::string::npos);
+    CHECK(lh.find("access-control-allow-headers: *") == std::string::npos);
     CHECK(opt.body.empty());
 
     // Missing UI -> 404 on / and /index.html
