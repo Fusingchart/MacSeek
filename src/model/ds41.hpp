@@ -54,6 +54,19 @@ struct MemState {
   size_t bytes() const { size_t b = hasher.size(); for (auto& s : spans) b += s.size(); return b; }
 };
 
+// Lightweight O(1) rollback checkpoint for an active conversation cut point: snapshots only the rolling window
+// rings win[0..39] (5.00 MiB), compressor partial states cst[0..3] (28 KiB), EngramHasher::State, position, and
+// kv_epoch_. Append-only ckv[0..3] and ikey[0..3] rows remain in place; rollback validates epoch == kv_epoch_ and
+// pos_ >= pos before restoring.
+struct RollbackCheckpoint {
+  int pos = 0;
+  uint64_t epoch = 0;
+  std::vector<char> hasher;
+  std::vector<char> win;  // concatenated win[0..39] (5,242,880 B)
+  std::vector<char> cst;  // concatenated cst[0..3] (28,672 B)
+  size_t bytes() const { return hasher.size() + win.size() + cst.size(); }
+};
+
 // GPU top-k sampling result (avoids copying 517 KB of logits and sorting 129K floats on CPU in serve mode).
 struct TopKOut {
   float vals[64] = {};
@@ -118,6 +131,9 @@ class Model {
   bool load_state(const std::string& path);
   std::shared_ptr<MemState> snapshot() const;
   bool restore(const MemState& s);
+  std::shared_ptr<RollbackCheckpoint> checkpoint() const;
+  bool rollback(const RollbackCheckpoint& ckpt);
+  uint64_t kv_epoch() const { return kv_epoch_; }
   int max_pos() const;
   // called after each prefill chunk with (tokens done, tokens total) of the current prefill() call
   void set_progress(std::function<void(int, int)> f) { progress_ = std::move(f); }
@@ -133,6 +149,7 @@ class Model {
   Config cfg_;
   ModelOptions o_;
   int pos_ = 0;
+  uint64_t kv_epoch_ = 0;
   float last_margin_ = 0.f;
   DecodeProfile prof_;
   PrefillProfile pprof_;

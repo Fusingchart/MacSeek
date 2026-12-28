@@ -648,6 +648,7 @@ void Model::reset() {
   attn::reset(p_->ast);
   hasher_->reset();
   pos_ = 0;
+  kv_epoch_++;
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
@@ -2619,25 +2620,30 @@ bool Model::save_state(const std::string& path) const {
 }
 
 bool Model::load_state(const std::string& path) {
-  p_->pre.clear();
   std::ifstream f(path, std::ios::binary);
   if (!f) return false;
   uint64_t hdr[3];
   f.read((char*)hdr, sizeof hdr);
-  if (hdr[0] != kMagic) return false;
+  if (!f || hdr[0] != kMagic || hdr[1] > (uint64_t)max_pos()) return false;
   EngramHasher::State hs;
   f.read((char*)&hs, sizeof hs);
-  auto spans = attn::persistent_state(p_->ast, (int)hdr[1]);
+  if (!f) return false;
+  const int new_pos = (int)hdr[1];
+  auto spans = attn::persistent_state(p_->ast, new_pos);
   if (spans.size() != hdr[2]) return false;
-  attn::reset(p_->ast);
+  p_->pre.clear();
+  kv_epoch_++;
   for (auto& s : spans) {
-    uint64_t b; f.read((char*)&b, 8);
-    if (b != s.bytes) return false;
+    uint64_t b = 0;
+    f.read((char*)&b, 8);
+    if (!f || b != s.bytes) return false;
     f.read((char*)s.buf.cpu(), b);
+    if (!f) return false;
   }
+  attn::reset_tail(p_->ast, new_pos);
   hasher_->set_state(hs);
-  pos_ = (int)hdr[1];
-  return (bool)f;
+  pos_ = new_pos;
+  return true;
 }
 
 std::shared_ptr<MemState> Model::snapshot() const {
@@ -2650,16 +2656,75 @@ std::shared_ptr<MemState> Model::snapshot() const {
 }
 
 bool Model::restore(const MemState& st) {
-  p_->pre.clear();
+  if (st.pos < 0 || st.pos > max_pos()) return false;
   auto spans = attn::persistent_state(p_->ast, st.pos);
   if (spans.size() != st.spans.size() || st.hasher.size() != sizeof(EngramHasher::State)) return false;
   for (size_t i = 0; i < spans.size(); i++) if (spans[i].bytes != st.spans[i].size()) return false;
-  attn::reset(p_->ast);
+  p_->pre.clear();
+  kv_epoch_++;
   for (size_t i = 0; i < spans.size(); i++) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
+  attn::reset_tail(p_->ast, st.pos);
   EngramHasher::State hs;
   memcpy(&hs, st.hasher.data(), sizeof hs);
   hasher_->set_state(hs);
   pos_ = st.pos;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> Model::checkpoint() const {
+  auto ckpt = std::make_shared<RollbackCheckpoint>();
+  ckpt->pos = pos_;
+  ckpt->epoch = kv_epoch_;
+  EngramHasher::State hs = hasher_->state();
+  ckpt->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) win_bytes += p_->ast.win[L].size;
+  ckpt->win.resize(win_bytes);
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    memcpy(ckpt->win.data() + off, p_->ast.win[L].cpu(), p_->ast.win[L].size);
+    off += p_->ast.win[L].size;
+  }
+
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) cst_bytes += p_->ast.cst[i].size;
+  ckpt->cst.resize(cst_bytes);
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    memcpy(ckpt->cst.data() + off, p_->ast.cst[i].cpu(), p_->ast.cst[i].size);
+    off += p_->ast.cst[i].size;
+  }
+  return ckpt;
+}
+
+bool Model::rollback(const RollbackCheckpoint& ckpt) {
+  if (ckpt.epoch != kv_epoch_) return false;
+  if (ckpt.pos < 0 || ckpt.pos > max_pos() || pos_ < ckpt.pos) return false;
+  if (ckpt.hasher.size() != sizeof(EngramHasher::State)) return false;
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) win_bytes += p_->ast.win[L].size;
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) cst_bytes += p_->ast.cst[i].size;
+  if (ckpt.win.size() != win_bytes || ckpt.cst.size() != cst_bytes) return false;
+
+  p_->pre.clear();
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    memcpy(p_->ast.win[L].cpu(), ckpt.win.data() + off, p_->ast.win[L].size);
+    off += p_->ast.win[L].size;
+  }
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    memcpy(p_->ast.cst[i].cpu(), ckpt.cst.data() + off, p_->ast.cst[i].size);
+    off += p_->ast.cst[i].size;
+  }
+  attn::reset_tail(p_->ast, ckpt.pos);
+  EngramHasher::State hs;
+  memcpy(&hs, ckpt.hasher.data(), sizeof hs);
+  hasher_->set_state(hs);
+  pos_ = ckpt.pos;
   return true;
 }
 
