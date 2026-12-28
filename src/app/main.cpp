@@ -50,7 +50,7 @@ std::unique_ptr<tok::Tokenizer> load_tok(const cli::ParsedArgs& a) {
     fprintf(stderr, "error: %s\n", err.c_str());
     exit(1);
   }
-  if (env_bool("MACSEEK_VERBOSE", true))
+  if (env_bool("MACSEEK_VERBOSE", false))
     fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
   return tk;
 }

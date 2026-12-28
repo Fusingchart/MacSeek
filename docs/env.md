@@ -2,8 +2,8 @@
 
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
-- **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool("MACSEEK_VERBOSE", true)` consistently across `src/model/ds41.mm`, `src/app/main.cpp`, and `src/store/experts.mm`.
-- **Scope**: this document covers all **186** runtime `MACSEEK_*` variables read under `src/` plus **1** test-only variable read in `tests/test_vision.mm`, organized into three tiers:
+- **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
+- **Scope**: this document covers all **192** runtime `MACSEEK_*` variables read under `src/` plus **1** test-only variable read in `tests/test_vision.mm`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -18,11 +18,11 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_MODEL` | `""` (auto-discover) | `src/gguf/gguf.cpp`, `src/model/ds41.mm`, `src/tok/tokenizer.cpp` | Direct path to model split 1 GGUF (highest priority). |
+| `MACSEEK_MODEL` | `""` (auto-discover) | `src/core/cli.cpp`, `src/gguf/gguf.cpp`, `src/model/ds41.mm`, `src/tok/tokenizer.cpp` | Direct path to model split 1 GGUF (highest priority). |
 | `MACSEEK_MODEL_DIR` | `""` (HF cache / `~/.omlx/models`) | `src/core/model_path.hpp`, `src/model/vision.mm` | Directory containing split `.gguf` files (auto-finds `*-00001-of-*.gguf`, `mmproj*.gguf`, and standalone Engram GGUFs). |
 | `MACSEEK_GGUF` | `""` (falls back to `MACSEEK_MODEL`) | `src/tok/tokenizer.cpp` | Tokenizer GGUF override for CLI tokenizer commands (`tokenize`, `detok`, `chat-format`). |
-| `MACSEEK_MMPROJ` | `""` (auto-discover) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/model/vision.mm` | Vision projector GGUF path (also set by `--mmproj`). Set to `none`, `0`, or `off` to disable vision. |
-| `MACSEEK_ENGRAM` | `""` (auto-discover) | `src/app/main.cpp`, `src/core/model_path.hpp`, `src/model/ds41.mm` | Standalone Engram table GGUF path (also set by `--engram`). Takes precedence over `MACSEEK_ENGRAM_GGUF`. |
+| `MACSEEK_MMPROJ` | `""` (auto-discover) | `src/core/cli.cpp`, `src/model/ds41.mm`, `src/model/vision.mm` | Vision projector GGUF path (also set by `--mmproj`). Set to `none`, `0`, or `off` to disable vision. |
+| `MACSEEK_ENGRAM` | `""` (auto-discover) | `src/core/cli.cpp`, `src/core/model_path.hpp`, `src/model/ds41.mm` | Standalone Engram table GGUF path (also set by `--engram`). Takes precedence over `MACSEEK_ENGRAM_GGUF`. |
 | `MACSEEK_ENGRAM_GGUF` | `""` (auto-discover) | `src/core/model_path.hpp`, `src/model/ds41.mm` | Fallback alias for `MACSEEK_ENGRAM` when specifying a standalone Engram GGUF. |
 | `MACSEEK_METALLIB` | Build-time `build/macseek.metal` | `src/core/metal.mm` | Path to a precompiled `.metallib` or bundled `.metal` shader source file. |
 | `MACSEEK_SHADER_CACHE` | `1` (`~/.cache/macseek`) | `src/core/metal.mm` | Persistent `MTLBinaryArchive` pipeline cache: `0` disables, `1` uses default directory, any other non-empty string sets the cache directory. |
@@ -31,8 +31,8 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_SPEC` | `8` (clamped `0..8`) | `src/app/model_backend.mm`, `src/app/model_cmds.mm` | Speculative decoding verify batch size (`0` disables speculation; `8` = up to 7 draft tokens verified per step). |
-| `MACSEEK_VERBOSE` | `1` (enabled) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/store/experts.mm` | Unified diagnostic logging switch across CLI tokenizer load, model load/stats, and expert cache pinning (`0` disables). |
+| `MACSEEK_SPEC` | `8` (clamped `0..8`) | `src/app/model_backend.mm`, `src/app/model_cmds.mm`, `src/core/cli.cpp` | Speculative decoding verify batch size (`0` disables speculation; `8` = up to 7 draft tokens verified per step). |
+| `MACSEEK_VERBOSE` | `1` (`ds41.mm`) / `0` (`main.cpp`, `experts.mm`) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/store/experts.mm` | Unified diagnostic logging switch (`0` disables everywhere, `1` enables everywhere; unset defaults to on for model load/stats and off for CLI tokenizer load and expert cache pinning). |
 | `MACSEEK_MAX_POS` | `262144` | `src/kernels/attn.mm` | Maximum sequence length supported for RoPE tables and compressed KV caches. |
 | `MACSEEK_CHUNK` | `4096` | `src/model/ds41.mm` | Maximum prefill chunk size in tokens. |
 | `MACSEEK_ARENA_GB` | `0` (auto via memguard) | `src/model/ds41.mm`, `src/store/experts.mm` | Explicit expert cache arena size in GiB (`0` = auto-size within GPU budget and cap). |
@@ -78,12 +78,14 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_BOUNCE` | `0` | `src/store/io_pool.cpp` | Read into a bounce buffer before copying to the GPU slot (`1` = enabled). |
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
-| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped) | `src/store/experts.mm` | Maximum in-flight prefetch queue depth (`0` = no cap). |
+| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
+| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Enable slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults). |
+| `MACSEEK_PF_LARGE_SLOT_MB` | `12.0` | `src/store/prefetch_policy.hpp` | Expert slot size threshold in MiB above which `MACSEEK_PF_SLOT_AUTO=1` enables large-slot prefetch caps. |
 | `MACSEEK_EMBD_RESIDENT` | `0` | `src/store/weights.cpp` | Keep `token_embd.weight` resident on GPU (`0` = `pread` on demand). |
 | `MACSEEK_WEIGHTS_THREADS` | `8` | `src/store/weights.cpp` | Parallel `pread` threads for loading resident dense weights. |
 | `MACSEEK_WEIGHTS_MLOCK` | `1` | `src/store/weights.cpp` | Wire (`mlock`) resident dense weight arena before reading. |
 | `MACSEEK_WEIGHTS_PREFAULT` | `0` | `src/store/weights.cpp` | Touch resident dense weight arena pages before reading (when `!mlock`). |
-| `MACSEEK_RESIDENCY_SET` | `0` | `src/core/metal.mm` | Attach a macOS 15+ `MTLResidencySet` to the Metal command queue (`1` = enabled). |
+| `MACSEEK_RESIDENCY_SET` | `0` | `src/core/metal.mm` | Attach an `MTLResidencySet` to the Metal command queue (`1` = enabled). |
 | `MACSEEK_SCRATCH_ALIAS` | `1` | `src/model/ds41.mm` | Alias prefill activation and scratch buffers inside the unified `pf_ws` workspace. |
 | `MACSEEK_LAZY_EKV` | `1` | `src/model/ds41.mm` | Lazily allocate prefill Engram KV buffers on first prefill. |
 
@@ -92,9 +94,10 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
 | `MACSEEK_ENGRAM_THREADS` | `32` | `src/store/engram.cpp` | `IoPool` worker thread count / queue depth for Engram row fetches. |
-| `MACSEEK_ENGRAM_MODE` | `"exact"` | `src/store/engram.cpp` | Engram SSD read granularity: `exact` (144 B rows), `4k`, or `16k`. |
+| `MACSEEK_ENGRAM_MODE` | `"exact"` | `src/store/engram.cpp` | Engram SSD read granularity: `exact` (exact row byte length, format-dependent), `4k`, or `16k`. |
 | `MACSEEK_ENGRAM_CACHE_MB` | `-1` (uses struct default `512` MiB) | `src/store/engram.cpp` | Engram RAM row cache size in MiB (`0` disables cache). |
 | `MACSEEK_ENGRAM_AHEAD` | `1` | `src/model/ds41.mm` | Overlap next-chunk Engram row prefetch during chunked prefill. |
+| `MACSEEK_ENGRAM_SPLIT_SYNC` | `0` | `src/model/ds41.mm` | Split Engram row-fetch synchronization independently per Engram layer (`1` = per-layer sync; `0` = combined wait). |
 
 ### Activation quantization and router precision
 
@@ -115,8 +118,10 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_DEC_PRE_ENCODE` | `1` | `src/model/ds41.mm` | Pre-encode next token's decode command buffer during the current token's head GPU tail. |
 | `MACSEEK_DEC_TWOPHASE` | `1` | `src/model/ds41.mm` | Two-phase `GU-first` MoE expert streaming in decode (start gate+up before down finishes reading). |
 | `MACSEEK_DEC_ENGRAM_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap Engram row fetch with layer 0 execution during decode. |
-| `MACSEEK_DEC_LATE_PF` | `1` | `src/model/ds41.mm` | Issue late next-layer prefetches after demand hits in decode. |
+| `MACSEEK_DEC_LATE_PF` | `1` (`0` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Issue late next-layer prefetches after demand hits in decode. |
 | `MACSEEK_DEC_PIPE` | `0` | `src/model/ds41.mm` | Enable pipelined decode execution path (`1` = enabled). |
+| `MACSEEK_LEASE_RELEASE_EARLY` | `1` | `src/model/ds41.mm` | Release decode/verify expert cache leases as soon as the next layer begins (`0` = hold all layer leases until step end). |
+| `MACSEEK_GPU_SAMPLING` | `1` | `src/app/model_backend.mm` | Use GPU-side sampling (`argmax`, Gumbel, top-k) instead of copying full logits to CPU (`0` = CPU logits path). |
 | `MACSEEK_CPU_WAIT_IO` | `0` | `src/model/ds41.mm` | Wait on CPU for decode expert I/O instead of GPU `MTLSharedEvent` (`1` = CPU wait). |
 | `MACSEEK_TBL_STRIDE` | `1024` | `src/model/ds41.mm` | Byte stride between per-layer entries in the decode expert pointer table buffer. |
 | `MACSEEK_DEC_FUSE` | `0` | `src/model/dec_layer.mm` | Enable experimental decode fusion defaults (`sgu_router` and `engram_bg`). |
@@ -137,13 +142,13 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 |---|---|---|---|
 | `MACSEEK_PRED` | `1` | `src/model/dec_layer.mm`, `src/model/ds41.mm` | Enable next-layer expert router predictor and speculative prefetch in decode. |
 | `MACSEEK_PRED_DEPTH` | `1` (max `4`) | `src/model/dec_layer.mm`, `src/model/ds41.mm` | Number of future layers predicted ahead (`1..4`). |
-| `MACSEEK_PRED_K` | `8` | `src/model/ds41.mm` | Number of top predicted experts prefetched per lookahead layer `d = 1`. |
+| `MACSEEK_PRED_K` | `8` (`6` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Number of top predicted experts prefetched per lookahead layer `d = 1`. |
 | `MACSEEK_PRED_K2` | `0` (use `MACSEEK_PRED_K`) | `src/model/ds41.mm` | Optional smaller prefetch count `K` for lookahead layers `d >= 2`. |
 | `MACSEEK_PRED_K_MIN` | `0` | `src/model/ds41.mm` | Minimum adaptive prefetch count when `MACSEEK_PRED_ADAPT_THRESH > 0`. |
 | `MACSEEK_PRED_K_MAX` | `8` | `src/model/ds41.mm` | Maximum adaptive prefetch count (clamped to `kPredTrackMax`). |
 | `MACSEEK_PRED_ADAPT_THRESH` | `0.0` (disabled) | `src/model/ds41.mm` | Hit-rate threshold for adaptive per-layer prefetch `K` scaling. |
 | `MACSEEK_PRED_MARGIN` | `-1.0` (disabled) | `src/model/ds41.mm` | Logit margin cutoff for filtering low-confidence predicted experts. |
-| `MACSEEK_PRED_MAX_MISS` | `0` (unlimited) | `src/model/ds41.mm` | Cap on predicted SSD misses issued per layer (`0` = uncapped). |
+| `MACSEEK_PRED_MAX_MISS` | `0` (unlimited; `2` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Cap on predicted SSD misses issued per layer (`0` = uncapped). |
 | `MACSEEK_PRED_BIAS_ALPHA` | `0.15` | `src/model/ds41.mm` | EMA smoothing factor for per-layer predictor bias correction (`0.0` disables). |
 | `MACSEEK_PRED_Q4` | `1` | `src/model/ds41.mm` | Store predictor router weights in `Q4_0` instead of `Q8_0`. |
 | `MACSEEK_PRED_Q8` | `1` | `src/model/dec_layer.mm`, `src/model/ds41.mm` | Use quantized (`Q4_0`/`Q8_0`) predictor router weights (`0` = F32 router). |
@@ -179,7 +184,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 |---|---|---|---|
 | `MACSEEK_VERIFY_2CB` | `1` | `src/model/ds41.mm` | Use 2-CB progressive encoding during multi-token speculative verification. |
 | `MACSEEK_VERIFY_TWOPHASE` | `1` | `src/model/ds41.mm` | Two-phase `GU-first` expert streaming during speculative verification. |
-| `MACSEEK_VERIFY_LATE_PF` | `1` | `src/model/ds41.mm` | Issue late next-layer prefetches during speculative verification. |
+| `MACSEEK_VERIFY_LATE_PF` | `1` (`0` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Issue late next-layer prefetches during speculative verification. |
+| `MACSEEK_SPEC_NORM_CURVE` | `1` | `src/model/spec_drafter.hpp` | Speculative drafter adaptive cost-model normalization (`1` = ratio scaling relative to `n=1`; `0` = legacy fixed ms table). |
 | `MACSEEK_VERIFY_PF_MAX_ISSUE` | `2` | `src/model/ds41.mm` | Maximum speculative verify prefetches issued per layer. |
 | `MACSEEK_VERIFY_PF_REACH` | `0.50` | `src/model/ds41.mm` | Minimum token reachability probability required to prefetch predicted verify experts. |
 | `MACSEEK_VERIFY_PRED_D2` | `1` | `src/model/ds41.mm` | Enable depth-2 expert prediction during speculative verification. |
@@ -215,7 +221,6 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 |---|---|---|---|
 | `MACSEEK_ARCH_HC` | `"fused"` | `src/kernels/arch.mm` | Hyper-connection decode kernel variant (`"fused"`, etc.). |
 | `MACSEEK_ARCH_HC_PREFILL` | `"mma"` | `src/kernels/arch.mm` | Hyper-connection prefill kernel variant (`"mma"`, etc.). |
-| `MACSEEK_ARCH_HC_SAFE` | `1` | `src/kernels/arch.mm` | Enable numerically safe hyper-connection path. |
 | `MACSEEK_ARCH_HC_SPLITS` | `1` | `src/kernels/arch.mm` | Row splits for standalone hyper-connection kernel launches. |
 | `MACSEEK_ARCH_HC_T` | `512` | `src/kernels/arch.mm` | Threads per threadgroup for hyper-connection kernels. |
 | `MACSEEK_ARCH_ROUTER_G` | `96` | `src/kernels/arch.mm` | Threadgroup count for router matvec/top-k launches. |
@@ -251,6 +256,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_GU_U2` | `2` | `src/kernels/quant.mm` | Verify gate+up dedup bucket mode: `0` = `u1+uM`, `1` = `u1+u2_r1+uM3+`, `2` = `u1+u2_r2+uM3+`. |
 | `MACSEEK_MOEP_TM` | `64` | `src/kernels/quant.mm` | Token tile size for prefill MoE GEMMs. |
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
+| `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
 | `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
 | `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |

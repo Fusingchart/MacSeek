@@ -159,23 +159,28 @@ void test_env_bool() {
 void test_verbose_semantics() {
   ScopedEnvGuard g("MACSEEK_VERBOSE");
 
-  // Unset -> default true
+  // Unset -> preserves per-site default (default-ON in ds41.mm, default-OFF in main.cpp / experts.mm)
   CHECK(env_bool("MACSEEK_VERBOSE", true) == true);
+  CHECK(env_bool("MACSEEK_VERBOSE", false) == false);
 
-  // Empty -> default true
+  // Empty -> preserves per-site default
   setenv("MACSEEK_VERBOSE", "", 1);
   CHECK(env_bool("MACSEEK_VERBOSE", true) == true);
+  CHECK(env_bool("MACSEEK_VERBOSE", false) == false);
 
-  // 0 -> disables verbose output
+  // 0 -> disables verbose output everywhere
   setenv("MACSEEK_VERBOSE", "0", 1);
   CHECK(env_bool("MACSEEK_VERBOSE", true) == false);
+  CHECK(env_bool("MACSEEK_VERBOSE", false) == false);
 
-  // 1 and negative -> enables verbose output
+  // 1 and negative -> enables verbose output everywhere
   setenv("MACSEEK_VERBOSE", "1", 1);
   CHECK(env_bool("MACSEEK_VERBOSE", true) == true);
+  CHECK(env_bool("MACSEEK_VERBOSE", false) == true);
 
   setenv("MACSEEK_VERBOSE", "-1", 1);
   CHECK(env_bool("MACSEEK_VERBOSE", true) == true);
+  CHECK(env_bool("MACSEEK_VERBOSE", false) == true);
 }
 
 }  // namespace
