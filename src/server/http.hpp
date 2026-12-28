@@ -12,13 +12,17 @@
 // One generation at a time (the backend is guarded by a mutex); connections are served on their own threads,
 // keep-alive supported, streamed responses use chunked transfer encoding.
 #include <atomic>
+#include <condition_variable>
+#include <csignal>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "tok/json.hpp"
@@ -68,6 +72,13 @@ struct GenStats {
 
 enum class Finish { Stop, Length, Cancelled, Error };
 
+struct GenError {
+  int http_status = 500;
+  std::string type;
+  std::string code;
+  std::string message;
+};
+
 // Read-only capability snapshot reported by a Backend for GET /props and GET /v1/props.
 struct BackendCapabilities {
   bool vision_loaded = false;
@@ -102,6 +113,7 @@ class Backend {
     return false;
   }
   virtual GenStats last_stats() const { return {}; }
+  virtual GenError last_error() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
   virtual int max_context() const { return 0; }
@@ -143,20 +155,45 @@ struct ServerConfig {
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
+  int max_connections = 64;        // upper bound on active + queued connections
+  int worker_threads = 64;         // fixed pool of joinable worker threads (matches max_connections)
+  int header_timeout_ms = 10000;   // deadline to finish reading request headers
+  int body_timeout_ms = 30000;     // deadline to finish reading request body
+  int keep_alive_timeout_ms = 30000;  // idle wait between keep-alive requests
+  int write_timeout_ms = 30000;    // deadline for normal response writes
+  int sse_write_timeout_ms = 5000; // short deadline for SSE chunk writes
+};
+
+struct ReadTimeouts {
+  int idle_ms = -1;    // wait for first byte of request (-1 = use header_ms)
+  int header_ms = -1;  // total deadline to finish reading headers (-1 = infinite)
+  int body_ms = -1;    // total deadline to finish reading body (-1 = infinite)
+};
+
+enum class ReadError {
+  None,
+  Closed,
+  IdleTimeout,
+  Timeout,
+  TooLarge,
+  BadRequest,
 };
 
 class Server {
  public:
   Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg);
   ~Server();
-  bool start(std::string* err = nullptr);  // bind + listen + accept thread
-  void stop();                             // stop accepting, wait for connections to finish
-  void wait();                             // block until stop() (e.g. from a signal handler)
+  bool start(std::string* err = nullptr);  // bind + listen + worker pool + accept thread
+  void stop();                             // shut down active sockets, join all threads
+  void wait();                             // block until stop()
+  void wait(const volatile sig_atomic_t* stop_flag, int wake_fd = -1);
   int port() const { return port_; }
 
  private:
   void accept_loop();
+  void worker_loop();
   void serve_conn(int fd);
+  void close_client_fd(int fd);
   bool handle(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive);
@@ -166,8 +203,15 @@ class Server {
   Backend& be_;
   ServerConfig cfg_;
   int listen_fd_ = -1;
+  int wake_pipe_[2] = {-1, -1};
   int port_ = 0;
+  int max_conns_ = 64;
   std::thread accept_thr_;
+  std::vector<std::thread> workers_;
+  std::deque<int> pending_fds_;
+  std::unordered_set<int> active_fds_;
+  std::mutex pool_mu_;
+  std::condition_variable pool_cv_;
   std::atomic<bool> stopping_{false};
   std::atomic<int> active_{0};
   std::atomic<uint64_t> req_counter_{0};
@@ -180,8 +224,10 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
                   int* http_status = nullptr,
                   size_t max_header_bytes = 64u << 10,
                   size_t max_header_count = 128,
-                  size_t max_request_line_bytes = 8u << 10);
-bool send_all(int fd, const void* p, size_t n);
+                  size_t max_request_line_bytes = 8u << 10,
+                  ReadTimeouts timeouts = {},
+                  ReadError* err_kind = nullptr);
+bool send_all(int fd, const void* p, size_t n, int timeout_ms = -1);
 
 // Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
 bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
