@@ -57,13 +57,28 @@ button, input, textarea, select { font: inherit; color: inherit; }
 :focus:not(:focus-visible) { outline: none; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 ::selection { background: var(--ink); color: var(--paper); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.skip-link {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.skip-link:focus {
+  position: fixed; top: 8px; left: 8px; z-index: 1000;
+  width: auto; height: auto; margin: 0; overflow: visible; clip: auto; white-space: nowrap;
+  padding: 8px 14px; background: var(--ink); color: var(--paper);
+  border: var(--rule); outline: 2px solid var(--paper); outline-offset: -4px;
+  text-decoration: none; text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-sm); font-weight: 700;
+}
 
 /* ---------- top bar ---------- */
 header {
   display: grid; grid-template-columns: auto 1fr auto; align-items: stretch; border-bottom: var(--rule);
   text-transform: uppercase; letter-spacing: .08em; font-size: var(--fs-sm);
 }
-header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
+header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; margin: 0; font-size: inherit; line-height: inherit; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
 header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
 header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
 header .status > span:first-child { border-left: none; }
@@ -84,13 +99,13 @@ header .acts button:disabled { color: var(--mute); border-color: var(--mute); cu
 main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; min-height: 0; }
 main.nosettings { grid-template-columns: minmax(0, 1fr) 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); }
+.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; min-width: 0; }
 .empty { padding: 48px 32px; color: var(--mute); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-sm); }
-.empty h1 { font-size: var(--fs-display); line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; overflow-wrap: anywhere; }
+.empty .hero { font-size: var(--fs-display); font-weight: 700; line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; overflow-wrap: anywhere; }
 .msg { display: grid; grid-template-columns: 112px minmax(0, 1fr); border-bottom: var(--hair); }
 .msg .who { padding: 14px 12px; border-right: var(--hair); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs);
   display: flex; flex-direction: column; gap: 8px; }
@@ -100,10 +115,11 @@ main.nosettings .chat { border-right: none; }
 .msg .tools { display: flex; flex-wrap: wrap; gap: 0; margin-top: 12px; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: 28px; font-size: var(--fs-xs); cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; margin-bottom: -1px; }
-.msg .tools button:not(:disabled):hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:not(:disabled):hover, .msg .tools button.copied { background: var(--ink); color: var(--paper); }
+.msg .tools button.copy-failed { background: var(--paper); color: var(--ink); text-decoration: underline; }
 .msg .tools button:disabled { color: var(--mute); border-color: var(--mute); cursor: not-allowed; }
 .msg .tools button:focus-visible { position: relative; z-index: 1; }
-.msg .tools button:not(:disabled):hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.msg .tools button:not(:disabled):hover:focus-visible, .msg .tools button.copied:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: var(--fs-xs); color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
@@ -168,8 +184,14 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body li > ul, .body li > ol { margin-bottom: 0; }
 .body code { background: var(--code-bg); padding: 0 3px; font-size: var(--fs-md); }
 .body pre { border: var(--hair); margin: 0 0 .8em; max-width: 100%; }
-.body pre .lang { display: block; background: var(--ink); color: var(--paper); font-size: var(--fs-2xs); line-height: 1.4;
-  padding: 2px 10px; text-transform: uppercase; letter-spacing: .1em; border-bottom: var(--hair); }
+.body pre .pre-head { display: flex; justify-content: space-between; align-items: stretch; border-bottom: var(--hair);
+  background: var(--paper); font-size: var(--fs-2xs); line-height: 1.4; text-transform: uppercase; letter-spacing: .1em; }
+.body pre .lang { padding: 3px 8px; color: var(--mute); font-weight: 700; display: flex; align-items: center; }
+.body pre .pre-head button { border: none; border-left: var(--hair); background: var(--paper); color: var(--ink);
+  padding: 3px 10px; cursor: pointer; font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em; }
+.body pre .pre-head button:hover, .body pre .pre-head button.copied { background: var(--ink); color: var(--paper); }
+.body pre .pre-head button:hover:focus-visible, .body pre .pre-head button.copied:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.body pre .pre-head button.copy-failed { background: var(--paper); color: var(--ink); text-decoration: underline; }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
 .body .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 .8em; }
@@ -243,10 +265,13 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: var(--hair); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; min-width: 0; overflow-wrap: anywhere; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
 button.api { display: flex; align-items: center; width: 100%; border: none; border-top: var(--hair); background: var(--paper);
-  padding: 8px 10px; font-size: var(--fs-xs); text-align: left; word-break: break-all; cursor: copy; }
+  padding: 8px 10px; font-size: var(--fs-xs); text-align: left; word-break: break-all; cursor: copy; position: relative; }
 button.api code { font: inherit; word-break: break-all; }
-button.api:hover { background: var(--ink); color: var(--paper); }
-button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+button.api:hover, button.api[data-copy-state] { background: var(--ink); color: var(--paper); }
+button.api:hover:focus-visible, button.api[data-copy-state]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+button.api[data-copy-state]::after { content: attr(data-copy-state); position: absolute; top: 0; right: 0;
+  background: var(--paper); color: var(--ink); border-left: var(--hair); border-bottom: var(--hair);
+  padding: 1px 6px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .1em; }
 
 @media (pointer: coarse), (max-width: 860px) {
   header .acts button,
@@ -297,7 +322,7 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   html, body { height: auto; min-height: 100dvh; overflow-y: auto; }
   main, .chat, #log, aside { overflow-y: visible; height: auto; }
   .empty { padding: 16px; }
-  .empty h1 { font-size: 2rem; margin-bottom: 8px; }
+  .empty .hero { font-size: 2rem; margin-bottom: 8px; }
   #input { padding: 8px 12px; min-height: 2.5rem; max-height: min(25vh, 88px); }
   .hint { padding: 4px 12px; }
 }
@@ -335,6 +360,7 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   button.api:focus-visible,
   #send:focus-visible,
   .msg .tools button:focus-visible,
+  .body pre .pre-head button:focus-visible,
   details.think summary:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: -2px;
@@ -349,8 +375,9 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
 </style>
 </head>
 <body>
+<a class="skip-link" href="#input">Skip to message composer</a>
 <header>
-  <div class="brand">MACSEEK</div>
+  <h1 class="brand">MACSEEK</h1>
   <div class="status" id="status">
     <span><i class="dot off" id="dot"></i><b id="phase">CONNECTING</b></span>
     <span id="model">—</span>
@@ -363,14 +390,15 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   </div>
 </header>
 <main id="main">
-  <div class="chat">
+  <section class="chat" aria-labelledby="chat-heading">
+    <h2 id="chat-heading" class="sr-only">Conversation</h2>
     <div id="log"></div>
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
-  </div>
+  </section>
   <aside id="settings" aria-label="Settings">
     <section>
       <h2><span>01</span><em>MODE · THEME</em></h2>
@@ -620,7 +648,7 @@ function md(src, depth = 0) {
       const buf = []; i++;
       while (i < lines.length && !closeRe.test(lines[i])) buf.push(lines[i++]);
       if (i < lines.length) i++;
-      out.push(`<pre>${fence.lang ? `<span class="lang">${esc(fence.lang)}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
+      out.push(`<pre><div class="pre-head"><span class="lang">${fence.lang ? esc(fence.lang) : ""}</span><button type="button" data-act="copy-code">COPY</button></div><code>${esc(buf.join("\n"))}</code></pre>`);
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
@@ -814,9 +842,9 @@ function toolsHtml(role, idx, canContinue = false) {
   const dis = busy ? " disabled" : "";
   return `<div class="tools">` +
     (role === "assistant"
-      ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}"${dis}>COPY</button><button type="button" data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}"${dis}>REGEN</button>`
+      ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}">COPY</button><button type="button" data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}"${dis}>REGEN</button>`
       : role === "tool"
-        ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy tool message ${num}"${dis}>COPY</button>` +
+        ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy tool message ${num}">COPY</button>` +
           (canContinue ? `<button type="button" data-act="tool-continue" data-i="${idx}" aria-label="Continue after tool message ${num}"${dis}>CONTINUE</button>` : "")
         : `<button type="button" data-act="edit" data-i="${idx}" aria-label="Edit user message ${num}"${dis}>EDIT</button>`) +
     `<button type="button" data-act="del" data-i="${idx}" aria-label="Delete ${roleLabel} message ${num}"${dis}>DELETE</button></div>`;
@@ -1086,7 +1114,7 @@ function render() {
   activeState = null;
   const log = $("#log");
   if (!msgs.length) {
-    log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
+    log.innerHTML = `<div class="empty"><div class="hero">MacSeek</div>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
   const atBottom = isAtBottom(log);
@@ -1153,20 +1181,71 @@ $("#log").addEventListener("keydown", (e) => {
   }
 });
 
+// ---------- clipboard ----------
+async function copyText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+function flashCopyState(btn, ok, idleLabel) {
+  clearTimeout(btn._copyTimer);
+  btn.textContent = ok ? "COPIED" : "COPY FAILED";
+  if (btn.classList) {
+    btn.classList.toggle("copied", ok);
+    btn.classList.toggle("copy-failed", !ok);
+  }
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = idleLabel;
+    if (btn.classList) btn.classList.remove("copied", "copy-failed");
+  }, 900);
+}
+
 $("#log").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]"); if (!b || busy) return;
-  const i = Number(b.dataset.i), act = b.dataset.act;
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const act = b.dataset.act;
+  if (act === "copy-code") {
+    const code = b.closest("pre")?.querySelector("code")?.textContent ?? "";
+    const ok = await copyText(code);
+    flashCopyState(b, ok, "COPY");
+    return;
+  }
+  const i = Number(b.dataset.i);
   if (act === "copy") {
     const m = msgs[i];
-    const txt = m.content || (m.tool_calls ? JSON.stringify(m.tool_calls, null, 2) : "");
-    await navigator.clipboard.writeText(txt);
-    b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return;
+    const txt = m ? (m.content || (m.tool_calls ? JSON.stringify(m.tool_calls, null, 2) : "")) : "";
+    const ok = await copyText(txt);
+    flashCopyState(b, ok, "COPY");
+    return;
   }
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
+  if (busy) return;
+  if (act === "del") {
+    msgs.splice(i, 1); save(); render();
+    if (!msgs.length) { $("#input").focus(); return; }
+    const targetIdx = Math.min(i, msgs.length - 1);
+    ($(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) || $("#input")).focus();
+    return;
+  }
   if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
   if (act === "regen") {
     if (!ensureValidTools()) return;
-    msgs.splice(i); save(); render(); generate(); return;
+    msgs.splice(i); save(); render(); generate(); $("#send").focus(); return;
   }
   if (act === "tool-save" || act === "tool-submit") {
     const callId = b.dataset.callId;
@@ -1212,7 +1291,7 @@ function setBusy(b) {
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
   $("#newchat").disabled = b;
-  document.querySelectorAll("#log .msg .tools button").forEach((btn) => { btn.disabled = b; });
+  document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => { btn.disabled = b; });
 }
 function buildBody() {
   const out = [];
@@ -1468,7 +1547,12 @@ async function loadProps() {
 
 // ---------- API box ----------
 renderApiBox();
-document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", () => navigator.clipboard.writeText(b.querySelector("code").textContent)));
+document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", async () => {
+  const ok = await copyText(b.querySelector("code").textContent);
+  clearTimeout(b._copyTimer);
+  b.dataset.copyState = ok ? "COPIED" : "COPY FAILED";
+  b._copyTimer = setTimeout(() => { delete b.dataset.copyState; }, 900);
+}));
 
 setSettingsOpen(!mobileMQ.matches); renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
