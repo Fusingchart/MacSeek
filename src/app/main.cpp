@@ -308,7 +308,7 @@ void usage() {
           "  tokenize     text -> token ids (llama-tokenize compatible output)\n"
           "  detok        token ids -> text\n"
           "  chat-format  render a chat request with the DeepSeek V4.1 template\n"
-          "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --max-tokens, --ui, --echo)\n"
+          "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --mmproj, --max-tokens, --ui, --echo)\n"
           "  gen | bench | logits | snapshot   (integration hooks)\n");
 }
 

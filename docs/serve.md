@@ -14,5 +14,32 @@
   decoding (`MACSEEK_SPEC=8` default; pre-warmed via `warmup_verify()` at startup; pass `MACSEEK_SPEC=0` or `--spec 0`
   to disable). Output is bit-identical to single-token decode.
 - Responses carry llama.cpp-style `timings` (prompt_n, cache_n, prompt_per_second, predicted_per_second).
-- Prefix reuse: a follow-up turn only prefills the new tokens (snapshot after the last <｜Assistant｜>).
+- Prefix reuse: a follow-up turn only prefills the new tokens (snapshot after the last <｜Assistant｜>). For multimodal
+  conversations, prefix/snapshot reuse is image-aware (`hist_imgs_` / `snap_imgs_`): cached state is reused only when
+  every image span in the prefix matches in start offset, token count, and content hash (and never splits an image span).
 - One model process at a time (tools/modellock.sh); stop it with Ctrl+C before running benchmarks.
+
+## Multimodal / vision
+
+- **Loading / disabling `mmproj`:** `macseek serve --mmproj <path|none>` sets `MACSEEK_MMPROJ`. When unset, MacSeek
+  auto-discovers `*mmproj*.gguf` in `MACSEEK_MODEL_DIR` or beside the model file (~1.1 GiB GPU memory allocated before
+  expert arena sizing). Set `MACSEEK_MMPROJ=none` (or `0`, `off`, `false`) or pass `--mmproj none` to disable vision and
+  keep text-only mode.
+- **Request format:** `POST /v1/chat/completions` accepts `image_url` and `image` content blocks in message content arrays.
+- **Inline-only restriction:** In HTTP server mode (`allow_local_file=false`), only inline base64 payloads and `data:`
+  URLs are accepted; local file paths and remote URLs are rejected.
+- **HTTP status codes:**
+  - `400 Bad Request` — `mmproj` not loaded, invalid JSON or image payload, unsupported URL/source, projector dimension
+    mismatch, or image placeholder count mismatch.
+  - `413 Payload Too Large` — request exceeds any `MACSEEK_VISION_MAX_*` pre-decode limit (image count, compressed byte
+    size, edge dimension, per-image pixels, or cumulative request pixels).
+- **Pre-decode vision limits (`src/model/vision.hpp`):**
+
+| Env var | Default | Meaning |
+|---|---:|---|
+| `MACSEEK_VISION_MAX_IMAGES` | `16` | Max image blocks per request |
+| `MACSEEK_VISION_MAX_EDGE` | `16384` | Max width or height of a single image (pixels) |
+| `MACSEEK_VISION_MAX_IMAGE_PIXELS` | `36000000` | Max decoded pixels per image |
+| `MACSEEK_VISION_MAX_REQUEST_PIXELS` | `72000000` | Max cumulative decoded pixels across all images in a request |
+| `MACSEEK_VISION_MAX_IMAGE_BYTES` | `33554432` | Max compressed bytes per image (32 MiB) |
+
