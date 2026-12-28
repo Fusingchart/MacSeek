@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/env.hpp"
 #include "tok/tokenizer.hpp"
 
 namespace ms::ds41 {
@@ -34,6 +35,7 @@ class SpecDrafter {
     bool use_rare = true;    // enable Tier 7 IDF rare-token + subword identifier completion
     bool use_indent = true;  // enable Tier 8 structural line-indentation carry-over
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
+    int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
   };
 
@@ -208,10 +210,8 @@ class SpecDrafter {
   }
 
   void reset_stats() {
-    // Measured warm wall-time curves (ms/step @ 45.4 GiB M5 Pro after Wave 9C/10C):
-    const float hits[9]  = {0.f, 39.0f, 50.5f, 62.0f, 74.0f, 90.0f, 107.0f, 125.0f, 143.0f};
-    const float miss[9]  = {0.f, 39.0f, 58.0f, 71.0f, 85.0f, 102.0f, 120.0f, 138.0f, 156.0f};
-    for (int k = 0; k < 9; k++) { cost_hit_[k] = hits[k]; cost_miss_[k] = miss[k]; k_seen_[k] = 0; }
+    norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
+    for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
     // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Indent
     const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
     const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 4.0f, 3.8f};
@@ -711,6 +711,14 @@ class SpecDrafter {
         const float alpha = k_seen_[1] < 8 ? (1.0f / (float)(k_seen_[1] + 2)) : 0.12f;
         float clamped = std::min((float)step_ms, cost_hit_[1] * 1.50f);
         cost_hit_[1] = cost_miss_[1] = (1.0f - alpha) * cost_hit_[1] + alpha * clamped;
+        if (norm_curve_) {
+          for (int j = 2; j <= 8; j++) {
+            if (k_seen_[j] == 0) {
+              cost_hit_[j] = cost_hit_[1] * kHitRatio[j];
+              cost_miss_[j] = cost_hit_[1] * kMissRatio[j];
+            }
+          }
+        }
       } else {
         float& dst = (keep == k) ? cost_hit_[k] : cost_miss_[k];
         float clamped = std::min((float)step_ms, dst * 1.45f);
@@ -745,6 +753,7 @@ class SpecDrafter {
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
+  bool norm_curve_enabled() const { return norm_curve_; }
 
   int cursor_pos() const { return cursor_pos_; }
   int cursor_stale() const { return cursor_stale_; }
@@ -764,6 +773,20 @@ class SpecDrafter {
   }
 
  private:
+  // Measured warm wall-time curves (ms/step @ 45.4 GiB M5 Pro after Wave 9C/10C) and dimensionless ratios vs K=1 (39.0 ms):
+  static constexpr float kBaseK1Ms = 39.0f;
+  static constexpr float kLegacyHits[9] = {0.f, 39.0f, 50.5f, 62.0f, 74.0f, 90.0f, 107.0f, 125.0f, 143.0f};
+  static constexpr float kLegacyMiss[9] = {0.f, 39.0f, 58.0f, 71.0f, 85.0f, 102.0f, 120.0f, 138.0f, 156.0f};
+  static constexpr float kHitRatio[9] = {
+      0.f,
+      39.0f / kBaseK1Ms, 50.5f / kBaseK1Ms, 62.0f / kBaseK1Ms, 74.0f / kBaseK1Ms,
+      90.0f / kBaseK1Ms, 107.0f / kBaseK1Ms, 125.0f / kBaseK1Ms, 143.0f / kBaseK1Ms,
+  };
+  static constexpr float kMissRatio[9] = {
+      0.f,
+      39.0f / kBaseK1Ms, 58.0f / kBaseK1Ms, 71.0f / kBaseK1Ms, 85.0f / kBaseK1Ms,
+      102.0f / kBaseK1Ms, 120.0f / kBaseK1Ms, 138.0f / kBaseK1Ms, 156.0f / kBaseK1Ms,
+  };
   static constexpr int kNumTiers = 9;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Ind
   static constexpr size_t kSufSize  = 1 << 18;  // 262K 3-gram heads
   static constexpr size_t kTriSize  = 1 << 18;  // 262K top-4 trigram buckets
@@ -931,6 +954,7 @@ class SpecDrafter {
   float cost_hit_[9] = {};
   float cost_miss_[9] = {};
   int k_seen_[9] = {};
+  bool norm_curve_ = true;
   long tier_props_[kNumTiers] = {};
   long tier_hits_[kNumTiers] = {};
   float tier_pred_sum_[kNumTiers] = {};
