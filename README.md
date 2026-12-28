@@ -82,6 +82,7 @@ Full methodology and raw numbers: [docs/modules/oracle.md](docs/modules/oracle.m
 - **Engram memory** (DeepSeek's n-gram lookup table, 84.5–110.6 GB, in-GGUF or standalone external Engram GGUF via `--engram` / `MACSEEK_ENGRAM`) is fetched row by row from SSD and overlapped with computation, adding only ~0.02 ms in decode.
 - **Instant follow-ups and save/resume.** State snapshots let a chat turn prefill only the new tokens, and a 200K context can be saved and reloaded bit-exactly.
 - **OpenAI-compatible server and built-in web chat.** Streaming, tool calls, reasoning content, GPU sampling, and a chat UI at `http://127.0.0.1:8080`.
+- **Native Metal 4 vision.** Optional `mmproj` support (SigLIP2 ViT + 3×3 aligner) for multimodal requests on `/v1/chat/completions`; see [docs/serve.md](docs/serve.md).
 - **Every optimization is switchable.** Each sits behind a `MACSEEK_*` env var with the simple, correct path as a fallback.
 
 <details>
@@ -175,7 +176,7 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF \
   --revision 8a6ec9cf118e785a362ea94ee123c61c70553be6
 ```
 
-> **Note:** Downloads resume automatically if interrupted. You only need the main split `.gguf` files (`00001-of-00005` … `00005-of-00005` for Unsloth 1214/1017, or `00001-of-00007` … `00007-of-00007` for AtomicChat 1214). The optional `mmproj` (vision) and `DSpark` (draft) files are not needed and are ignored by MacSeek. Keep all split files on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill.
+> **Note:** Downloads resume automatically if interrupted. You only need the main split `.gguf` files (`00001-of-00005` … `00005-of-00005` for Unsloth 1214/1017, or `00001-of-00007` … `00007-of-00007` for AtomicChat 1214) for text-only use. If an optional `*mmproj*.gguf` vision projector is present in `MACSEEK_MODEL_DIR` or beside the model, MacSeek auto-discovers and loads it unless `MACSEEK_MMPROJ` is set to `none`, `0`, `off`, or `false` (or `--mmproj none` is passed); `DSpark` (draft) files remain unused. Keep all split files on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill.
 
 ### 2. Where MacSeek looks (and how to use an existing download)
 
@@ -233,7 +234,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-- Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`, `/v1/models`, `/health`, `/props`, and live engine stats at `/v1/stats`
+- Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`, multimodal `image_url` / `image` blocks), `/v1/completions`, `/v1/models`, `/health`, `/props`, and live engine stats at `/v1/stats`
+- Vision: `--mmproj <path|none>` or `MACSEEK_MMPROJ` (auto-discovers `*mmproj*.gguf` unless disabled with `none`/`0`/`off`/`false`); see [docs/serve.md](docs/serve.md) for limits and error codes
 - Sampling: temperature, top_p, top_k, min_p, penalties, seed, stop, logit_bias
 - Thinking mode: `reasoning_effort` or `chat_template_kwargs.thinking_mode`
 - Details: [docs/serve.md](docs/serve.md)

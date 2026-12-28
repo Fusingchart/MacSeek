@@ -1,5 +1,6 @@
 // Pure-CPU unit tests for ms::IoPool: single/batch submit (empty & non-empty), cancellation, promotion,
-// queued_prefetch_requests, global tag==0 priority scheduling, on_chunk / scratch path, and error accounting.
+// queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, mixed promote+submit shared
+// batch_id two-phase wait_gu() ordering, on_chunk / scratch path, error accounting, and multi-threaded integrity.
 #include "store/io_pool.hpp"
 
 #include <unistd.h>
@@ -18,6 +19,26 @@
 using namespace ms;
 
 namespace {
+
+struct ScopedEnv {
+  std::string name;
+  bool had = false;
+  std::string prev;
+
+  ScopedEnv(const char* k, const char* val) : name(k) {
+    if (const char* cur = getenv(k)) {
+      had = true;
+      prev = cur;
+    }
+    if (val) setenv(k, val, 1);
+    else unsetenv(k);
+  }
+
+  ~ScopedEnv() {
+    if (had) setenv(name.c_str(), prev.c_str(), 1);
+    else unsetenv(name.c_str());
+  }
+};
 
 struct TempFile {
   int fd = -1;
@@ -89,7 +110,46 @@ struct Gate {
     released = true;
     cv.notify_all();
   }
+
+  IoRequestPtr make_blocker(int fd) {
+    auto r = std::make_shared<IoRequest>();
+    r->priority = 0;
+    r->chunks.push_back({fd, 0, 64, nullptr, 0});
+    r->on_chunk = [this](IoRequest&, size_t, const char*, long long) { arrive_and_wait(); };
+    return r;
+  }
 };
+
+struct DispatchEvent {
+  int group;
+  int req;
+  uint32_t tag;
+};
+
+IoRequestPtr make_tagged_request(
+    int fd, int group_id, int req_id, int n_gu, int n_down, int prio,
+    std::vector<char>& dst, std::mutex& log_mu, std::vector<DispatchEvent>& log,
+    std::atomic<int>& gu_done_count, Latch& latch) {
+  constexpr uint32_t kChunk = 256;
+  dst.assign((size_t)(n_gu + n_down) * kChunk, 0);
+  auto r = std::make_shared<IoRequest>();
+  r->priority = prio;
+  for (int i = 0; i < n_gu; i++) {
+    uint64_t off = (uint64_t)((group_id * 32 + req_id * 4 + i) * kChunk);
+    r->chunks.push_back({fd, off, kChunk, dst.data() + (size_t)i * kChunk, 0u});
+  }
+  for (int i = 0; i < n_down; i++) {
+    uint64_t off = (uint64_t)((group_id * 32 + req_id * 4 + n_gu + i) * kChunk);
+    r->chunks.push_back({fd, off, kChunk, dst.data() + (size_t)(n_gu + i) * kChunk, 1u});
+  }
+  r->on_chunk = [group_id, req_id, &log_mu, &log](IoRequest& req, size_t ci, const char*, long long) {
+    std::lock_guard<std::mutex> lk(log_mu);
+    log.push_back({group_id, req_id, req.chunks[ci].tag});
+  };
+  r->on_gu_done = [&gu_done_count]() { gu_done_count.fetch_add(1, std::memory_order_relaxed); };
+  r->on_done = [&latch](IoRequest&) { latch.count_down(); };
+  return r;
+}
 
 bool test_empty_and_batch_submit(const TempFile& tf) {
   bool ok = true;
@@ -485,16 +545,368 @@ bool test_scratch_on_chunk_and_errors(const TempFile& tf) {
   return ok;
 }
 
+// MACSEEK_IOPOOL_BATCH_SCOPE=1 finishes all Group 0 tag==1 chunks before popping Group 1 tag==0 chunks.
+bool test_batch_scoped_two_groups(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(4);
+  std::vector<char> bufs[4];
+
+  std::vector<IoRequestPtr> g0, g1;
+  g0.push_back(make_tagged_request(tf.fd, 0, 0, 2, 2, 0, bufs[0], log_mu, log, gu_done, latch));
+  g0.push_back(make_tagged_request(tf.fd, 0, 1, 2, 2, 0, bufs[1], log_mu, log, gu_done, latch));
+  g1.push_back(make_tagged_request(tf.fd, 1, 0, 2, 2, 0, bufs[2], log_mu, log, gu_done, latch));
+  g1.push_back(make_tagged_request(tf.fd, 1, 1, 2, 2, 0, bufs[3], log_mu, log, gu_done, latch));
+  auto g0_r0 = g0[0], g0_r1 = g0[1], g1_r0 = g1[0], g1_r1 = g1[1];
+
+  pool.submit(g0);
+  pool.submit(g1);
+  ok &= g0_r0->batch_id != 0 && g0_r0->batch_id == g0_r1->batch_id;
+  ok &= g1_r0->batch_id != 0 && g1_r0->batch_id == g1_r1->batch_id;
+  ok &= g0_r0->batch_id != g1_r0->batch_id;
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == 16;
+  ok &= gu_done.load() == 4;
+
+  int last_g0_tag0 = -1, first_g0_tag1 = 1000, last_g0_tag1 = -1;
+  int first_g1_tag0 = 1000, last_g1_tag0 = -1, first_g1_tag1 = 1000;
+  for (int i = 0; i < (int)log.size(); i++) {
+    const auto& e = log[i];
+    if (e.group == 0 && e.tag == 0) last_g0_tag0 = i;
+    if (e.group == 0 && e.tag == 1) { if (first_g0_tag1 == 1000) first_g0_tag1 = i; last_g0_tag1 = i; }
+    if (e.group == 1 && e.tag == 0) { if (first_g1_tag0 == 1000) first_g1_tag0 = i; last_g1_tag0 = i; }
+    if (e.group == 1 && e.tag == 1) { if (first_g1_tag1 == 1000) first_g1_tag1 = i; }
+  }
+  ok &= last_g0_tag0 < first_g0_tag1;
+  ok &= last_g0_tag1 < first_g1_tag0;
+  ok &= last_g1_tag0 < first_g1_tag1;
+
+  printf("batch_scoped_two_groups: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Single 6-request decode batch still completes all tag==0 chunks before any tag==1 chunk.
+bool test_single_decode_batch_gu_parity(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  constexpr int kExperts = 6;
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(kExperts);
+  std::vector<char> bufs[kExperts];
+  std::vector<IoRequestPtr> batch;
+  for (int i = 0; i < kExperts; i++) {
+    batch.push_back(make_tagged_request(tf.fd, 0, i, 2, 2, 0, bufs[i], log_mu, log, gu_done, latch));
+  }
+  pool.submit(batch);
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == (size_t)(kExperts * 4);
+  ok &= gu_done.load() == kExperts;
+
+  int last_tag0 = -1, first_tag1 = 1000;
+  for (int i = 0; i < (int)log.size(); i++) {
+    if (log[i].tag == 0) last_tag0 = i;
+    else if (first_tag1 == 1000) first_tag1 = i;
+  }
+  ok &= last_tag0 == kExperts * 2 - 1 && first_tag1 == kExperts * 2;
+
+  printf("single_decode_batch_gu_parity: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Two ungrouped promote() calls (default batch_id=0) on requests from one q_[1] batch receive distinct batch_ids.
+bool test_promoted_prefetch_distinct_batch_ids(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(2);
+  std::vector<char> bufs[2];
+
+  std::vector<IoRequestPtr> pf;
+  pf.push_back(make_tagged_request(tf.fd, 0, 0, 2, 2, 1, bufs[0], log_mu, log, gu_done, latch));
+  pf.push_back(make_tagged_request(tf.fd, 1, 0, 2, 2, 1, bufs[1], log_mu, log, gu_done, latch));
+  auto r0 = pf[0], r1 = pf[1];
+
+  pool.submit(pf);
+  const uint64_t pf_bid0 = r0->batch_id;
+  const uint64_t pf_bid1 = r1->batch_id;
+  ok &= pf_bid0 != 0 && pf_bid0 == pf_bid1;
+
+  pool.promote(r0.get());
+  pool.promote(r1.get());
+  ok &= r0->batch_id != pf_bid0 && r1->batch_id != pf_bid1;
+  ok &= r0->batch_id != r1->batch_id;
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == 8;
+  int last_r0_tag1 = -1, first_r1_tag0 = 1000;
+  for (int i = 0; i < (int)log.size(); i++) {
+    if (log[i].group == 0 && log[i].tag == 1) last_r0_tag1 = i;
+    if (log[i].group == 1 && log[i].tag == 0 && first_r1_tag0 == 1000) first_r1_tag0 = i;
+  }
+  ok &= last_r0_tag1 < first_r1_tag0;
+
+  printf("promoted_prefetch_distinct_batch_ids: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Regression test: mixing promoted prefetches and newly submitted misses for the same ensure() call must share
+// ONE batch_id under MACSEEK_IOPOOL_BATCH_SCOPE=1 so two-phase wait_gu() dispatches all tag==0 across both
+// promoted and newly submitted requests before any tag==1, while still isolating subsequent demand batches.
+bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+
+  // 1. Atomic promote_and_submit() path (used by ExpertCache::ensure())
+  {
+    IoPool pool(1);
+    Gate gate;
+    pool.submit(gate.make_blocker(tf.fd));
+    gate.wait_arrived();
+
+    std::mutex log_mu;
+    std::vector<DispatchEvent> log;
+    std::atomic<int> gu_done{0};
+    Latch latch(6);
+    std::vector<char> bufs[6];
+
+    // Queue 2 prefetches in q_[1]
+    auto pf0 = make_tagged_request(tf.fd, 0, 0, 2, 2, 1, bufs[0], log_mu, log, gu_done, latch);
+    auto pf1 = make_tagged_request(tf.fd, 0, 1, 2, 2, 1, bufs[1], log_mu, log, gu_done, latch);
+    std::vector<IoRequestPtr> pf_batch = {pf0, pf1};
+    pool.submit(pf_batch);
+    const uint64_t orig_pf_bid = pf0->batch_id;
+    ok &= orig_pf_bid != 0 && pf1->batch_id == orig_pf_bid;
+    ok &= pool.queued_prefetch_requests() == 2;
+
+    // Group 0 ensure(): promote pf0 + pf1 (plus duplicate pf0) and submit new misses miss0 + miss1 (plus empty req)
+    auto miss0 = make_tagged_request(tf.fd, 0, 2, 2, 2, 0, bufs[2], log_mu, log, gu_done, latch);
+    auto miss1 = make_tagged_request(tf.fd, 0, 3, 2, 2, 0, bufs[3], log_mu, log, gu_done, latch);
+    std::atomic<int> empty_gu{0}, empty_done{0};
+    auto empty_req = std::make_shared<IoRequest>();
+    empty_req->on_gu_done = [&] { empty_gu++; };
+    empty_req->on_done = [&](IoRequest&) { empty_done++; };
+
+    const uint64_t g0_bid = pool.next_batch_id();
+    std::vector<IoRequestPtr> to_promote = {pf0, pf1, pf0};
+    std::vector<IoRequestPtr> to_submit = {empty_req, miss0, miss1};
+    pool.promote_and_submit(to_promote, to_submit, g0_bid);
+
+    ok &= to_promote.empty() && to_submit.empty();
+    ok &= pool.queued_prefetch_requests() == 0;
+    ok &= empty_gu.load() == 1 && empty_done.load() == 1 && empty_req->batch_id == 0;
+    ok &= pf0->batch_id == g0_bid && pf1->batch_id == g0_bid && miss0->batch_id == g0_bid && miss1->batch_id == g0_bid;
+    ok &= g0_bid != orig_pf_bid;
+
+    // Group 1 ensure(): separate demand batch queued behind Group 0
+    auto g1_r0 = make_tagged_request(tf.fd, 1, 0, 2, 2, 0, bufs[4], log_mu, log, gu_done, latch);
+    auto g1_r1 = make_tagged_request(tf.fd, 1, 1, 2, 2, 0, bufs[5], log_mu, log, gu_done, latch);
+    std::vector<IoRequestPtr> g1_batch = {g1_r0, g1_r1};
+    pool.submit(g1_batch);
+    ok &= g1_r0->batch_id != 0 && g1_r0->batch_id == g1_r1->batch_id && g1_r0->batch_id != g0_bid;
+
+    gate.release();
+    latch.wait();
+
+    ok &= log.size() == 24;
+    ok &= gu_done.load() == 6;
+
+    int last_g0_tag0 = -1, first_g0_tag1 = 1000, last_g0_tag1 = -1;
+    int first_g1_tag0 = 1000, last_g1_tag0 = -1, first_g1_tag1 = 1000;
+    for (int i = 0; i < (int)log.size(); i++) {
+      const auto& e = log[i];
+      if (e.group == 0 && e.tag == 0) last_g0_tag0 = i;
+      if (e.group == 0 && e.tag == 1) { if (first_g0_tag1 == 1000) first_g0_tag1 = i; last_g0_tag1 = i; }
+      if (e.group == 1 && e.tag == 0) { if (first_g1_tag0 == 1000) first_g1_tag0 = i; last_g1_tag0 = i; }
+      if (e.group == 1 && e.tag == 1) { if (first_g1_tag1 == 1000) first_g1_tag1 = i; }
+    }
+    // All 8 tag==0 chunks across promoted pf0/pf1 AND newly submitted miss0/miss1 run before any Group 0 tag==1.
+    ok &= last_g0_tag0 == 7 && first_g0_tag1 == 8;
+    // All Group 0 tag==1 chunks finish before Group 1 tag==0 begins (no cross-lease starvation).
+    ok &= last_g0_tag1 == 15 && first_g1_tag0 == 16;
+    // Within Group 1, all tag==0 finish before tag==1.
+    ok &= last_g1_tag0 == 19 && first_g1_tag1 == 20;
+  }
+
+  // 2. Explicit shared batch_id via next_batch_id() + promote(r, bid) + submit(rs, bid)
+  {
+    IoPool pool(1);
+    Gate gate;
+    pool.submit(gate.make_blocker(tf.fd));
+    gate.wait_arrived();
+
+    std::mutex log_mu;
+    std::vector<DispatchEvent> log;
+    std::atomic<int> gu_done{0};
+    Latch latch(3);
+    std::vector<char> bufs[3];
+
+    auto pf = make_tagged_request(tf.fd, 0, 0, 2, 2, 1, bufs[0], log_mu, log, gu_done, latch);
+    pool.submit(pf);
+
+    const uint64_t bid = pool.next_batch_id();
+    pool.promote(pf.get(), bid);
+    auto miss = make_tagged_request(tf.fd, 0, 1, 2, 2, 0, bufs[1], log_mu, log, gu_done, latch);
+    std::vector<IoRequestPtr> misses = {miss};
+    pool.submit(misses, bid);
+
+    auto g1 = make_tagged_request(tf.fd, 1, 0, 2, 2, 0, bufs[2], log_mu, log, gu_done, latch);
+    pool.submit(g1);
+
+    ok &= pf->batch_id == bid && miss->batch_id == bid && g1->batch_id != bid;
+
+    gate.release();
+    latch.wait();
+
+    ok &= log.size() == 12;
+    ok &= gu_done.load() == 3;
+
+    int last_g0_tag0 = -1, first_g0_tag1 = 1000, last_g0_tag1 = -1, first_g1_tag0 = 1000;
+    for (int i = 0; i < (int)log.size(); i++) {
+      const auto& e = log[i];
+      if (e.group == 0 && e.tag == 0) last_g0_tag0 = i;
+      if (e.group == 0 && e.tag == 1) { if (first_g0_tag1 == 1000) first_g0_tag1 = i; last_g0_tag1 = i; }
+      if (e.group == 1 && e.tag == 0 && first_g1_tag0 == 1000) first_g1_tag0 = i;
+    }
+    ok &= last_g0_tag0 == 3 && first_g0_tag1 == 4;
+    ok &= last_g0_tag1 == 7 && first_g1_tag0 == 8;
+  }
+
+  printf("mixed_promote_and_submit_shared_batch: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// MACSEEK_IOPOOL_BATCH_SCOPE=0 (and unset) preserves legacy global tag==0 lookahead.
+bool test_legacy_global_scan(const TempFile& tf, bool unset_env) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "0");
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(4);
+  std::vector<char> bufs[4];
+
+  std::vector<IoRequestPtr> g0, g1;
+  g0.push_back(make_tagged_request(tf.fd, 0, 0, 2, 2, 0, bufs[0], log_mu, log, gu_done, latch));
+  g0.push_back(make_tagged_request(tf.fd, 0, 1, 2, 2, 0, bufs[1], log_mu, log, gu_done, latch));
+  g1.push_back(make_tagged_request(tf.fd, 1, 0, 2, 2, 0, bufs[2], log_mu, log, gu_done, latch));
+  g1.push_back(make_tagged_request(tf.fd, 1, 1, 2, 2, 0, bufs[3], log_mu, log, gu_done, latch));
+
+  pool.submit(g0);
+  pool.submit(g1);
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == 16;
+  int last_g1_tag0 = -1, first_g0_tag1 = 1000;
+  for (int i = 0; i < (int)log.size(); i++) {
+    if (log[i].group == 1 && log[i].tag == 0) last_g1_tag0 = i;
+    if (log[i].group == 0 && log[i].tag == 1 && first_g0_tag1 == 1000) first_g0_tag1 = i;
+  }
+  ok &= last_g1_tag0 < first_g0_tag1;
+
+  printf("legacy_global_scan(%s): %s\n", unset_env ? "unset" : "0", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Multi-threaded concurrent batch reads preserve exact bytes and callbacks under batch scoping.
+bool test_multithreaded_batch_scoped_integrity(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+  IoPool pool(4);
+
+  constexpr int kBatches = 4;
+  constexpr int kReqsPerBatch = 4;
+  constexpr int kTotal = kBatches * kReqsPerBatch;
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(kTotal);
+  std::vector<char> bufs[kTotal];
+  std::vector<IoRequestPtr> all_reqs;
+
+  for (int b = 0; b < kBatches; b++) {
+    std::vector<IoRequestPtr> batch;
+    for (int i = 0; i < kReqsPerBatch; i++) {
+      int idx = b * kReqsPerBatch + i;
+      auto r = make_tagged_request(tf.fd, b % 2, i, 2, 2, 0, bufs[idx], log_mu, log, gu_done, latch);
+      all_reqs.push_back(r);
+      batch.push_back(std::move(r));
+    }
+    pool.submit(batch);
+  }
+  latch.wait();
+
+  ok &= gu_done.load() == kTotal;
+  for (int idx = 0; idx < kTotal; idx++) {
+    const auto& r = all_reqs[idx];
+    ok &= r->errors.load() == 0;
+    for (size_t ci = 0; ci < r->chunks.size(); ci++) {
+      const auto& c = r->chunks[ci];
+      ok &= memcmp(c.dst, tf.data.data() + c.off, c.len) == 0;
+    }
+  }
+
+  printf("multithreaded_batch_scoped_integrity: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
-  TempFile tf(16384);
+  TempFile tf(64 * 1024);
   bool ok = true;
   ok &= test_empty_and_batch_submit(tf);
   ok &= test_cancel_queued_and_inflight(tf);
   ok &= test_promote_and_queued_prefetch(tf);
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
+  ok &= test_batch_scoped_two_groups(tf);
+  ok &= test_single_decode_batch_gu_parity(tf);
+  ok &= test_promoted_prefetch_distinct_batch_ids(tf);
+  ok &= test_mixed_promote_and_submit_shared_batch(tf);
+  ok &= test_legacy_global_scan(tf, false);
+  ok &= test_legacy_global_scan(tf, true);
+  ok &= test_multithreaded_batch_scoped_integrity(tf);
   printf(ok ? "test_store_io_pool: ALL OK\n" : "test_store_io_pool: FAILED\n");
   return ok ? 0 : 1;
 }

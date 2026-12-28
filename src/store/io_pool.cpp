@@ -23,30 +23,63 @@ IoPool::~IoPool() {
   for (auto& t : workers_) t.join();
 }
 
-void IoPool::submit(IoRequestPtr r) {
+uint64_t IoPool::next_batch_id() {
+  return next_batch_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void IoPool::submit(IoRequestPtr r, uint64_t batch_id) {
   r->remaining.store(r->chunks.size());
   size_t gu_cnt = 0;
   for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
   r->gu_remaining.store(gu_cnt);
-  if (r->chunks.empty()) { if (r->on_gu_done) r->on_gu_done(); if (r->on_done) r->on_done(*r); return; }
+  if (r->chunks.empty()) {
+    r->next = 0;
+    r->queued = false;
+    r->batch_id = 0;
+    if (r->on_gu_done) r->on_gu_done();
+    if (r->on_done) r->on_done(*r);
+    return;
+  }
   int p = r->priority ? 1 : 0;
   size_t n = r->chunks.size();
   {
     std::lock_guard<std::mutex> g(mu_);
-    r->next = 0; r->queued = true; r->batch_id = ++next_batch_;
+    r->next = 0; r->queued = true;
+    r->batch_id = batch_id ? batch_id : next_batch_id();
     q_[p].push_back(std::move(r));
   }
   (void)n;
   cv_.notify_one();
 }
 
-void IoPool::submit(std::vector<IoRequestPtr>& rs) {
+void IoPool::submit(std::vector<IoRequestPtr>& rs, uint64_t batch_id) {
+  std::vector<IoRequestPtr> none;
+  promote_and_submit(none, rs, batch_id);
+}
+
+void IoPool::promote_and_submit(std::vector<IoRequestPtr>& to_promote, std::vector<IoRequestPtr>& to_submit,
+                                uint64_t batch_id) {
+  if (to_promote.empty() && to_submit.empty()) return;
   size_t chunks = 0;
   std::vector<IoRequestPtr> empty;
   {
     std::lock_guard<std::mutex> g(mu_);
-    const uint64_t bid = rs.empty() ? 0 : ++next_batch_;
-    for (auto& r : rs) {
+    const uint64_t bid = batch_id ? batch_id : next_batch_id();
+    for (auto& pr : to_promote) {
+      IoRequest* r = pr.get();
+      if (!r || !r->queued || r->priority == 0) continue;
+      for (auto it = q_[1].begin(); it != q_[1].end(); ++it) {
+        if (it->get() == r) {
+          IoRequestPtr p = *it;
+          q_[1].erase(it);
+          p->priority = 0;
+          p->batch_id = bid;
+          q_[0].push_back(std::move(p));
+          break;
+        }
+      }
+    }
+    for (auto& r : to_submit) {
       r->remaining.store(r->chunks.size());
       size_t gu_cnt = 0;
       for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
@@ -65,7 +98,8 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
   }
   if (chunks > 1) cv_.notify_all();
   else if (chunks == 1) cv_.notify_one();
-  rs.clear();
+  to_promote.clear();
+  to_submit.clear();
   for (auto& r : empty) {
     if (r->on_gu_done) r->on_gu_done();
     if (r->on_done) r->on_done(*r);
@@ -77,7 +111,8 @@ size_t IoPool::queued_prefetch_requests() const {
   return q_[1].size();
 }
 
-void IoPool::promote(IoRequest* r) {
+void IoPool::promote(IoRequest* r, uint64_t batch_id) {
+  if (!r) return;
   std::lock_guard<std::mutex> g(mu_);
   if (!r->queued || r->priority == 0) return;
   for (auto it = q_[1].begin(); it != q_[1].end(); ++it)
@@ -85,7 +120,7 @@ void IoPool::promote(IoRequest* r) {
       IoRequestPtr p = *it;
       q_[1].erase(it);
       p->priority = 0;
-      p->batch_id = ++next_batch_;
+      p->batch_id = batch_id ? batch_id : next_batch_id();
       q_[0].push_back(std::move(p));
       return;
     }

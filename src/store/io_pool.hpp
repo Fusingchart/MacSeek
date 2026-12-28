@@ -50,9 +50,13 @@ class IoPool {
   explicit IoPool(int threads, size_t scratch_bytes = 64 << 10);
   ~IoPool();
   IoPool(const IoPool&) = delete; IoPool& operator=(const IoPool&) = delete;
-  void submit(IoRequestPtr r);       // r->priority selects the queue
-  void submit(std::vector<IoRequestPtr>& rs);   // batch: one lock + one wake-up for all (cleared on return)
-  void promote(IoRequest* r);        // move a queued low-priority request to the demand queue (no-op otherwise)
+  uint64_t next_batch_id();          // allocate a unique non-zero batch_id to group promote/submit calls
+  void submit(IoRequestPtr r, uint64_t batch_id = 0);       // r->priority selects the queue
+  void submit(std::vector<IoRequestPtr>& rs, uint64_t batch_id = 0);   // batch: one lock + one wake-up for all (cleared on return)
+  void promote(IoRequest* r, uint64_t batch_id = 0);        // move a queued low-priority request to the demand queue (no-op otherwise)
+  // Atomically promote queued low-priority requests and submit new requests under one shared batch_id (both vectors cleared).
+  void promote_and_submit(std::vector<IoRequestPtr>& to_promote, std::vector<IoRequestPtr>& to_submit,
+                          uint64_t batch_id = 0);
   void cancel(IoRequest* r);         // cancel unstarted chunks of a low-priority prefetch request
   size_t queued_prefetch_requests() const;
   int threads() const { return (int)workers_.size(); }
@@ -66,7 +70,7 @@ class IoPool {
   std::deque<IoRequestPtr> q_[2];
   bool stop_ = false;
   int idle_ = 0;
-  uint64_t next_batch_ = 0;
+  std::atomic<uint64_t> next_batch_{0};
   bool batch_scope_ = false;
   size_t scratch_;
   std::vector<std::thread> workers_;
