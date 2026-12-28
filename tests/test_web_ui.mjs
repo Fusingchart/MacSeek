@@ -224,11 +224,13 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "f-budget", "system", "tools-json", "tools-bar", "tools-status",
+    "chat", "log", "fields", "f-stop", "f-budget", "system", "tools-json", "tools-bar", "tools-status",
     "tools-format", "tools-clear", "tools-err", "composer-err",
     "schema-box", "schema-name", "schema-body", "schema-status", "schema-format",
     "resetdefaults", "greedy",
-    "togglesettings", "main", "composer", "input", "send", "hint-left",
+    "togglesettings", "main", "composer", "input", "attach", "file-input", "send", "hint-left",
+    "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
+    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
@@ -328,7 +330,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -709,6 +711,125 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("vision props load from /props without overwriting #hint-left or rerendering tray on refreshStats", async () => {
+  const imgA = { id: 1, name: "a.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,AAAA" };
+  const imgB = { id: 2, name: "b.png", type: "image/png", bytes: 200, width: 2000, height: 1000, dataUrl: "data:image/png;base64,BBBB" };
+  const h = createHarness([{ role: "user", content: "Look", images: [imgA] }]);
+
+  // Load /props with vision_loaded=false -> #attach disabled, #hint-left stays READY.
+  h.byId.get("hint-left").textContent = "READY";
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 12345678,
+          vision_loaded: false,
+          modalities: { vision: false },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), false);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 12345678);
+  assert.equal(h.byId.get("attach").disabled, true);
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+  assert.equal(h.byId.get("hint-left").textContent, "READY");
+
+  // Load /props with vision_loaded=true and custom vision_limits.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 50000000,
+          vision_loaded: true,
+          modalities: { vision: true },
+          vision_limits: {
+            max_images_per_request: 2,
+            max_image_edge: 4096,
+            max_image_pixels: 4000000,
+            max_request_pixels: 5000000,
+            max_image_bytes: 1000000,
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), true);
+  assert.equal(h.api.getVisionLimits().max_images_per_request, 2);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 50000000);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Stage an image: #tray-budget shows history + staged (1 + 1 = 2 IMG, 1.0 + 2.0 = 3.0 MP).
+  h.api.setStaged([imgB]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("tray-budget").textContent, "2 / 2 IMG · 3.0 / 5.0 MP (1 CHAT + 1 STAGED)");
+  const writesBefore = h.byId.get("tray-tiles").innerHTMLWrites;
+
+  // Stage a second image exceeding max_images_per_request (1 hist + 2 staged = 3 > 2), then dismiss error banner.
+  const imgC = { id: 3, name: "c.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,CCCC" };
+  h.api.setStaged([imgB, imgC]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("send").disabled, true);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+
+  const tilesWritesAfterStage = h.byId.get("tray-tiles").innerHTMLWrites;
+  assert.ok(tilesWritesAfterStage > writesBefore);
+
+  // Polling refreshStats() must NOT rewrite #tray-tiles or re-open the dismissed error banner.
+  await h.api.refreshStats();
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("tray-tiles").innerHTMLWrites, tilesWritesAfterStage);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+  const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
+  const badUrl = "javascript:alert(1)";
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Check",
+      images: [
+        { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
+        { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+      ],
+    },
+  ]);
+
+  assert.equal(h.api.safeImageUrl(badUrl), "");
+  assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
+  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
+  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
+  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // Tray tiles also escape dataUrl.
+  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  h.api.renderTray();
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(!trayHtml.includes('" onload="'));
+  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(!html.includes("#f5f5f5"));
+  assert.ok(!html.includes("#fafafa"));
 });
 
 test("drop_thinking defaults to true and includes past reasoning_content when explicitly false", () => {
