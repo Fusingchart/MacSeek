@@ -1,6 +1,10 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <dispatch/dispatch.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "model/vision.hpp"
 
@@ -133,44 +137,109 @@ ResampleCoeffs make_bicubic_coeffs(int in_size, int out_size) {
   return c;
 }
 
-// Separable RGB8 bicubic resize matching PIL.Image.resize(..., BICUBIC)
-void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
-  if (in_w == out_w && in_h == out_h) {
-    memcpy(dst, src, (size_t)in_w * in_h * 3);
-    return;
-  }
-  ResampleCoeffs cx = make_bicubic_coeffs(in_w, out_w);
-  ResampleCoeffs cy = make_bicubic_coeffs(in_h, out_h);
-  std::vector<uint8_t> horiz((size_t)in_h * out_w * 3);
-  for (int y = 0; y < in_h; y++) {
-    const uint8_t* srow = src + (size_t)y * in_w * 3;
-    uint8_t* drow = horiz.data() + (size_t)y * out_w * 3;
+constexpr uint64_t kResizeParallelPixelThreshold = 65536ull;
+
+void resize_horiz_rows(const uint8_t* __restrict__ src, uint8_t* __restrict__ horiz,
+                       int in_w, int out_w, int y0, int y1,
+                       const int* __restrict__ bounds, const float* __restrict__ kk, int ksize) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const size_t in_stride = (size_t)in_w * 3;
+  const size_t out_stride = (size_t)out_w * 3;
+  for (int y = y0; y < y1; y++) {
+    const uint8_t* __restrict__ srow = src + (size_t)y * in_stride;
+    uint8_t* __restrict__ drow = horiz + (size_t)y * out_stride;
     for (int xx = 0; xx < out_w; xx++) {
-      const int xmin = cx.bounds[xx * 2 + 0];
-      const int cnt = cx.bounds[xx * 2 + 1];
-      const float* k = cx.kk.data() + (size_t)xx * cx.ksize;
+      const int xmin = bounds[xx * 2 + 0];
+      const int cnt = bounds[xx * 2 + 1];
+      const float* __restrict__ k = kk + (size_t)xx * ksize;
       float r = 0.f, g = 0.f, b = 0.f;
-      for (int i = 0; i < cnt; i++) {
-        const uint8_t* p = srow + (size_t)(xmin + i) * 3;
+      const uint8_t* __restrict__ p = srow + (size_t)xmin * 3;
+      for (int i = 0; i < cnt; i++, p += 3) {
         const float w = k[i];
-        r += w * p[0]; g += w * p[1]; b += w * p[2];
+        r += w * (float)p[0];
+        g += w * (float)p[1];
+        b += w * (float)p[2];
       }
       drow[xx * 3 + 0] = (uint8_t)std::clamp((int)std::floor(r + 0.5f), 0, 255);
       drow[xx * 3 + 1] = (uint8_t)std::clamp((int)std::floor(g + 0.5f), 0, 255);
       drow[xx * 3 + 2] = (uint8_t)std::clamp((int)std::floor(b + 0.5f), 0, 255);
     }
   }
-  for (int yy = 0; yy < out_h; yy++) {
-    const int ymin = cy.bounds[yy * 2 + 0];
-    const int cnt = cy.bounds[yy * 2 + 1];
-    const float* k = cy.kk.data() + (size_t)yy * cy.ksize;
-    uint8_t* drow = dst + (size_t)yy * out_w * 3;
-    for (int xx = 0; xx < out_w * 3; xx++) {
-      float acc = 0.f;
-      for (int i = 0; i < cnt; i++) {
-        acc += k[i] * horiz[((size_t)(ymin + i) * out_w * 3) + xx];
+}
+
+void resize_vert_rows(const uint8_t* __restrict__ horiz, uint8_t* __restrict__ dst,
+                      int out_w, int y0, int y1,
+                      const int* __restrict__ bounds, const float* __restrict__ kk, int ksize) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const size_t row_bytes = (size_t)out_w * 3;
+  std::vector<float> acc_buf(row_bytes);
+  float* __restrict__ acc = acc_buf.data();
+  for (int yy = y0; yy < y1; yy++) {
+    const int ymin = bounds[yy * 2 + 0];
+    const int cnt = bounds[yy * 2 + 1];
+    const float* __restrict__ k = kk + (size_t)yy * ksize;
+    uint8_t* __restrict__ drow = dst + (size_t)yy * row_bytes;
+    if (cnt <= 0) {
+      memset(drow, 0, row_bytes);
+      continue;
+    }
+    {
+      const float w0 = k[0];
+      const uint8_t* __restrict__ srow0 = horiz + (size_t)ymin * row_bytes;
+      size_t xx = 0;
+#if defined(__ARM_NEON)
+      const float32x4_t vw0 = vdupq_n_f32(w0);
+      for (; xx + 16 <= row_bytes; xx += 16) {
+        const uint8x16_t u8 = vld1q_u8(srow0 + xx);
+        const uint16x8_t u16_lo = vmovl_u8(vget_low_u8(u8));
+        const uint16x8_t u16_hi = vmovl_u8(vget_high_u8(u8));
+        vst1q_f32(acc + xx +  0, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))),  vw0));
+        vst1q_f32(acc + xx +  4, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo))), vw0));
+        vst1q_f32(acc + xx +  8, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))),  vw0));
+        vst1q_f32(acc + xx + 12, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi))), vw0));
       }
-      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc + 0.5f), 0, 255);
+#endif
+      for (; xx < row_bytes; xx++) acc[xx] = w0 * (float)srow0[xx];
+    }
+    for (int i = 1; i < cnt; i++) {
+      const float w = k[i];
+      const uint8_t* __restrict__ srow = horiz + (size_t)(ymin + i) * row_bytes;
+      size_t xx = 0;
+#if defined(__ARM_NEON)
+      const float32x4_t vw = vdupq_n_f32(w);
+      for (; xx + 16 <= row_bytes; xx += 16) {
+        const uint8x16_t u8 = vld1q_u8(srow + xx);
+        const uint16x8_t u16_lo = vmovl_u8(vget_low_u8(u8));
+        const uint16x8_t u16_hi = vmovl_u8(vget_high_u8(u8));
+        vst1q_f32(acc + xx +  0, vaddq_f32(vld1q_f32(acc + xx +  0), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))),  vw)));
+        vst1q_f32(acc + xx +  4, vaddq_f32(vld1q_f32(acc + xx +  4), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo))), vw)));
+        vst1q_f32(acc + xx +  8, vaddq_f32(vld1q_f32(acc + xx +  8), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))),  vw)));
+        vst1q_f32(acc + xx + 12, vaddq_f32(vld1q_f32(acc + xx + 12), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi))), vw)));
+      }
+#endif
+      for (; xx < row_bytes; xx++) acc[xx] += w * (float)srow[xx];
+    }
+    size_t xx = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t v255  = vdupq_n_f32(255.0f);
+    for (; xx + 16 <= row_bytes; xx += 16) {
+      const float32x4_t f0 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  0), vhalf))));
+      const float32x4_t f1 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  4), vhalf))));
+      const float32x4_t f2 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  8), vhalf))));
+      const float32x4_t f3 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx + 12), vhalf))));
+      const uint16x8_t lo16 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f0)), vmovn_u32(vcvtq_u32_f32(f1)));
+      const uint16x8_t hi16 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f2)), vmovn_u32(vcvtq_u32_f32(f3)));
+      vst1q_u8(drow + xx, vcombine_u8(vmovn_u16(lo16), vmovn_u16(hi16)));
+    }
+#endif
+    for (; xx < row_bytes; xx++) {
+      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc[xx] + 0.5f), 0, 255);
     }
   }
 }
@@ -295,6 +364,53 @@ struct VisPso {
 };
 
 }  // namespace
+
+// Separable RGB8 bicubic resize matching PIL.Image.resize(..., BICUBIC)
+void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
+  if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return;
+  if (in_w == out_w && in_h == out_h) {
+    memcpy(dst, src, (size_t)in_w * (size_t)in_h * 3);
+    return;
+  }
+  ResampleCoeffs cx = make_bicubic_coeffs(in_w, out_w);
+  ResampleCoeffs cy = make_bicubic_coeffs(in_h, out_h);
+  std::vector<uint8_t> horiz((size_t)in_h * (size_t)out_w * 3);
+
+  uint8_t* horiz_ptr = horiz.data();
+  const int* cx_bounds = cx.bounds.data();
+  const float* cx_kk = cx.kk.data();
+  const int cx_ksize = cx.ksize;
+  const int* cy_bounds = cy.bounds.data();
+  const float* cy_kk = cy.kk.data();
+  const int cy_ksize = cy.ksize;
+
+  const uint64_t work_pixels = std::max((uint64_t)in_w * (uint64_t)in_h, (uint64_t)out_w * (uint64_t)out_h);
+  const bool use_parallel = work_pixels >= kResizeParallelPixelThreshold;
+
+  const int h_blk = std::max(16, (in_h + 31) / 32);
+  const size_t h_chunks = (size_t)((in_h + h_blk - 1) / h_blk);
+  if (!use_parallel || h_chunks <= 1) {
+    resize_horiz_rows(src, horiz_ptr, in_w, out_w, 0, in_h, cx_bounds, cx_kk, cx_ksize);
+  } else {
+    dispatch_apply(h_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+      const int y0 = (int)bi * h_blk;
+      const int y1 = std::min(in_h, y0 + h_blk);
+      resize_horiz_rows(src, horiz_ptr, in_w, out_w, y0, y1, cx_bounds, cx_kk, cx_ksize);
+    });
+  }
+
+  const int v_blk = std::max(16, (out_h + 31) / 32);
+  const size_t v_chunks = (size_t)((out_h + v_blk - 1) / v_blk);
+  if (!use_parallel || v_chunks <= 1) {
+    resize_vert_rows(horiz_ptr, dst, out_w, 0, out_h, cy_bounds, cy_kk, cy_ksize);
+  } else {
+    dispatch_apply(v_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+      const int y0 = (int)bi * v_blk;
+      const int y1 = std::min(out_h, y0 + v_blk);
+      resize_vert_rows(horiz_ptr, dst, out_w, y0, y1, cy_bounds, cy_kk, cy_ksize);
+    });
+  }
+}
 
 VisionLimits VisionLimits::from_env() {
   VisionLimits l;
