@@ -39,7 +39,7 @@ struct SettleConfig {
   uint64_t headroom = 3ull << 30;
   uint64_t cap = (uint64_t)(45.5 * 1073741824.0);
   uint64_t gpu_budget = 60ull << 30;
-  bool adaptive = true;                         // MACSEEK_SETTLE_ADAPTIVE (1 = adaptive, 0 = legacy 250 ms loop)
+  bool adaptive = false;                        // MACSEEK_SETTLE_ADAPTIVE (0 = legacy 250 ms loop [default], 1 = adaptive)
   int adaptive_max_probes = 200;                // up to 200 * 50 ms = 10.0 s ceiling
   int adaptive_interval_us = 50000;             // 50 ms probe interval
   uint64_t adaptive_delta_bytes = 64ull << 20;  // 64 MiB stability threshold

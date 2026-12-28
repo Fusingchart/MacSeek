@@ -36,6 +36,7 @@ constexpr uint64_t kGiB = 1ull << 30;
 
 void test_adaptive_settling() {
   SettleConfig cfg;
+  CHECK(!cfg.adaptive);  // MACSEEK_SETTLE_ADAPTIVE defaults to 0 (opt-in legacy 250 ms loop)
   cfg.planned = 2 * kGiB;
   cfg.headroom = 3 * kGiB;
   cfg.cap = (uint64_t)(45.5 * (double)kGiB);

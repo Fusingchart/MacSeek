@@ -609,7 +609,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     sc.headroom = headroom;
     sc.cap = cap;
     sc.gpu_budget = gpu_budget;
-    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 1) != 0;
+    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
     ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
   }
   uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0)

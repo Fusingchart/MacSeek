@@ -83,9 +83,9 @@ int main(int argc, char** argv) {
       const bool have_metal = run_xcrun(@[@"-sdk", @"macosx", @"-f", @"metal"], true) == 0;
       const bool have_metallib = run_xcrun(@[@"-sdk", @"macosx", @"-f", @"metallib"], true) == 0;
       if (!have_metal || !have_metallib) {
-        fprintf(stderr, "metalc: warning: offline xcrun metal/metallib not found; keeping %s fallback\n",
-                out_metal.c_str());
-        return 0;
+        fprintf(stderr, "metalc: error: --metallib requested (%s), but offline xcrun metal/metallib not found\n",
+                metallib_out.c_str());
+        return 1;
       }
       const std::string air_path = metallib_out + ".tmp." + std::to_string((long)getpid()) + ".air";
       const std::string tmp_lib = metallib_out + ".tmp." + std::to_string((long)getpid()) + ".metallib";

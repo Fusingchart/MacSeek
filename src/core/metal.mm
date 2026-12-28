@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <map>
 
@@ -36,6 +37,7 @@ struct Device::Impl {
   std::string archive_path;
   bool archive_dirty = false;
   std::mutex mu;
+  std::shared_mutex archive_mu;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::vector<id<MTLBuffer>> owned;
 };
@@ -132,7 +134,7 @@ Device::Device() : p(new Impl) {
 }
 
 void Device::flush_shader_cache() {
-  std::lock_guard<std::mutex> g(p->mu);
+  std::unique_lock<std::shared_mutex> ag(p->archive_mu);
   if (!p->archive || !p->archive_dirty || p->archive_path.empty()) return;
   std::string tmp = p->archive_path + ".tmp." + std::to_string((long)getpid());
   NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
@@ -215,10 +217,16 @@ void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, i
       desc = [MTLComputePipelineDescriptor new];
       desc.computeFunction = f;
       desc.binaryArchives = @[p->archive];
-      // Try archive hit first via FailOnBinaryArchiveMiss; if miss, compile outside lock
-      pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+      // Hold shared lock while reading p->archive so concurrent lookups stay parallel
+      // without racing against addComputePipelineFunctionsWithDescriptor: or serializeToURL:.
+      {
+        std::shared_lock<std::shared_mutex> ag(p->archive_mu);
+        pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+      }
       if (!pso) {
         archive_miss = true;
+        // Detach archive before cold compile so p->archive is never touched outside archive_mu.
+        desc.binaryArchives = nil;
         pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
       }
     } else {
@@ -226,17 +234,27 @@ void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, i
     }
     if (!pso) { fprintf(stderr, "macseek: pipeline '%s' failed: %s\n", fn.c_str(), err ? err.localizedDescription.UTF8String : ""); abort(); }
   }
-  std::lock_guard<std::mutex> g(p->mu);
-  auto it = p->psos.find(key);
-  if (it != p->psos.end()) return (__bridge void*)it->second;
-  if (archive_miss && p->archive && desc) {
+  bool inserted = false;
+  id<MTLComputePipelineState> result = nil;
+  {
+    std::lock_guard<std::mutex> g(p->mu);
+    auto it = p->psos.find(key);
+    if (it != p->psos.end()) {
+      result = it->second;
+    } else {
+      p->psos[key] = pso;
+      result = pso;
+      inserted = true;
+    }
+  }
+  if (inserted && archive_miss && p->archive && desc) {
+    std::unique_lock<std::shared_mutex> ag(p->archive_mu);
     @autoreleasepool {
       NSError* aerr = nil;
       if ([p->archive addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) p->archive_dirty = true;
     }
   }
-  p->psos[key] = pso;
-  return (__bridge void*)pso;
+  return (__bridge void*)result;
 }
 
 void* Device::device() { return (__bridge void*)p->dev; }
