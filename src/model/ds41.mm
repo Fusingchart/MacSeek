@@ -3,6 +3,7 @@
 #include "model/ds41.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -68,7 +69,7 @@ struct Model::Impl {
   bool weights_resident = false;
   bool cache_flushed = false;
   MemStatus mem_base;
-  bool mem_pressure = false;
+  std::atomic<bool> mem_pressure{false};
   uint64_t dec_steps = 0;
   // Next-token decode command buffer pre-encoded during the previous token's encode_head GPU tail.
   struct PreEnc {
@@ -328,6 +329,10 @@ Model::~Model() {
   if (p_ && p_->weights_resident && w_) Device::get().remove_resident(w_->buffers());
 }
 
+const MemStatus& Model::mem_base() const { return p_->mem_base; }
+
+bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
+
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
@@ -340,6 +345,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
     engram_g_ = std::make_unique<Gguf>(ext_engram_path);
+    engram_filename_ = engram_g_->basename(0);
   }
   {
     std::string verr;
@@ -348,6 +354,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
   }
+  quant_profile_ = extract_quant_profile(*g_, cfg_.n_layers, engram_g_.get());
   auto& d = Device::get();
   w_ = std::make_unique<Weights>(*g_);
   p_->weights_resident = d.add_resident(w_->buffers());
@@ -1283,7 +1290,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     prof_.encode_ms += tenc.ms();
     e->commit();
     // Layer-0 token-ID prefetcher: overlap layer 0 expert reads with embed + layer 0 attention (~0.75 ms).
-    if (l0_pred_on && !tforce && !P.mem_pressure && (uint32_t)toks[0] < P.l0_tab.size()) {
+    if (l0_pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed) && (uint32_t)toks[0] < P.l0_tab.size()) {
       const auto& ent = P.l0_tab[(uint32_t)toks[0]];
       if (ent.tok == toks[0]) {
         int l0_ids[6];
@@ -1311,7 +1318,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       ExpertLease lease = cache_->ensure(l, rids_cur, 6);
       static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
       if (dbg_path) for (int k = 0; k < 6; k++) dbg_ids.push_back(rids_cur[k]);
-      const bool pf = pred_on && !tforce && !P.mem_pressure;
+      const bool pf = pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed);
       uint64_t* t = (uint64_t*)((char*)P.tbl.cpu() + (size_t)l * tbl_stride);
       for (int k = 0; k < 6; k++) for (int j = 0; j < 3; j++) t[k * 3 + j] = lease.views[k].gpu[j];
       if (dsync != 0 && !lease.ticket) {
@@ -1716,8 +1723,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if ((++P.dec_steps & 63) == 0) {
       MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
-      P.mem_pressure = swap_grew(P.mem_base, cur, 128ull << 20) ||
-                       (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+      P.mem_pressure.store(swap_grew(P.mem_base, cur, 128ull << 20) ||
+                           (cur.compressed > P.mem_base.compressed + (1024ull << 20)),
+                           std::memory_order_relaxed);
     }
     if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
       cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);
@@ -2324,7 +2332,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   const double encode_ms = tenc.ms();
   e0.commit();
   static const float pf_reach_min = (float)env_f("MACSEEK_VERIFY_PF_REACH", 0.50);
-  if (l0_pred_on && !P.mem_pressure) {
+  if (l0_pred_on && !P.mem_pressure.load(std::memory_order_relaxed)) {
     int l0_ids[48], l0_cnt = 0;
     uint8_t seen[384] = {};
     for (int t = 0; t < n; t++) {
@@ -2353,7 +2361,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   leases.reserve(cfg_.n_layers);
   int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
   auto prefetch_next_n = [&](int l) {
-    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure.load(std::memory_order_relaxed)) return;
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
     if (pred_bias_alpha > 0.f) {

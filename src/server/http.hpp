@@ -93,6 +93,8 @@ class Backend {
   virtual GenStats last_stats() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
+  // optional extra read-only properties merged into GET /props and GET /v1/props
+  virtual json::Value props_extra() const { return json::Value(); }
   virtual int max_context() const { return 0; }
 };
 

@@ -7,7 +7,11 @@
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "model/telemetry.hpp"
+#include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/memguard.hpp"
+#include "store/weights.hpp"
 #include "tok/json.hpp"
 
 namespace ms {
@@ -58,7 +62,47 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
+  if (m_) {
+    if (const EngramFetcher* ef = m_->engram()) {
+      r.set("engram", ds41::build_engram_stats_json(ef->stats()));
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
+      mem_cached_ = mem_status();
+      mem_cached_at_ = now;
+      mem_cached_valid_ = true;
+    }
+    r.set("memory", ds41::build_memory_stats_json(mem_cached_, m_->mem_base(), m_->mem_pressure()));
+  }
   return r.dump();
+}
+
+json::Value ModelBackend::props_extra() const {
+  if (!m_) return json::Value();
+  ds41::EngramPropsInfo einfo;
+  const ds41::EngramPropsInfo* einfo_ptr = nullptr;
+  if (const EngramFetcher* ef = m_->engram()) {
+    einfo.external = m_->engram_external();
+    einfo.filename = m_->engram_filename();
+    einfo.type = type_name(ef->type());
+    einfo.cache_bytes = ef->options().cache_bytes;
+    einfo.mode = engram_mode_name(ef->options().mode);
+    einfo.threads = ef->options().threads;
+    einfo.nocache = ef->options().nocache;
+    einfo.row_bytes = ef->row_bytes();
+    einfo.n_rows = ef->n_rows();
+    einfo_ptr = &einfo;
+  }
+  ds41::DenseWeightsInfo dinfo;
+  const ds41::DenseWeightsInfo* dinfo_ptr = nullptr;
+  if (const Weights* w = m_->weights()) {
+    dinfo.bytes = w->bytes();
+    dinfo.arena_bytes = w->arena_bytes();
+    dinfo.locked = w->locked();
+    dinfo.token_embd_resident = w->has_token_embd();
+    dinfo_ptr = &dinfo;
+  }
+  return ds41::build_props_telemetry(m_->quant_profile(), einfo_ptr, dinfo_ptr);
 }
 
 static bool is_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {   // a is a prefix of b

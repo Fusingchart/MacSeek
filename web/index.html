@@ -131,7 +131,20 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 .row-btns button + button { border-left: var(--hair); }
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
-.kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
+.kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }
+.alert { border-top: var(--hair); background: var(--ink); color: var(--paper); padding: 6px 10px;
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums; }
+.alert[hidden] { display: none; }
+details.diag { border-top: var(--hair); }
+details.diag summary { cursor: pointer; padding: 6px 10px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .1em; list-style: none; display: flex; justify-content: space-between; }
+details.diag summary::-webkit-details-marker { display: none; }
+details.diag summary::after { content: "+"; font-weight: 700; }
+details.diag[open] summary::after { content: "−"; }
+details.diag[open] summary { background: var(--ink); color: var(--paper); }
+details.diag .kv { font-size: 10px; }
+details.diag .kv span:first-child { color: var(--mute); }
+details.diag .kv span + span { font-weight: 500; }
 code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
 code.api:hover { background: var(--ink); color: var(--paper); }
 
@@ -189,13 +202,29 @@ code.api:hover { background: var(--ink); color: var(--paper); }
       <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
       <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
     </section>
-    <section>
+    <section id="engine-section">
       <h2><span>04</span><em>ENGINE</em></h2>
+      <div class="alert" id="e-pressure" hidden>MEMORY PRESSURE</div>
       <div class="kv"><span>Phase</span><span id="e-phase">—</span></div>
       <div class="kv"><span>Prefill</span><span id="e-prefill">—</span></div>
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
       <div class="kv"><span>Context</span><span id="e-ctx">—</span></div>
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
+      <div class="kv"><span>Engram</span><span id="e-engram">—</span></div>
+      <div class="kv"><span>Memory</span><span id="e-memory">—</span></div>
+      <div class="kv"><span>Quant</span><span id="e-quant">—</span></div>
+      <details class="diag" id="e-diag">
+        <summary><span>DIAGNOSTICS</span></summary>
+        <div class="kv"><span>Engram Cache</span><span id="d-engram-cache">—</span></div>
+        <div class="kv"><span>Engram Source</span><span id="d-engram-src">—</span></div>
+        <div class="kv"><span>Engram Fetch</span><span id="d-engram-fetch">—</span></div>
+        <div class="kv"><span>Routed Gate/Up</span><span id="d-q-rgu">—</span></div>
+        <div class="kv"><span>Routed Down</span><span id="d-q-rd">—</span></div>
+        <div class="kv"><span>Shared / Embd</span><span id="d-q-she">—</span></div>
+        <div class="kv"><span>Dense Weights</span><span id="d-dense">—</span></div>
+        <div class="kv"><span>macOS RAM</span><span id="d-ram">—</span></div>
+        <div class="kv"><span>Compressed / Avail</span><span id="d-comp">—</span></div>
+      </details>
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
@@ -448,21 +477,126 @@ document.addEventListener("keydown", (e) => {
 $("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
 
 // ---------- engine status ----------
+const GIB = 1073741824;
+const fmtGiB = (b, d = 1) => (Number(b || 0) / GIB).toFixed(d);
+function fmtBytes(b) {
+  const n = Number(b || 0);
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + " KB";
+  return n + " B";
+}
+function fmtMiB(b) {
+  const n = Number(b || 0);
+  if (n <= 0) return "OFF";
+  if (n >= GIB && n % GIB === 0) return (n / GIB) + " GIB";
+  return Math.round(n / 1048576) + " MIB";
+}
+function fmtQuant(v) {
+  if (Array.isArray(v)) return v.length ? v.join(" / ") : "—";
+  return typeof v === "string" && v ? v : "—";
+}
+
+async function loadProps() {
+  try {
+    const p = await (await fetch(BASE + "/props")).json();
+    if (!p || typeof p !== "object") return;
+    if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
+    if (p.n_ctx > 0 && $("#ctxmax").textContent === "—") $("#ctxmax").textContent = Number(p.n_ctx).toLocaleString();
+    const qp = p.quant_profile && typeof p.quant_profile === "object" ? p.quant_profile : null;
+    const eg = p.engram && typeof p.engram === "object" ? p.engram : null;
+    const dw = p.dense_weights && typeof p.dense_weights === "object" ? p.dense_weights : null;
+    if (qp) {
+      const rguList = Array.isArray(qp.routed_gate_up) ? qp.routed_gate_up : (qp.routed_gate_up ? [qp.routed_gate_up] : []);
+      const rguShort = rguList.length > 1 ? `${rguList[0]}+` : (rguList[0] || "—");
+      const engShort = qp.engram || (eg && eg.type) || "—";
+      $("#e-quant").textContent = `${rguShort} / ${engShort}${eg && eg.external ? " · EXT" : ""}`;
+      $("#d-q-rgu").textContent = fmtQuant(qp.routed_gate_up);
+      $("#d-q-rd").textContent = fmtQuant(qp.routed_down);
+      $("#d-q-she").textContent = `${fmtQuant(qp.shared)} / ${qp.token_embd || "—"}`;
+    } else {
+      $("#e-quant").textContent = "—";
+      $("#d-q-rgu").textContent = "—";
+      $("#d-q-rd").textContent = "—";
+      $("#d-q-she").textContent = "—";
+    }
+    if (eg) {
+      const mode = String(eg.mode || "—").toUpperCase();
+      const thr = eg.threads != null ? `${eg.threads}T` : "—";
+      $("#d-engram-cache").textContent = `${fmtMiB(eg.cache_bytes)} · ${mode} · ${thr}`;
+      const srcEl = $("#d-engram-src");
+      const etype = eg.type || (qp && qp.engram) || "—";
+      srcEl.textContent = `${eg.external ? "EXTERNAL GGUF" : "EMBEDDED"} (${etype})`;
+      srcEl.title = eg.filename || "";
+    } else {
+      $("#d-engram-cache").textContent = "—";
+      $("#d-engram-src").textContent = "—";
+    }
+    if (dw) {
+      const lockTxt = dw.locked ? "WIRED (MLOCK)" : "UNLOCKED";
+      const embTxt = dw.token_embd_resident ? " · EMBD" : "";
+      $("#d-dense").textContent = `${fmtGiB(dw.bytes, 2)} GIB · ${lockTxt}${embTxt}`;
+    } else {
+      $("#d-dense").textContent = "—";
+    }
+  } catch {}
+}
+
 async function refreshStats() {
   try {
     const s = await (await fetch(BASE + "/v1/stats")).json();
-    $("#dot").className = "dot" + (s.phase === "idle" ? "" : " busy");
-    $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
-      s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
-    $("#model").textContent = s.model;
-    $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
-    const l = s.last || {};
+    const hasPhase = typeof s.phase === "string" && s.phase.length > 0;
+    const phase = hasPhase ? s.phase : "idle";
+    const decRate = typeof s.decode_tok_s === "number" ? s.decode_tok_s : 0;
+    $("#dot").className = "dot" + (phase === "idle" ? "" : " busy");
+    $("#phase").textContent = phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
+      phase === "decode" ? `DECODE ${decRate.toFixed(1)} TOK/S` : "IDLE";
+    if (s.model) $("#model").textContent = s.model;
+    const hasCtx = typeof s.context_used === "number" && typeof s.context_max === "number";
+    if (hasCtx) {
+      $("#ctx").textContent = s.context_used.toLocaleString();
+      $("#ctxmax").textContent = s.context_max.toLocaleString();
+    }
+    const l = s.last && typeof s.last === "object" ? s.last : {};
     $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
-    $("#e-phase").textContent = s.phase.toUpperCase();
-    $("#e-prefill").textContent = l.prompt_ms > 0 ? `${l.prompt_n - l.cache_n} TOK · ${((l.prompt_n - l.cache_n) / (l.prompt_ms / 1000)).toFixed(1)}/S` : "—";
-    $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
-    $("#e-ctx").textContent = `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}`;
-    $("#e-req").textContent = s.requests;
+    $("#e-phase").textContent = hasPhase ? phase.toUpperCase() : "—";
+    $("#e-prefill").textContent = l.prompt_ms > 0 ? `${(l.prompt_n - (l.cache_n || 0)).toLocaleString()} TOK · ${((l.prompt_n - (l.cache_n || 0)) / (l.prompt_ms / 1000)).toFixed(1)}/S` : "—";
+    $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n.toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
+    $("#e-ctx").textContent = hasCtx ? `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}` : "—";
+    $("#e-req").textContent = s.requests != null ? s.requests : "—";
+
+    const eg = s.engram && typeof s.engram === "object" ? s.engram : null;
+    if (eg) {
+      const hitPct = eg.unique > 0 ? (Number(eg.hit_rate || 0) * 100).toFixed(1) : "0.0";
+      $("#e-engram").textContent = `${hitPct}% HIT · ${fmtBytes(eg.bytes_read || 0)}`;
+      const avgMs = eg.requests > 0 ? (Number(eg.fetch_ms || 0) / eg.requests).toFixed(2) : "0.00";
+      $("#d-engram-fetch").textContent = `${avgMs} MS AVG · ${Number(eg.reads || 0).toLocaleString()} READS`;
+    } else {
+      $("#e-engram").textContent = "—";
+      $("#d-engram-fetch").textContent = "—";
+    }
+
+    const mem = s.memory && typeof s.memory === "object" ? s.memory : null;
+    const alertEl = $("#e-pressure");
+    if (mem && mem.total > 0) {
+      const swapUsed = Number(mem.swap_used || 0);
+      const tail = swapUsed > 0 ? ` · ${fmtGiB(swapUsed, 2)}G SWAP` : ` · ${fmtGiB(mem.available, 1)}G AVAIL`;
+      $("#e-memory").textContent = `${fmtGiB(mem.self_footprint, 1)} / ${fmtGiB(mem.total, 1)} GIB${tail}`;
+      $("#d-ram").textContent = `FOOTPRINT ${fmtGiB(mem.self_footprint, 1)}G · WIRED ${fmtGiB(mem.wired, 1)}G`;
+      $("#d-comp").textContent = `${fmtGiB(mem.compressed, 1)}G COMP · ${fmtGiB(mem.available, 1)}G AVAIL`;
+      const stressed = Boolean(mem.pressure) || swapUsed > 0;
+      alertEl.hidden = !stressed;
+      if (stressed) {
+        if (swapUsed > 0) alertEl.textContent = `MEMORY PRESSURE · SWAP ${fmtGiB(swapUsed, 2)} GIB`;
+        else if (mem.compressed_delta > 0) alertEl.textContent = `MEMORY PRESSURE · COMP +${fmtGiB(mem.compressed_delta, 1)} GIB`;
+        else alertEl.textContent = "MEMORY PRESSURE";
+      }
+    } else {
+      $("#e-memory").textContent = "—";
+      $("#d-ram").textContent = "—";
+      $("#d-comp").textContent = "—";
+      alertEl.hidden = true;
+    }
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
   }
@@ -474,7 +608,7 @@ $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

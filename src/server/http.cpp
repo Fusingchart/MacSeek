@@ -306,6 +306,12 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
                           "tools", "tool_choice", "response_format"})
       sp.push_back(Value(k));
     r.set("supported_params", std::move(sp));
+    Value extra = be_.props_extra();
+    if (extra.is_object()) {
+      for (auto& kv : extra.obj()) {
+        if (!r.has(kv.first)) r.set(kv.first, std::move(kv.second));
+      }
+    }
     return send_response(fd, 200, r.dump(), keep_alive);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
