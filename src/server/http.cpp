@@ -520,7 +520,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
-      size_t m = ts.text.find(tc_marker, content_start);
+      const size_t overlap = tc_marker.size() - 1;
+      const size_t scan_pos = std::max(content_start, ts.emitted > overlap ? ts.emitted - overlap : 0);
+      size_t m = ts.text.find(tc_marker, scan_pos);
       if (m != std::string::npos) {
         if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
         ts.emitted = m;
