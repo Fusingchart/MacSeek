@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <queue>
+#include <random>
 #include <unordered_map>
 
 namespace ms::tok {
@@ -164,13 +165,33 @@ struct TrieNode {
 };
 
 struct StrHash {
+  uint64_t seed = 0;
+  StrHash() = default;
+  explicit StrHash(uint64_t s) : seed(s) {}
   size_t operator()(std::string_view s) const noexcept {
-    // FNV-1a 64 over up to the whole piece (pieces are short)
-    uint64_t h = 1469598103934665603ull;
+    // Seeded FNV-1a 64 over up to the whole piece (pieces are short)
+    uint64_t h = 1469598103934665603ull ^ seed;
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    h ^= seed;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
     return (size_t)h;
   }
 };
+
+inline uint64_t next_hash_seed() {
+  thread_local uint64_t state = [] {
+    std::random_device rd;
+    uint64_t a = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    uint64_t b = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    return a ^ (b * 0x9e3779b97f4a7c15ull);
+  }();
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
 
 }  // namespace
 
@@ -262,6 +283,7 @@ struct Tokenizer::Impl {
     std::string sanitized;
     std::unordered_map<std::string_view, std::pair<uint32_t, uint32_t>, StrHash> cache;  // piece -> (start,len) in ids_store
     std::vector<int32_t> ids_store;
+    Scratch() : cache(0, StrHash(next_hash_seed())) {}
   };
 
   template <class Emit>
@@ -402,6 +424,8 @@ struct Tokenizer::Impl {
 
   void encode_raw(std::string_view frag, std::vector<int32_t>& out, Scratch& sc) const {
     if (frag.empty()) return;
+    static constexpr size_t kMaxBpePieceBytes = 4096;
+    static constexpr size_t kMaxCacheEntries = 65536;
     std::string_view text = sanitize(frag, sc);
     // NB: if sanitized, `text` points into sc.sanitized; cached views must not outlive it -> clear cache then.
     const bool tmp = text.data() != frag.data();
@@ -415,12 +439,28 @@ struct Tokenizer::Impl {
         }
         size_t before = out.size();
         bpe((const unsigned char*)piece.data(), piece.size(), out);
-        uint32_t start = (uint32_t)sc.ids_store.size();
-        sc.ids_store.insert(sc.ids_store.end(), out.begin() + (long)before, out.end());
-        sc.cache.emplace(piece, std::make_pair(start, (uint32_t)(out.size() - before)));
+        if (sc.cache.size() < kMaxCacheEntries) {
+          uint32_t start = (uint32_t)sc.ids_store.size();
+          sc.ids_store.insert(sc.ids_store.end(), out.begin() + (long)before, out.end());
+          sc.cache.emplace(piece, std::make_pair(start, (uint32_t)(out.size() - before)));
+        }
         return;
       }
-      bpe((const unsigned char*)piece.data(), piece.size(), out);
+      if (piece.size() <= kMaxBpePieceBytes) {
+        bpe((const unsigned char*)piece.data(), piece.size(), out);
+        return;
+      }
+      const unsigned char* p = (const unsigned char*)piece.data();
+      const size_t len = piece.size();
+      for (size_t off = 0; off < len;) {
+        size_t end = std::min(off + kMaxBpePieceBytes, len);
+        if (end < len) {
+          while (end > off && (p[end] & 0xC0) == 0x80) end--;
+          if (end == off) end = std::min(off + kMaxBpePieceBytes, len);
+        }
+        bpe(p + off, end - off, out);
+        off = end;
+      }
     });
   }
 
