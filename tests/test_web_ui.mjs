@@ -215,7 +215,81 @@ class MockElement extends MockNode {
   }
 }
 
-function createHarness(initialMsgs = []) {
+function makeMockIndexedDB(opts = {}) {
+  const stores = new Map();
+  const pendingOpenResolvers = [];
+  let putError = opts.putError || null;
+  let openError = opts.openError || null;
+  const deferOpen = Boolean(opts.deferOpen);
+  if (opts.initialData !== undefined) {
+    const m = new Map();
+    m.set("active", opts.initialData);
+    stores.set("transcripts", m);
+  }
+  const api = {
+    stores,
+    setPutError(err) { putError = err; },
+    setOpenError(err) { openError = err; },
+    flushOpen() {
+      while (pendingOpenResolvers.length) pendingOpenResolvers.shift()();
+    },
+    indexedDB: {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        const complete = () => {
+          if (openError) {
+            req.error = openError;
+            if (req.onerror) req.onerror();
+            return;
+          }
+          const db = {
+            objectStoreNames: { contains: (n) => stores.has(n) },
+            createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
+            transaction: (storeName) => {
+              const map = stores.get(storeName) || new Map();
+              stores.set(storeName, map);
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              tx.objectStore = () => ({
+                get: (key) => {
+                  const greq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    greq.result = map.get(key);
+                    if (greq.onsuccess) greq.onsuccess();
+                  });
+                  return greq;
+                },
+                put: (val, key) => {
+                  const preq = { error: null, onerror: null };
+                  queueMicrotask(() => {
+                    if (putError) {
+                      preq.error = putError;
+                      tx.error = putError;
+                      if (preq.onerror) preq.onerror();
+                      return;
+                    }
+                    map.set(key, JSON.parse(JSON.stringify(val)));
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return preq;
+                },
+              });
+              return tx;
+            },
+          };
+          req.result = db;
+          if (!stores.has("transcripts") && req.onupgradeneeded) req.onupgradeneeded();
+          if (req.onsuccess) req.onsuccess();
+        };
+        if (deferOpen) pendingOpenResolvers.push(complete);
+        else queueMicrotask(complete);
+        return req;
+      },
+    },
+  };
+  return api;
+}
+
+function createHarness(initialMsgs = [], opts = {}) {
   const byId = new Map();
   const makeEl = (id, tag = "div") => {
     const el = new MockElement(tag);
@@ -232,13 +306,18 @@ function createHarness(initialMsgs = []) {
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "e-storage",
+    "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
+    "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
+    "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
     makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : "div");
   }
+  byId.get("storage-bar").hidden = true;
+  byId.get("storage-warn").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -296,7 +375,9 @@ function createHarness(initialMsgs = []) {
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
     },
+    indexedDB: opts.indexedDB,
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
@@ -323,6 +404,7 @@ function createHarness(initialMsgs = []) {
     performance,
     AbortController,
     TextDecoder,
+    TextEncoder,
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -330,7 +412,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), getTree: () => tree, addNode, loadTree, sanitizeNodeData, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -685,7 +767,10 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-think").querySelector("summary").textContent, "THINKING · 21 CH");
   assert.equal(aNode.querySelector(".slot-think").querySelector(".tbody").textContent, "Check <tags> & quotes");
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
-  assert.equal(aNode.querySelector(".slot-err").innerHTML, '<div class="err">ERROR · timeout &lt;500&gt;</div>');
+  assert.equal(
+    aNode.querySelector(".slot-err").innerHTML,
+    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="retry" data-i="1">RETRY</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
+  );
   assert.equal(aNode.querySelector(".slot-cursor").innerHTML, "");
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
@@ -715,6 +800,185 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("retry and trim-retry truncate from index i onward to preserve turn order on non-final errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt of 20 tokens exceeds context limit (16 tokens)", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Retried" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Clicking RETRY on non-final error at index 3 must truncate [3, 4, 5] -> keeps [0, 1, 2] + new assistant at 3.
+  const retryBtn = { dataset: { act: "retry", i: "3" }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.deepEqual(sentBodies[0].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+
+  // Now test TRIM OLDEST on a non-final overflow error at index 3: must truncate [3, 4, 5] AND trim [0, 1].
+  h.api.setMsgs([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ]);
+  h.api.render();
+  const trimBtn = { dataset: { act: "trim-retry", i: "3" }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 2);
+  assert.deepEqual(sentBodies[1].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+});
+
+test("storage-bar stays hidden when IndexedDB is healthy and reveals on fallback/quota errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Hello" }], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true, "#storage-bar must stay hidden when IndexedDB is healthy");
+  assert.equal(h.byId.get("storage-warn").hidden, true, "#storage-warn must stay hidden when IndexedDB is healthy");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+
+  // Trigger a QuotaExceededError on write -> reveals #storage-warn
+  const qErr = new Error("QuotaExceededError: disk full");
+  qErr.name = "QuotaExceededError";
+  idb.setPutError(qErr);
+  await h.api.save();
+
+  assert.equal(h.api.getStorageState().mode, "fallback");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.ok(h.byId.get("storage-warn-text").textContent.includes("QUOTA EXCEEDED"));
+  assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+
+  // Dismissing #storage-warn reveals slim #storage-bar in fallback mode
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.ok(h.byId.get("storage-text").textContent.includes("IN-MEMORY ONLY"));
+
+  // Recovering IndexedDB hides both #storage-warn and #storage-bar again
+  idb.setPutError(null);
+  await h.api.save();
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+});
+
+test("legacy localStorage macseek.chat is removed once persisted to IndexedDB even when transcriptDirty triggers during initStorage", async () => {
+  const idb = makeMockIndexedDB({ deferOpen: true });
+  const h = createHarness([{ role: "user", content: "Legacy turn" }], { indexedDB: idb.indexedDB });
+
+  // Legacy data is loaded synchronously, still present in localStorage while IndexedDB open is pending.
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.storage.has("macseek.chat"), true);
+
+  // Mutate transcript and call save() BEFORE initStorage() finishes idbOpen -> sets transcriptDirty = true.
+  h.api.addNode(h.api.getTree().activeLeafId, { role: "assistant", content: "Edited during init" });
+  const savePromise = h.api.save();
+  assert.equal(h.storage.has("macseek.chat"), true, "Must not delete legacy chat before IndexedDB write succeeds");
+
+  // Now let IndexedDB open and complete pending transactions.
+  idb.flushOpen();
+  await savePromise;
+  await new Promise((r) => setImmediate(r));
+  await h.api.getPersistQueue();
+
+  assert.equal(h.storage.has("macseek.chat"), false, "Legacy macseek.chat must be removed after IndexedDB persistence");
+  const persisted = idb.stores.get("transcripts").get("active");
+  assert.equal(persisted.version, 2);
+  const persistedNodes = Object.values(persisted.nodes);
+  assert.deepEqual(persistedNodes.map((n) => [n.role, n.content]), [
+    ["user", "Legacy turn"],
+    ["assistant", "Edited during init"],
+  ]);
+});
+
+test("error responses parse JSON error.message, promote finish_reason=error, and new CSS uses theme variables", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const sbarBlock = html.slice(html.indexOf("/* ---------- storage bar ---------- */"), html.indexOf("/* ---------- transcript ---------- */"));
+  assert.ok(sbarBlock.includes("var(--paper)") && sbarBlock.includes("var(--ink)"));
+  assert.doesNotMatch(sbarBlock, /#[0-9a-fA-F]{3,8}|rgb\(/, "Storage bar CSS must use theme variables, not hardcoded colors");
+
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "hi" }], { indexedDB: idb.indexedDB });
+
+  // HTTP 400 JSON error.message parsing
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "prompt of 20 tokens exceeds context limit (16 tokens)" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const errMsg = h.api.getMsgs()[1];
+  assert.equal(errMsg.error, "prompt of 20 tokens exceeds context limit (16 tokens)");
+  assert.equal(errMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+
+  // Dismiss removes empty failed assistant message
+  const dismissBtn = { dataset: { act: "dismiss", i: "1" }, disabled: false, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // SSE finish_reason === "error" promotes into visible error state
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "error" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
 });
 
 test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {

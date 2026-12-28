@@ -102,7 +102,7 @@ header .acts button:disabled { color: var(--mute); border-color: var(--mute); cu
 main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; min-height: 0; }
 main.nosettings { grid-template-columns: minmax(0, 1fr) 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
+.chat { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
 .drop-overlay {
   display: none; position: absolute; inset: 0; z-index: 40;
@@ -111,6 +111,31 @@ main.nosettings .chat { border-right: none; }
   text-transform: uppercase; letter-spacing: .16em; font-size: var(--fs-md); font-weight: 700;
 }
 .chat.dragover .drop-overlay { display: flex; }
+
+/* ---------- storage bar ---------- */
+.sbar-wrap { min-height: 0; }
+.sbar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+  border-bottom: var(--hair); padding: 6px 16px; background: var(--paper); color: var(--ink);
+  font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums;
+}
+.sbar.warn { border-bottom: var(--rule); }
+.sbar .sbar-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sbar.warn .sbar-msg { font-weight: 700; white-space: normal; }
+.sbar .sbar-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-shrink: 0; }
+.sbar button {
+  border: var(--hair); background: var(--paper); color: var(--ink); padding: 2px 10px;
+  font-size: var(--fs-xs); cursor: pointer; text-transform: uppercase; letter-spacing: .08em; font-weight: 700;
+}
+.sbar button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.sbar button:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+.sbar button:hover:not(:disabled):focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.sbar button.primary { background: var(--ink); color: var(--paper); }
+.sbar button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.sbar button.primary:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.sbar button.primary:hover:not(:disabled):focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+.sbar button:disabled { opacity: .4; cursor: not-allowed; }
+.sbar[hidden] { display: none; }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; min-width: 0; }
@@ -165,7 +190,21 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
 .cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
 @media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
-.err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: var(--fs-sm); letter-spacing: .06em; }
+.err { border: var(--rule); padding: 14px 16px; background: var(--paper); color: var(--ink); }
+.err .err-msg { text-transform: uppercase; font-size: var(--fs-sm); font-weight: 700; letter-spacing: .06em; line-height: 1.5; }
+.err .err-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.err .err-acts button {
+  border: var(--hair); background: var(--paper); color: var(--ink); padding: 5px 12px;
+  font-size: var(--fs-xs); font-weight: 700; cursor: pointer; text-transform: uppercase; letter-spacing: .08em;
+}
+.err .err-acts button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.err .err-acts button:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+.err .err-acts button:hover:not(:disabled):focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.err .err-acts button.primary { background: var(--ink); color: var(--paper); }
+.err .err-acts button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.err .err-acts button.primary:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.err .err-acts button.primary:hover:not(:disabled):focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+.err .err-acts button:disabled { opacity: .4; cursor: not-allowed; }
 
 /* tool call cards & tool result rows */
 .msg.tool .who { background: var(--code-bg); color: var(--ink); }
@@ -375,6 +414,7 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .schema-bar button:hover { background: var(--ink); color: var(--paper); }
 .schema-bar button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .row-btns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: var(--hair); }
+.row-btns.single { grid-template-columns: minmax(0, 1fr); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs); min-width: 0; overflow-wrap: anywhere; }
 .row-btns button + button { border-left: var(--hair); }
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
@@ -392,6 +432,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
 
 @media (pointer: coarse), (max-width: 860px) {
   header .acts button,
+  .sbar button,
+  .err .err-acts button,
   .msg .tools button,
   .msg .tools .branch-pos,
   details.think summary,
@@ -476,6 +518,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     outline-offset: -2px;
   }
   header .acts button:focus-visible,
+  .sbar button:focus-visible,
+  .err .err-acts button:focus-visible,
   .seg button:focus-visible,
   .row-btns button:focus-visible,
   .schema-bar button:focus-visible,
@@ -519,6 +563,22 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
 <main id="main">
   <section class="chat" id="chat" aria-labelledby="chat-heading">
     <h2 id="chat-heading" class="sr-only">Conversation</h2>
+    <div class="sbar-wrap">
+      <div class="sbar" id="storage-bar" hidden>
+        <span class="sbar-msg" id="storage-text">STORAGE · IN-MEMORY ONLY · 0 B</span>
+        <div class="sbar-acts">
+          <button id="export-json" type="button">EXPORT JSON</button>
+        </div>
+      </div>
+      <div class="sbar warn" id="storage-warn" role="alert" hidden>
+        <span class="sbar-msg" id="storage-warn-text">STORAGE WARNING · IN-MEMORY ONLY</span>
+        <div class="sbar-acts">
+          <button class="primary" id="warn-trim" type="button">TRIM OLDEST</button>
+          <button id="warn-export" type="button">EXPORT JSON</button>
+          <button id="warn-dismiss" type="button">DISMISS</button>
+        </div>
+      </div>
+    </div>
     <div id="log"></div>
     <div class="drop-overlay" aria-hidden="true">DROP IMAGES TO ATTACH</div>
     <div class="dock">
@@ -625,6 +685,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
       <div class="kv"><span>Vision</span><span id="e-vision">—</span></div>
       <div class="kv"><span>Spec</span><span id="e-spec">—</span></div>
+      <div class="kv"><span>Storage</span><span id="e-storage">IDB · 0 B</span></div>
+      <div class="row-btns single"><button type="button" id="sidebar-export-json">EXPORT TRANSCRIPT JSON</button></div>
     </section>
     <section>
       <h2><span>07</span><em>API · CLICK TO COPY</em></h2>
@@ -681,6 +743,8 @@ const INITIAL_PREFS = Object.assign({
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); return true; } catch { return false; } },
+  has(k) { try { return localStorage.getItem("macseek." + k) !== null; } catch { return false; } },
+  remove(k) { try { localStorage.removeItem("macseek." + k); } catch {} },
 };
 const savedPrefs = store.get("prefs", null);
 const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
@@ -697,6 +761,238 @@ function applyTheme(t) {
   else document.documentElement.setAttribute("data-theme", v);
 }
 const toolDrafts = Object.create(null);
+
+// ---------- IndexedDB transcript storage ----------
+const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
+let idbConn = null;
+let transcriptDirty = false;
+let legacyChatPresent = false;
+let persistQueue = Promise.resolve();
+const storageState = { mode: "idb", bytes: 0, reason: "", warningDismissed: false };
+
+function formatBytes(n) {
+  if (!n || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function hasPersistedChat(raw) {
+  if (Array.isArray(raw)) return raw.length > 0;
+  return Boolean(raw && typeof raw === "object" && raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
+}
+function serializeTree(t = tree) {
+  const cleanNodes = {};
+  for (const [id, n] of Object.entries(t.nodes)) {
+    const { progress, progressPct, ...clean } = n;
+    cleanNodes[id] = clean;
+  }
+  const data = { version: 2, nodes: cleanNodes, rootIds: t.rootIds, activeLeafId: t.activeLeafId };
+  let bytes = 0;
+  try {
+    const raw = JSON.stringify(data);
+    bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+  } catch {}
+  return { data, bytes };
+}
+function renderStorageBar() {
+  const sizeStr = formatBytes(storageState.bytes);
+  const sideEl = $("#e-storage");
+  if (sideEl) {
+    sideEl.textContent = storageState.mode === "fallback"
+      ? `MEM · ${sizeStr}`
+      : `IDB · ${sizeStr}`;
+  }
+  const bar = $("#storage-bar"), warn = $("#storage-warn");
+  if (!bar || !warn) return;
+  if (storageState.mode === "fallback") {
+    if (!storageState.warningDismissed) {
+      bar.hidden = true;
+      warn.hidden = false;
+      const wt = $("#storage-warn-text");
+      if (wt) wt.textContent = `STORAGE WARNING · ${storageState.reason || "INDEXEDDB UNAVAILABLE"} · IN-MEMORY ONLY (${sizeStr})`;
+      const trimBtn = $("#warn-trim");
+      if (trimBtn) trimBtn.disabled = tree.rootIds.length === 0 || busy;
+    } else {
+      warn.hidden = true;
+      bar.hidden = false;
+      const st = $("#storage-text");
+      if (st) st.textContent = `STORAGE · IN-MEMORY ONLY · ${sizeStr}`;
+    }
+  } else {
+    warn.hidden = true;
+    bar.hidden = true;
+  }
+}
+function enterStorageFallback(err) {
+  const msg = String((err && err.name) || "") + " " + String((err && err.message) || err || "");
+  storageState.mode = "fallback";
+  storageState.reason = /quota/i.test(msg) ? "QUOTA EXCEEDED" : "INDEXEDDB UNAVAILABLE";
+  storageState.warningDismissed = false;
+  renderStorageBar();
+}
+function idbOpen() {
+  if (idbConn) return Promise.resolve(idbConn);
+  return new Promise((resolve, reject) => {
+    try {
+      if (typeof indexedDB === "undefined" || !indexedDB) return reject(new Error("IndexedDB unavailable"));
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => {
+        idbConn = req.result;
+        idbConn.onclose = () => { idbConn = null; };
+        resolve(idbConn);
+      };
+      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+      req.onblocked = () => reject(new Error("IndexedDB blocked"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+function idbGet(db, key) {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+function idbPut(db, key, val) {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const req = tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve();
+      req.onerror = () => reject(req.error || tx.error || new Error("IndexedDB write failed"));
+      tx.onerror = () => reject(tx.error || req.error || new Error("IndexedDB write failed"));
+      tx.onabort = () => reject(tx.error || req.error || new Error("IndexedDB write aborted"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+function clearLegacyChatStorage() {
+  if (legacyChatPresent || store.has("chat")) {
+    store.remove("chat");
+    legacyChatPresent = false;
+  }
+}
+function trimOldestTurn(keepLast = false) {
+  const path = getActivePath();
+  if (!path.length) return;
+  let cut = 1;
+  if (path.length >= (keepLast ? 3 : 2) && path[0].role === "user" && path[1].role === "assistant") {
+    cut = 2;
+    const limit = keepLast ? path.length - 1 : path.length;
+    while (cut < limit && path[cut].role === "tool") cut++;
+  } else if (keepLast && path.length < 2) {
+    return;
+  }
+  if (cut >= path.length) {
+    tree = emptyTree();
+    editingId = null;
+    return;
+  }
+  const newRoot = path[cut];
+  const oldRoot = path[0];
+  const prevLeafId = tree.activeLeafId;
+  if (newRoot.parentId && tree.nodes[newRoot.parentId]) {
+    const p = tree.nodes[newRoot.parentId];
+    p.children = p.children.filter((cid) => cid !== newRoot.id);
+    if (p.lastChildId === newRoot.id) p.lastChildId = p.children.length ? p.children[p.children.length - 1] : null;
+  }
+  newRoot.parentId = null;
+  deleteSubtree(oldRoot.id);
+  if (!tree.rootIds.includes(newRoot.id)) tree.rootIds.unshift(newRoot.id);
+  tree.activeLeafId = (prevLeafId && tree.nodes[prevLeafId]) ? prevLeafId : descendToLeaf(newRoot.id);
+  markPathToRoot(tree.activeLeafId);
+  editingId = null;
+}
+async function initStorage() {
+  legacyChatPresent = store.has("chat");
+  const legacy = store.get("chat", null);
+  const hasLegacy = hasPersistedChat(legacy);
+  if (hasLegacy && !tree.rootIds.length) {
+    tree = loadTree(legacy).tree;
+    storageState.bytes = serializeTree(tree).bytes;
+    render();
+    renderTray();
+    updateCurl();
+    renderStorageBar();
+  }
+  try {
+    const db = await idbOpen();
+    const saved = await idbGet(db, IDB_KEY);
+    if (transcriptDirty) {
+      await save();
+      return;
+    }
+    if (hasPersistedChat(saved)) {
+      tree = loadTree(saved).tree;
+      clearLegacyChatStorage();
+      storageState.mode = "idb";
+      storageState.bytes = serializeTree(tree).bytes;
+      render();
+      renderTray();
+      updateCurl();
+      renderStorageBar();
+    } else if (hasLegacy) {
+      const loadedTree = loadTree(legacy).tree;
+      const { data, bytes } = serializeTree(loadedTree);
+      await (persistQueue = persistQueue.then(() => idbPut(db, IDB_KEY, data)));
+      clearLegacyChatStorage();
+      if (!transcriptDirty) {
+        tree = loadedTree;
+        storageState.mode = "idb";
+        storageState.bytes = bytes;
+        render();
+        renderTray();
+        updateCurl();
+        renderStorageBar();
+      }
+    } else {
+      clearLegacyChatStorage();
+      storageState.mode = "idb";
+      storageState.bytes = serializeTree(tree).bytes;
+      renderStorageBar();
+    }
+  } catch (e) {
+    storageState.bytes = serializeTree(tree).bytes;
+    enterStorageFallback(e);
+  }
+}
+function exportTranscript() {
+  const { data } = serializeTree(tree);
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "macseek-transcript.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+for (const id of ["#export-json", "#warn-export", "#sidebar-export-json"]) {
+  const btn = $(id);
+  if (btn) btn.addEventListener("click", exportTranscript);
+}
+const warnDismissBtn = $("#warn-dismiss");
+if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => { storageState.warningDismissed = true; renderStorageBar(); });
+const warnTrimBtn = $("#warn-trim");
+if (warnTrimBtn) warnTrimBtn.addEventListener("click", () => {
+  if (busy || !getActivePath().length) return;
+  trimOldestTurn(false);
+  save(); render(); renderTray(); updateCurl();
+});
 
 // ---------- vision & attachments ----------
 const DEFAULT_VISION_LIMITS = {
@@ -1033,6 +1329,7 @@ function sanitizeNodeData(raw) {
   if (raw.role === "tool" && typeof raw.tool_call_id === "string") n.tool_call_id = raw.tool_call_id;
   if (raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta)) n.meta = raw.meta;
   if (typeof raw.error === "string" && raw.error) n.error = raw.error;
+  if (typeof raw.errorOverflow === "boolean") n.errorOverflow = raw.errorOverflow;
   return n;
 }
 function loadTree(raw) {
@@ -1137,11 +1434,6 @@ function loadTree(raw) {
   return { tree: t, migrated: false };
 }
 let tree = emptyTree();
-{
-  const loaded = loadTree(store.get("chat", null));
-  tree = loaded.tree;
-  if (loaded.migrated) store.set("chat", tree);
-}
 let editingId = null;
 let activeGenId = null;
 
@@ -1612,6 +1904,24 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
+function isContextOverflowError(msg) {
+  return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
+}
+function errHtml(m, idx) {
+  if (!m || !m.error) return "";
+  const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
+  const canTrim = idx >= 2;
+  const dis = busy ? " disabled" : "";
+  const trimDis = (busy || !canTrim) ? " disabled" : "";
+  const trimTitle = canTrim ? "" : ' title="No earlier turns to trim"';
+  const acts = overflow
+    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
+      `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+    : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  return `<div class="err" role="alert"><div class="err-msg">ERROR · ${esc(m.error)}</div><div class="err-acts">${acts}</div></div>`;
+}
 function formatJsonBlock(raw) {
   if (raw == null) return "";
   const str = typeof raw === "string" ? raw : JSON.stringify(raw);
@@ -1930,12 +2240,15 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     slots.toolCalls.innerHTML = toolCallsHtml(m, idx, live, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  if (m.error) slots.err.innerHTML = `<div class="err">ERROR · ${esc(m.error)}</div>`;
+  if (m.error) slots.err.innerHTML = errHtml(m, idx);
   if (live) {
     slots.cursor.innerHTML = `<span class="cursor" aria-hidden="true"></span>`;
   } else {
-    slots.meta.innerHTML = metaHtml(m.meta);
-    slots.tools.innerHTML = toolsHtml(m, idx, isLatest, path);
+    const hasBody = Boolean(m.content || m.reasoning || hasTools);
+    if (!m.error || hasBody) {
+      slots.meta.innerHTML = metaHtml(m.meta);
+      slots.tools.innerHTML = toolsHtml(m, idx, isLatest, path);
+    }
   }
   return { el, state };
 }
@@ -2043,14 +2356,16 @@ function finalizeActiveMessage() {
     state.expectedOpen = false;
     slots.thinkDetails.open = false;
   }
-  if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+  const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  if (hasTools) {
     slots.toolCalls.innerHTML = toolCallsHtml(m, state.idx, false, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  slots.err.innerHTML = m.error ? `<div class="err">ERROR · ${esc(m.error)}</div>` : "";
+  slots.err.innerHTML = errHtml(m, state.idx);
   slots.cursor.textContent = "";
-  slots.meta.innerHTML = metaHtml(m.meta);
-  slots.tools.innerHTML = toolsHtml(m, state.idx, isLatest, path);
+  const hasBody = Boolean(m.content || m.reasoning || hasTools);
+  slots.meta.innerHTML = (!m.error || hasBody) ? metaHtml(m.meta) : "";
+  slots.tools.innerHTML = (!m.error || hasBody) ? toolsHtml(m, state.idx, isLatest, path) : "";
   activeState = null;
   if (shortViewport.matches) {
     if (atBottom) followBottom = true;
@@ -2097,21 +2412,24 @@ function renderSoon() {
   }
 }
 function save() {
-  const cleanNodes = {};
-  for (const [id, n] of Object.entries(tree.nodes)) {
-    const { progress, progressPct, ...clean } = n;
-    cleanNodes[id] = clean;
-  }
-  const payload = { version: 2, nodes: cleanNodes, rootIds: tree.rootIds, activeLeafId: tree.activeLeafId };
-  if (!store.set("chat", payload)) {
-    // Quota exceeded on large base64 payloads: keep full images in memory and persist text-only fallback.
-    const liteNodes = {};
-    for (const [id, n] of Object.entries(cleanNodes)) {
-      const { images, ...lite } = n;
-      liteNodes[id] = lite;
+  transcriptDirty = true;
+  const { data, bytes } = serializeTree(tree);
+  storageState.bytes = bytes;
+  renderStorageBar();
+  persistQueue = persistQueue.then(async () => {
+    try {
+      const db = await idbOpen();
+      await idbPut(db, IDB_KEY, data);
+      clearLegacyChatStorage();
+      storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
+      renderStorageBar();
+    } catch (e) {
+      enterStorageFallback(e);
     }
-    store.set("chat", { version: 2, nodes: liteNodes, rootIds: tree.rootIds, activeLeafId: tree.activeLeafId });
-  }
+  });
+  return persistQueue;
 }
 
 function findInlineEditor(id) {
@@ -2265,6 +2583,7 @@ $("#log").addEventListener("click", async (e) => {
   const id = b.dataset.id || (b.dataset.i != null && path[Number(b.dataset.i)] ? path[Number(b.dataset.i)].id : "");
   const node = id ? tree.nodes[id] : null;
   if (!node) return;
+  const i = b.dataset.i != null ? Number(b.dataset.i) : path.findIndex((n) => n.id === id);
   if (act === "copy") {
     const txt = node.content || (node.tool_calls ? JSON.stringify(node.tool_calls, null, 2) : "");
     const ok = await copyText(txt);
@@ -2312,6 +2631,27 @@ $("#log").addEventListener("click", async (e) => {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
     generate({ continueNode: node });
+    return;
+  }
+  if (act === "retry") {
+    if (!ensureValidTools() || !validateBeforeSend()) return;
+    editingId = null;
+    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); generate(); return;
+  }
+  if (act === "trim-retry") {
+    if (i < 2) return;
+    if (!ensureValidTools() || !validateBeforeSend()) return;
+    editingId = null;
+    deleteSubtree(id);
+    trimOldestTurn(true);
+    save(); render(); renderTray(); updateCurl(); generate();
+    return;
+  }
+  if (act === "dismiss") {
+    const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
+    if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
+    else { delete node.error; delete node.errorOverflow; }
+    save(); render(); renderTray(); updateCurl();
     return;
   }
   if (act === "tool-save" || act === "tool-submit") {
@@ -2429,6 +2769,11 @@ function setBusy(b) {
   document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
+  document.querySelectorAll("#log .msg .err .err-acts button").forEach((btn) => {
+    btn.disabled = b || (btn.dataset.act === "trim-retry" && Number(btn.dataset.i) < 2);
+  });
+  const warnTrim = $("#warn-trim");
+  if (warnTrim) warnTrim.disabled = b || tree.rootIds.length === 0;
   syncComposerState();
 }
 function validateBeforeSend() {
@@ -2580,7 +2925,16 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   try {
     const reqBody = continueNode ? buildBody({ continueNode: a }) : buildBody({ excludeId: a.id });
     const r = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody), signal: ctrl.signal });
-    if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+    if (!r.ok) {
+      const raw = await r.text();
+      let msg = raw.slice(0, 300);
+      try {
+        const j = JSON.parse(raw);
+        if (j && j.error && typeof j.error.message === "string" && j.error.message.trim()) msg = j.error.message;
+        else if (j && typeof j.message === "string" && j.message.trim()) msg = j.message;
+      } catch {}
+      throw new Error(msg || `HTTP ${r.status}`);
+    }
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await rd.read(); if (done) break;
@@ -2624,7 +2978,13 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
               }
             }
           }
-          if (ch && ch.finish_reason) a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+          if (ch && ch.finish_reason) {
+            a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+            if (ch.finish_reason === "error" && !a.error) {
+              a.error = "Generation failed (backend returned error)";
+              a.errorOverflow = false;
+            }
+          }
           if (j.timings) a.meta = Object.assign(a.meta || {}, { t: j.timings });
           renderSoon();
         }
@@ -2633,6 +2993,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   } catch (e) {
     if (e.name !== "AbortError") {
       a.error = String(e.message || e);
+      a.errorOverflow = isContextOverflowError(a.error);
       if (continueNode && prevFinish && !(a.meta && a.meta.finish)) a.meta = Object.assign(a.meta || {}, { finish: prevFinish });
     } else {
       a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
@@ -2854,7 +3215,7 @@ document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click
   b._copyTimer = setTimeout(() => { delete b.dataset.copyState; }, 900);
 }));
 
-setSettingsOpen(!mobileMQ.matches); renderFields(); render(); renderTray(); loadProps(); refreshStats(); autosize(); input.focus();
+setSettingsOpen(!mobileMQ.matches); renderFields(); renderStorageBar(); initStorage(); if (!getActivePath().length) render(); renderTray(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

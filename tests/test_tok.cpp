@@ -793,6 +793,60 @@ static void test_server(const tok::Tokenizer& tk) {
   close(fd);
 
   srv.stop();
+
+  // pre-stream context limit rejection: HTTP 400 JSON before any SSE headers are sent
+  struct LimitedEchoBackend : server::EchoBackend {
+    int limit;
+    LimitedEchoBackend(const tok::Tokenizer& t, int lim) : EchoBackend(t), limit(lim) {}
+    int max_context() const override { return limit; }
+  };
+  LimitedEchoBackend lbe(tk, 16);
+  server::ServerConfig lcfg;
+  lcfg.port = 0;
+  server::Server lsrv(tk, lbe, lcfg);
+  CHECK(lsrv.start(&err));
+  int lport = lsrv.port();
+  CHECK(lport > 0);
+  {
+    json::Value ov = json::Value::object();
+    json::Value omsgs = json::Value::array();
+    json::Value oum = json::Value::object();
+    oum.set("role", json::Value("user"));
+    oum.set("content", json::Value("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen"));
+    omsgs.push_back(oum);
+    ov.set("messages", omsgs);
+    ov.set("thinking_mode", json::Value("chat"));
+    ov.set("stream", json::Value(true));
+    Resp orsp = http(lport, "POST", "/v1/chat/completions", ov.dump());
+    CHECK_EQ(orsp.status, 400);
+    CHECK(orsp.headers.find("text/event-stream") == std::string::npos);
+    CHECK(orsp.headers.find("application/json") != std::string::npos);
+    json::Value oj = json::parse_or_null(orsp.body);
+    std::string omsg = oj["error"]["message"].as_string();
+    CHECK(omsg.find("exceeds maximum context length") != std::string::npos);
+    CHECK(omsg.find("16") != std::string::npos);
+
+    // non-stream overflow also returns HTTP 400 JSON
+    ov.set("stream", json::Value(false));
+    Resp orsp2 = http(lport, "POST", "/v1/chat/completions", ov.dump());
+    CHECK_EQ(orsp2.status, 400);
+    CHECK(json::parse_or_null(orsp2.body)["error"]["message"].as_string().find("exceeds maximum context length") != std::string::npos);
+
+    // short prompt within limit still streams HTTP 200
+    json::Value okq = json::Value::object();
+    json::Value okmsgs = json::Value::array();
+    json::Value okum = json::Value::object();
+    okum.set("role", json::Value("user"));
+    okum.set("content", json::Value("hi"));
+    okmsgs.push_back(okum);
+    okq.set("messages", okmsgs);
+    okq.set("thinking_mode", json::Value("chat"));
+    okq.set("stream", json::Value(true));
+    Resp okr = http(lport, "POST", "/v1/chat/completions", okq.dump());
+    CHECK_EQ(okr.status, 200);
+    CHECK(okr.headers.find("text/event-stream") != std::string::npos);
+  }
+  lsrv.stop();
 }
 
 static void test_gguf_vocab_hardening() {
@@ -1619,6 +1673,39 @@ static void test_synthetic_http_limits_and_streaming(const tok::Tokenizer& tk) {
 
     cr.set("prompt", json::Value(std::string(100, 'a')));
     CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 200);
+
+    // Pre-stream context limit rejection (model-free): 200 'a's = 26 tokens >= 16 max_ctx (< 512 byte limit)
+    {
+      json::Value ov = json::Value::object(), omsgs = json::Value::array(), om = json::Value::object();
+      om.set("role", json::Value("user"));
+      om.set("content", json::Value(std::string(200, 'a')));
+      omsgs.push_back(std::move(om));
+      ov.set("messages", std::move(omsgs));
+      ov.set("thinking_mode", json::Value("chat"));
+      ov.set("stream", json::Value(true));
+      Resp r_stream = http(port, "POST", "/v1/chat/completions", ov.dump());
+      CHECK_EQ(r_stream.status, 400);
+      CHECK(r_stream.headers.find("text/event-stream") == std::string::npos);
+      CHECK(r_stream.headers.find("application/json") != std::string::npos);
+      std::string emsg = json::parse_or_null(r_stream.body)["error"]["message"].as_string();
+      CHECK(emsg.find("exceeds maximum context length") != std::string::npos);
+      CHECK(emsg.find("16") != std::string::npos);
+
+      ov.set("stream", json::Value(false));
+      Resp r_nostream = http(port, "POST", "/v1/chat/completions", ov.dump());
+      CHECK_EQ(r_nostream.status, 400);
+      CHECK(json::parse_or_null(r_nostream.body)["error"]["message"].as_string().find("exceeds maximum context length") !=
+            std::string::npos);
+
+      json::Value cov = json::Value::object();
+      cov.set("prompt", json::Value(std::string(200, 'a')));
+      cov.set("stream", json::Value(true));
+      Resp rc = http(port, "POST", "/v1/completions", cov.dump());
+      CHECK_EQ(rc.status, 400);
+      CHECK(rc.headers.find("text/event-stream") == std::string::npos);
+      CHECK(json::parse_or_null(rc.body)["error"]["message"].as_string().find("exceeds maximum context length") !=
+            std::string::npos);
+    }
     srv.stop();
   }
 
