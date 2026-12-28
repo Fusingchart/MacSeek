@@ -74,11 +74,20 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out) {
   out.reserve((in.size() * 3) / 4);
   uint32_t val = 0;
   int bits = -8;
+  size_t non_ws = 0;
+  int pad_count = 0;
   for (unsigned char c : in) {
     int8_t d = kLut[c];
     if (d == -2) continue;  // whitespace
-    if (d == -3) break;     // '=' padding
+    if (d == -3) {          // '=' padding
+      if (pad_count >= 2) return false;
+      pad_count++;
+      non_ws++;
+      continue;
+    }
     if (d < 0) return false;
+    if (pad_count > 0) return false;  // mid-stream padding
+    non_ws++;
     val = (val << 6) | (uint32_t)d;
     bits += 6;
     if (bits >= 0) {
@@ -86,6 +95,8 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out) {
       bits -= 8;
     }
   }
+  if (non_ws == 0 || (non_ws % 4) == 1) return false;
+  if (pad_count > 0 && (non_ws % 4) != 0) return false;
   return !out.empty();
 }
 
@@ -558,6 +569,25 @@ bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& 
       if (err) *err = "unsupported or corrupted image data";
       return false;
     }
+    CFStringRef uti = CGImageSourceGetType(src);
+    bool allowed_uti = false;
+    if (uti) {
+      static const CFStringRef kAllowedUtis[] = {
+          CFSTR("public.png"),
+          CFSTR("public.jpeg"),
+          CFSTR("org.webmproject.webp"),
+          CFSTR("com.compuserve.gif"),
+          CFSTR("public.heic"),
+      };
+      for (CFStringRef a : kAllowedUtis) {
+        if (CFEqual(uti, a)) { allowed_uti = true; break; }
+      }
+    }
+    if (!allowed_uti) {
+      CFRelease(src);
+      if (err) *err = "unsupported image format (only PNG, JPEG, WebP, GIF, HEIC are allowed)";
+      return false;
+    }
     if (CGImageSourceGetCount(src) < 1) {
       CFRelease(src);
       if (err) *err = "unsupported or empty image container";
@@ -652,6 +682,11 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
     CFRelease(cf_data);
     if (!src) {
       if (err) *err = "unsupported or corrupted image data";
+      return false;
+    }
+    if (CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+      CFRelease(src);
+      if (err) *err = "truncated or incomplete image payload";
       return false;
     }
     CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)dec_opts);

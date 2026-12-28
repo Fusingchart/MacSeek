@@ -243,16 +243,19 @@ struct Parser {
       return true;
     }
     if (p >= e || !(*p >= '0' && *p <= '9')) return fail("bad number");
+    if (*p == '0' && p + 1 < e && p[1] >= '0' && p[1] <= '9') return fail("leading zero");
     while (p < e && *p >= '0' && *p <= '9') p++;
     if (p < e && *p == '.') {
       is_int = false;
       p++;
+      if (p >= e || !(*p >= '0' && *p <= '9')) return fail("bad fraction");
       while (p < e && *p >= '0' && *p <= '9') p++;
     }
     if (p < e && (*p == 'e' || *p == 'E')) {
       is_int = false;
       p++;
       if (p < e && (*p == '+' || *p == '-')) p++;
+      if (p >= e || !(*p >= '0' && *p <= '9')) return fail("bad exponent");
       while (p < e && *p >= '0' && *p <= '9') p++;
     }
     std::string text(s, p);

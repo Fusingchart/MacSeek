@@ -127,6 +127,11 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  std::string api_key;           // optional Bearer token; "" disables auth
+  std::string cors_origin = "*"; // "*" (default) or explicit origin (e.g. "http://localhost:3000")
+  int read_timeout_ms = 0;       // 0 = no socket read timeout
+  int write_timeout_ms = 0;      // 0 = no socket write timeout
+  int max_connections = 0;       // 0 = unlimited; >0 rejects excess with 503
 };
 
 class Server {

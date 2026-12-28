@@ -18,6 +18,7 @@
 #include "kernels/quant.hpp"
 #include "model/dec_layer.hpp"
 #include "model/engram_hash.hpp"
+#include "model/state_io.hpp"
 #include "store/engram.hpp"
 #include "store/experts.hpp"
 #include "store/memguard.hpp"
@@ -2604,40 +2605,41 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 }
 
 // ---------------------------------------------------------------- snapshot ----
-static constexpr uint64_t kMagic = 0x3134534b5345534dull;  // "MSESKS41"
-
 bool Model::save_state(const std::string& path) const {
   std::ofstream f(path, std::ios::binary);
   if (!f) return false;
   auto spans = attn::persistent_state(p_->ast, pos_);
-  uint64_t hdr[3] = {kMagic, (uint64_t)pos_, spans.size()};
-  f.write((const char*)hdr, sizeof hdr);
+  std::vector<StateSpanView> views;
+  views.reserve(spans.size());
+  for (auto& s : spans) views.push_back(StateSpanView{s.buf.cpu(), s.bytes});
   EngramHasher::State hs = hasher_->state();
-  f.write((const char*)&hs, sizeof hs);
-  for (auto& s : spans) { uint64_t b = s.bytes; f.write((const char*)&b, 8); f.write((const char*)s.buf.cpu(), s.bytes); }
-  return (bool)f;
+  return write_state_stream(f, pos_, &hs, sizeof(hs), views);
 }
 
 bool Model::load_state(const std::string& path) {
   p_->pre.clear();
   std::ifstream f(path, std::ios::binary);
   if (!f) return false;
-  uint64_t hdr[3];
-  f.read((char*)hdr, sizeof hdr);
-  if (hdr[0] != kMagic) return false;
+  StateHeader hdr;
+  if (!read_state_header(f, p_->ast.opt.max_pos, hdr)) return false;
+  auto spans = attn::persistent_state(p_->ast, (int)hdr.pos);
   EngramHasher::State hs;
-  f.read((char*)&hs, sizeof hs);
-  auto spans = attn::persistent_state(p_->ast, (int)hdr[1]);
-  if (spans.size() != hdr[2]) return false;
+  // Validate and stage full payload before resetting attention state.
+  std::vector<std::vector<char>> staged(spans.size());
+  std::vector<StateSpanMut> staged_dsts;
+  staged_dsts.reserve(spans.size());
+  for (size_t i = 0; i < spans.size(); i++) {
+    staged[i].resize(spans[i].bytes);
+    staged_dsts.push_back(StateSpanMut{staged[i].data(), staged[i].size()});
+  }
+  if (!read_state_body(f, hdr.n_spans, &hs, sizeof(hs), staged_dsts)) return false;
   attn::reset(p_->ast);
-  for (auto& s : spans) {
-    uint64_t b; f.read((char*)&b, 8);
-    if (b != s.bytes) return false;
-    f.read((char*)s.buf.cpu(), b);
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), staged[i].data(), spans[i].bytes);
   }
   hasher_->set_state(hs);
-  pos_ = (int)hdr[1];
-  return (bool)f;
+  pos_ = (int)hdr.pos;
+  return true;
 }
 
 std::shared_ptr<MemState> Model::snapshot() const {
@@ -2651,9 +2653,16 @@ std::shared_ptr<MemState> Model::snapshot() const {
 
 bool Model::restore(const MemState& st) {
   p_->pre.clear();
+  if (st.pos < 0 || st.pos > p_->ast.opt.max_pos) return false;
   auto spans = attn::persistent_state(p_->ast, st.pos);
-  if (spans.size() != st.spans.size() || st.hasher.size() != sizeof(EngramHasher::State)) return false;
-  for (size_t i = 0; i < spans.size(); i++) if (spans[i].bytes != st.spans[i].size()) return false;
+  std::vector<size_t> got_sizes, exp_sizes;
+  got_sizes.reserve(st.spans.size());
+  exp_sizes.reserve(spans.size());
+  for (const auto& s : st.spans) got_sizes.push_back(s.size());
+  for (const auto& s : spans) exp_sizes.push_back(s.bytes);
+  if (!validate_mem_state(st.pos, p_->ast.opt.max_pos, st.hasher.size(), sizeof(EngramHasher::State),
+                          got_sizes, exp_sizes))
+    return false;
   attn::reset(p_->ast);
   for (size_t i = 0; i < spans.size(); i++) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
   EngramHasher::State hs;

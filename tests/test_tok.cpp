@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/timer.hpp"
+#include "ref/synth_fixtures.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
@@ -103,20 +104,28 @@ static void test_tokenizer_oracle(const tok::Tokenizer& tk) {
   fprintf(stderr, "  oracle files checked: %d\n", files);
 }
 
-static void test_tokenizer_basics(const tok::Tokenizer& tk) {
-  CHECK_EQ(tk.n_vocab(), 129280);
+static void test_tokenizer_basics(const tok::Tokenizer& tk, bool real_vocab) {
+  const int32_t user_id = tk.find_token("<｜User｜>");
+  const int32_t think_id = tk.find_token("<think>");
+  const int32_t dsml_id = tk.find_token("｜DSML｜");
   CHECK_EQ(tk.bos(), 0);
   CHECK_EQ(tk.eos(), 1);
-  CHECK_EQ(tk.find_token("<｜User｜>"), 128803);
-  CHECK_EQ(tk.find_token("<think>"), 128821);
-  CHECK_EQ(tk.find_token("｜DSML｜"), 128825);
+  CHECK(user_id >= 0);
+  CHECK(think_id >= 0);
+  CHECK(dsml_id >= 0);
+  if (real_vocab) {
+    CHECK_EQ(tk.n_vocab(), 129280);
+    CHECK_EQ(user_id, 128803);
+    CHECK_EQ(think_id, 128821);
+    CHECK_EQ(dsml_id, 128825);
+  }
   CHECK(tk.encode("").empty());
   CHECK_EQ(tk.encode("x", true, true).front(), 0);
   // control tokens need parse_special; user-defined (<think>) are always matched (llama.cpp semantics)
   auto a = tk.encode("<｜User｜><think>", false);
-  CHECK(a.size() > 2 && a.back() == 128821);
+  CHECK(a.size() > 2 && a.back() == think_id);
   auto b = tk.encode("<｜User｜><think>", true);
-  CHECK(b.size() == 2 && b[0] == 128803 && b[1] == 128821);
+  CHECK(b.size() == 2 && b[0] == user_id && b[1] == think_id);
   // pre-tokenizer pieces
   auto p = tk.pretokenize("Hello world!! 12345 你好abc\n\n  x");
   std::vector<std::string> want = {"Hello", " world", "!!", " ", "123", "45", " ", "你好", "abc", "\n\n", " ", " x"};
@@ -124,7 +133,7 @@ static void test_tokenizer_basics(const tok::Tokenizer& tk) {
   // control tokens render only with special=true
   CHECK(tk.piece(1, true) == "<｜end▁of▁sentence｜>");
   CHECK(tk.piece(1, false).empty());
-  CHECK(tk.piece(128821, false) == "<think>");  // user-defined: always rendered
+  CHECK(tk.piece(think_id, false) == "<think>");  // user-defined: always rendered
   // invalid UTF-8 -> U+FFFD tokens, never crashes
   auto inv = tk.encode(std::string("a\xff\xc3", 3));
   CHECK(tk.decode(inv) == "a\xEF\xBF\xBD\xEF\xBF\xBD");
@@ -461,10 +470,18 @@ int main() {
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);
   if (!tk) {
-    fprintf(stderr, "SKIP tokenizer tests: %s\n", err.c_str());
+    fprintf(stderr, "SKIP real-weight tokenizer oracle & speed benchmarks: %s\n", err.c_str());
+    std::string serr;
+    auto synth_tk = synth::make_synth_tokenizer(true, &serr);
+    CHECK(synth_tk && serr.empty());
+    if (synth_tk) {
+      test_tokenizer_basics(*synth_tk, false);
+      test_stream_decoder(*synth_tk);
+      test_server(*synth_tk);
+    }
   } else {
     fprintf(stderr, "  tokenizer load: %.1f ms\n", t.ms());
-    test_tokenizer_basics(*tk);
+    test_tokenizer_basics(*tk, true);
     test_tokenizer_oracle(*tk);
     test_stream_decoder(*tk);
     test_speed(*tk);

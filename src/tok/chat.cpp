@@ -1,5 +1,6 @@
 #include "tok/chat.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -246,6 +247,10 @@ Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out) {
       Value nb = b;
       nb.set("content", process_image_blocks(b["content"], imgs_out));
       out.push_back(std::move(nb));
+    } else if (type == "tool_result" && b["content"].is_string()) {
+      if (contains(b["content"].str(), kImage))
+        throw Err("tool_result content contains image placeholder. Images should be separate content blocks.");
+      out.push_back(b);
     } else if (type == "text") {
       if (contains(str_of(b["text"]), kImage))
         throw Err("Text block contains image placeholder. Images should be separate content blocks.");
@@ -574,8 +579,13 @@ bool parse_tool_calls(std::string_view text, Value& calls) {
       first = false;
       json::dump_string(args, pname);
       args += ": ";
-      if (is_str) json::dump_string(args, val);
-      else args += val;
+      if (is_str) {
+        json::dump_string(args, val);
+      } else {
+        Value parsed;
+        if (!json::parse(val, parsed)) return false;
+        args += parsed.dump();
+      }
     }
     args += "}";
     Value call = Value::object();

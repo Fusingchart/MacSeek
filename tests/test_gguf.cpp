@@ -2,11 +2,15 @@
 // file, absolute offset) + typed metadata spot checks. Skips (exit 0) if the model files are absent.
 #include "gguf/gguf.hpp"
 #include "core/timer.hpp"
+#include "ref/synth_fixtures.hpp"
 
+#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -19,6 +23,88 @@ static std::string dims_str(const ms::TensorInfo& t) {
   return s + "]";
 }
 
+static bool expect_gguf_abort(const std::string& path) {
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) return false;
+  if (pid == 0) {
+    // Silence expected parse-error stderr in child before abort()
+    freopen("/dev/null", "w", stderr);
+    ms::Gguf g(path);
+    _exit(0);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0) return false;
+  return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+static void test_synthetic_gguf() {
+  // Valid synthetic GGUF v3 with typed KV metadata and tensor data
+  ms::synth::SynthGgufBuilder b;
+  b.add_kv_str("general.architecture", "deepseek41");
+  b.add_kv_u32("deepseek41.block_count", 4);
+  b.add_kv_f32("deepseek41.expert_weights_scale", 1.5f);
+  b.add_kv_bool("deepseek41.expert_weights_norm", true);
+  b.add_kv_arr_str("tokenizer.ggml.tokens", {"a", "b", "c"});
+  b.add_kv_arr_i32("deepseek41.attention.compress_ratios", {0, 2, 1});
+  b.add_f32_tensor("blk.0.attn_norm.weight", {4, 2}, 2.25f);
+  auto valid_file = b.write_temp_file("test_gguf_valid");
+  CHECK(valid_file.valid(), "create valid synthetic gguf");
+  {
+    ms::Gguf g(valid_file.path());
+    CHECK(g.version() == 3, "synth version");
+    CHECK(g.alignment() == 32, "synth align");
+    CHECK(g.get_str("general.architecture") == "deepseek41", "synth arch");
+    CHECK(g.get_i64("deepseek41.block_count") == 4, "synth block_count");
+    CHECK(g.get_f64("deepseek41.expert_weights_scale") == 1.5, "synth f32");
+    CHECK(g.kv("deepseek41.expert_weights_norm") && g.kv("deepseek41.expert_weights_norm")->u == 1, "synth bool");
+    CHECK(g.get_arr_str("tokenizer.ggml.tokens").size() == 3, "synth arr str");
+    CHECK(g.get_arr_i64("deepseek41.attention.compress_ratios").size() == 3, "synth arr i64");
+    const ms::TensorInfo* ti = g.find("blk.0.attn_norm.weight");
+    CHECK(ti && ti->n_dims == 2 && ti->ne[0] == 4 && ti->ne[1] == 2 && ti->nbytes == 32, "synth tensor info");
+    if (ti) {
+      float vals[8] = {};
+      CHECK(ms::pread_full(g.fd(ti->split), vals, sizeof(vals), ti->offset) == (long long)sizeof(vals), "synth pread");
+      CHECK(vals[0] == 2.25f && vals[7] == 2.25f, "synth tensor payload");
+    }
+  }
+
+  // Malformed synthetic GGUF cases isolated via fork()+waitpid()
+  {
+    ms::synth::GgufFaults f; f.bad_magic = true;
+    auto tf = b.write_temp_file("test_gguf_bad_magic", f);
+    CHECK(tf.valid() && expect_gguf_abort(tf.path()), "bad magic rejected");
+  }
+  {
+    ms::synth::GgufFaults f; f.version = 1;
+    auto tf = b.write_temp_file("test_gguf_bad_ver", f);
+    CHECK(tf.valid() && expect_gguf_abort(tf.path()), "bad version rejected");
+  }
+  {
+    ms::synth::GgufFaults f; f.truncate_bytes = 12;
+    auto tf = b.write_temp_file("test_gguf_trunc", f);
+    CHECK(tf.valid() && expect_gguf_abort(tf.path()), "truncated header rejected");
+  }
+  {
+    ms::synth::GgufFaults f; f.append_bad_kv_type = true;
+    auto tf = b.write_temp_file("test_gguf_bad_kv", f);
+    CHECK(tf.valid() && expect_gguf_abort(tf.path()), "invalid kv type rejected");
+  }
+  {
+    ms::synth::SynthGgufBuilder b_off;
+    ms::synth::GgufTensorSpec ts;
+    ts.name = "bad_off";
+    ts.ne = {4};
+    ts.gtype = 0;
+    ts.data.resize(16, 0);
+    ts.offset_override = UINT64_MAX - 8;
+    b_off.add_tensor(std::move(ts));
+    auto tf = b_off.write_temp_file("test_gguf_off_ovf");
+    CHECK(tf.valid() && expect_gguf_abort(tf.path()), "tensor offset overflow rejected");
+  }
+}
+
 int main() {
   // type table sanity
   CHECK(ms::type_bytes(ms::GType::IQ1_S, 256) == 50, "IQ1_S size");
@@ -28,8 +114,14 @@ int main() {
   CHECK(ms::Gguf::expand_splits("/a/b-00002-of-00005.gguf").size() == 5, "expand");
   CHECK(ms::Gguf::expand_splits("/a/b.gguf").size() == 1, "expand single");
 
+  test_synthetic_gguf();
+
   std::string path = ms::Gguf::default_model_path();
-  if (!ms::Gguf::exists(path)) { printf("test_gguf: model not found (%s), SKIP\n", path.c_str()); return 0; }
+  if (!ms::Gguf::exists(path)) {
+    printf("test_gguf: synthetic checks %s; real model not found (%s), SKIP real-model check\n",
+           fails ? "FAILED" : "OK", path.c_str());
+    return fails ? 1 : 0;
+  }
   ms::Timer t;
   ms::Gguf g(path);
   double ms_parse = t.ms();

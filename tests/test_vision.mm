@@ -28,6 +28,7 @@
 #include "kernels/arch.hpp"
 #include "model/ds41.hpp"
 #include "model/vision.hpp"
+#include "ref/synth_fixtures.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
 #include "tok/tokenizer.hpp"
@@ -206,37 +207,9 @@ std::string make_data_url(const std::vector<uint8_t>& png_bytes) {
 }
 
 std::unique_ptr<tok::Tokenizer> make_synth_tokenizer() {
-  tok::VocabData vd;
-  vd.model = "gpt2";
-  vd.pre = "deepseek-v3";
-  vd.bos = 0;
-  vd.eos = 1;
-  vd.tokens.assign((size_t)ds41::kImageTokenId + 1, "");
-  vd.types.assign((size_t)ds41::kImageTokenId + 1, tok::kTokUnused);
-  auto set_tok = [&](int32_t id, const std::string& text, tok::TokenType ty) {
-    vd.tokens[(size_t)id] = text;
-    vd.types[(size_t)id] = ty;
-  };
-  set_tok(0, "<｜begin▁of▁sentence｜>", tok::kTokControl);
-  set_tok(1, "<｜end▁of▁sentence｜>", tok::kTokControl);
-  int extra = 0;
-  for (int b = 0; b < 256; b++) {
-    bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + extra++);
-    std::string s;
-    if (cp < 0x80) s += (char)cp;
-    else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
-    set_tok(2 + b, s, tok::kTokNormal);
-  }
-  set_tok(258, "<｜System｜>", tok::kTokControl);
-  set_tok(259, "<｜User｜>", tok::kTokControl);
-  set_tok(260, "<｜Assistant｜>", tok::kTokControl);
-  set_tok(261, "<think>", tok::kTokUserDefined);
-  set_tok(262, "</think>", tok::kTokUserDefined);
-  set_tok(ds41::kImageTokenId, "<｜deepseek_image｜>", tok::kTokUserDefined);
-  auto tk = std::make_unique<tok::Tokenizer>();
   std::string err;
-  CHECK(tk->init(std::move(vd), &err) && err.empty());
+  auto tk = synth::make_synth_tokenizer(true, &err);
+  CHECK(tk && err.empty());
   return tk;
 }
 
@@ -678,12 +651,14 @@ int main() {
     auto sp3 = ve->encode_image_bytes(png_other.data(), png_other.size(), &err);
     CHECK(sp3 && sp3 != sp1);
 
-    // HTTP mode security: reject remote http:// and local file paths when allow_local_file == false
-    json::Value jb_http, jb_file;
+    // HTTP mode security: reject remote http://, file://, and local file paths when allow_local_file == false
+    json::Value jb_http, jb_file, jb_file_uri;
     CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"http://example.com/a.png"}})", jb_http, &err));
     CHECK(!ve->encode_json_block(jb_http, /*allow_local_file=*/false, &err));
     CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"/etc/hosts"}})", jb_file, &err));
     CHECK(!ve->encode_json_block(jb_file, /*allow_local_file=*/false, &err));
+    CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"file:///etc/hosts"}})", jb_file_uri, &err));
+    CHECK(!ve->encode_json_block(jb_file_uri, /*allow_local_file=*/false, &err));
 
     // Multimodal chat::format_request extraction + raw placeholder injection guard
     json::Value req_ok, req_inj;
@@ -877,6 +852,44 @@ int main() {
       HttpResp r_bad = http_post_json(port, "/v1/chat/completions",
                                       make_chat_body({"data:image/png;base64,bm90LWEtcG5n"}));
       CHECK(r_bad.status == 400);
+
+      // HTTP file:// URL rejection alongside http:// and local path -> 400 Bad Request
+      HttpResp r_file_uri = http_post_json(port, "/v1/chat/completions", make_chat_body({"file:///etc/hosts"}));
+      CHECK(r_file_uri.status == 400);
+      HttpResp r_http_uri = http_post_json(port, "/v1/chat/completions", make_chat_body({"http://127.0.0.1/a.png"}));
+      CHECK(r_http_uri.status == 400);
+      HttpResp r_local_path = http_post_json(port, "/v1/chat/completions", make_chat_body({"/etc/hosts"}));
+      CHECK(r_local_path.status == 400);
+
+      // Malformed, mid-stream padded, and truncated base64 data: URLs over HTTP -> 400 Bad Request
+      const std::string valid_b64 = b64_encode(png_120x80.data(), png_120x80.size());
+      HttpResp r_b64_badchar = http_post_json(port, "/v1/chat/completions",
+                                              make_chat_body({"data:image/png;base64,!!!invalid!!!"}));
+      CHECK(r_b64_badchar.status == 400);
+      const std::string mid_pad = "data:image/png;base64," + valid_b64.substr(0, 8) + "=" + valid_b64.substr(8);
+      HttpResp r_b64_midpad = http_post_json(port, "/v1/chat/completions", make_chat_body({mid_pad}));
+      CHECK(r_b64_midpad.status == 400);
+      HttpResp r_b64_trunc1 = http_post_json(port, "/v1/chat/completions",
+                                             make_chat_body({"data:image/png;base64,iVBOR"}));
+      CHECK(r_b64_trunc1.status == 400);
+      HttpResp r_b64_badpad = http_post_json(port, "/v1/chat/completions",
+                                             make_chat_body({"data:image/png;base64,AA="}));
+      CHECK(r_b64_badpad.status == 400);
+
+      // Non-allowlisted ImageIO format (BMP) over HTTP -> 400 Bad Request
+      const auto bmp_64x64 = make_test_image(64, 64, CFSTR("com.microsoft.bmp"));
+      const std::string url_bmp = "data:image/bmp;base64," + b64_encode(bmp_64x64.data(), bmp_64x64.size());
+      HttpResp r_bmp = http_post_json(port, "/v1/chat/completions", make_chat_body({url_bmp}));
+      CHECK(r_bmp.status == 400);
+
+      // Truncated PNG and JPEG payloads over HTTP -> 400 Bad Request
+      std::vector<uint8_t> trunc_png(png_120x80.begin(), png_120x80.begin() + std::min<size_t>(48, png_120x80.size() / 2));
+      HttpResp r_trunc_png = http_post_json(port, "/v1/chat/completions", make_chat_body({make_data_url(trunc_png)}));
+      CHECK(r_trunc_png.status == 400);
+      std::vector<uint8_t> trunc_jpg(jpg_320x240.begin(), jpg_320x240.begin() + std::min<size_t>(64, jpg_320x240.size() / 2));
+      const std::string url_trunc_jpg = "data:image/jpeg;base64," + b64_encode(trunc_jpg.data(), trunc_jpg.size());
+      HttpResp r_trunc_jpg = http_post_json(port, "/v1/chat/completions", make_chat_body({url_trunc_jpg}));
+      CHECK(r_trunc_jpg.status == 400);
 
       // Incompatible projector width (256 vs model_dim 5120) -> 400 Bad Request
       be.set_model_dim(5120);

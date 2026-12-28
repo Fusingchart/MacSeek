@@ -164,8 +164,12 @@ Gguf::Gguf(const std::vector<std::string>& paths) {
     f.fd = open(f.path.c_str(), O_RDONLY);
     f.fd_nc = open(f.path.c_str(), O_RDONLY);
     if (f.fd < 0 || f.fd_nc < 0) { fprintf(stderr, "gguf: cannot open %s: %s\n", f.path.c_str(), strerror(errno)); abort(); }
+#ifdef F_NOCACHE
     fcntl(f.fd_nc, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
     fcntl(f.fd_nc, F_RDAHEAD, 0);
+#endif
     struct stat st; fstat(f.fd, &st); f.size = (uint64_t)st.st_size;
     parse_file((int)i);
   }
@@ -208,10 +212,12 @@ void Gguf::parse_file(int split) {
     ti.nbytes = type_bytes(ti.type, (uint64_t)ti.nelements());
     tensors_.push_back(std::move(ti));
   }
+  if (align == 0) r.fail("bad alignment");
   f.data_off = (r.pos + align - 1) / align * align;
   for (size_t k = first; k < tensors_.size(); k++) {
+    if (tensors_[k].offset > f.size || f.data_off > f.size - tensors_[k].offset) r.fail("tensor offset overflow");
     tensors_[k].offset += f.data_off;
-    if (tensors_[k].offset + tensors_[k].nbytes > f.size) r.fail("tensor data past EOF");
+    if (tensors_[k].nbytes > f.size - tensors_[k].offset) r.fail("tensor data past EOF");
   }
 }
 

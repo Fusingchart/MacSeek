@@ -513,13 +513,13 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
   auto rd_int = [&](uint32_t t) -> int64_t {
     int64_t v = 0;
     switch (t) {
-      case 0: if (need(1)) v = *p; p += 1; break;
-      case 1: if (need(1)) v = (int8_t)*p; p += 1; break;
-      case 2: { uint16_t x = 0; if (need(2)) memcpy(&x, p, 2); p += 2; v = x; break; }
-      case 3: { int16_t x = 0; if (need(2)) memcpy(&x, p, 2); p += 2; v = x; break; }
+      case 0: if (need(1)) { v = *p; p += 1; } break;
+      case 1: if (need(1)) { v = (int8_t)*p; p += 1; } break;
+      case 2: { uint16_t x = 0; if (need(2)) { memcpy(&x, p, 2); p += 2; } v = x; break; }
+      case 3: { int16_t x = 0; if (need(2)) { memcpy(&x, p, 2); p += 2; } v = x; break; }
       case 4: v = rd_u32(); break;
       case 5: v = (int32_t)rd_u32(); break;
-      case 7: if (need(1)) v = *p; p += 1; break;
+      case 7: if (need(1)) { v = *p; p += 1; } break;
       case 10: v = (int64_t)rd_u64(); break;
       case 11: v = (int64_t)rd_u64(); break;
       default: ok = false;
@@ -529,7 +529,7 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
   if (!need(4) || memcmp(p, "GGUF", 4) != 0) { munmap(map, fsize); return fail("not a GGUF file"); }
   p += 4;
   uint32_t ver = rd_u32();
-  if (ver < 2) { munmap(map, fsize); return fail("unsupported GGUF version"); }
+  if (!ok || ver < 2) { munmap(map, fsize); return fail("unsupported GGUF version"); }
   rd_u64();  // tensor count
   uint64_t nkv = rd_u64();
   out = VocabData();
@@ -547,28 +547,31 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
       uint64_t cnt = rd_u64();
       if (!ok) break;
       if (et == 8) {
+        // Each string element takes at least 8 bytes (its uint64 length prefix).
+        if (cnt > (uint64_t)(e - p) / 8) { ok = false; break; }
         std::vector<std::string>* dst = nullptr;
         if (key == "tokenizer.ggml.tokens") dst = &out.tokens;
         else if (key == "tokenizer.ggml.merges") dst = &out.merges;
-        if (dst) dst->reserve(cnt);
+        if (dst) dst->reserve((size_t)cnt);
         for (uint64_t i = 0; i < cnt && ok; i++) {
           std::string_view s = rd_str();
-          if (dst) dst->emplace_back(s);
+          if (dst && ok) dst->emplace_back(s);
         }
       } else if (et < 13 && kScalar[et]) {
-        if (!need(kScalar[et] * cnt)) break;
+        if (cnt > (uint64_t)(e - p) / kScalar[et]) { ok = false; break; }
         if (key == "tokenizer.ggml.token_type") {
-          out.types.resize(cnt);
-          for (uint64_t i = 0; i < cnt; i++) out.types[i] = (int32_t)rd_int(et);
+          out.types.resize((size_t)cnt);
+          for (uint64_t i = 0; i < cnt; i++) out.types[(size_t)i] = (int32_t)rd_int(et);
         } else {
-          p += kScalar[et] * cnt;
+          p += (size_t)(kScalar[et] * cnt);
         }
       } else {
         ok = false;  // nested arrays: not present in tokenizer metadata
       }
     } else if (t < 13 && kScalar[t]) {
-      if (t == 6 || t == 12) { p += kScalar[t]; continue; }
+      if (t == 6 || t == 12) { if (!need(kScalar[t])) break; p += kScalar[t]; continue; }
       int64_t v = rd_int(t);
+      if (!ok) break;
       if (key == "tokenizer.ggml.bos_token_id") out.bos = (int32_t)v;
       else if (key == "tokenizer.ggml.eos_token_id") out.eos = (int32_t)v;
       else if (key == "tokenizer.ggml.padding_token_id") out.pad = (int32_t)v;
