@@ -209,8 +209,14 @@ void IoPool::run(int id) {
         got = pread_full(c.fd, bb, c.len, c.off);
         if (got > 0) memcpy(dst, bb, (size_t)got);
       } else got = pread_full(c.fd, dst, c.len, c.off);
-      if (got < 0) { r->errors++; perror("io pread"); }
-      else { r->bytes += (uint64_t)got; bytes_ += (uint64_t)got; }
+      if (got < 0) {
+        r->errors++;
+        perror("io pread");
+      } else {
+        r->bytes += (uint64_t)got;
+        bytes_ += (uint64_t)got;
+        if ((size_t)got != c.len) r->errors++;
+      }
       reads_++;
       if (r->on_chunk) r->on_chunk(*r, idx, dst, got);
       if (c.tag == 0 && r->gu_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1 && r->on_gu_done) r->on_gu_done();
