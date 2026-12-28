@@ -15,7 +15,10 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 static int fails = 0;
@@ -360,6 +363,38 @@ int main() {
     CHECK(pinned > 0 && c.n_pinned() == pinned, "pin_resident_per_layer %d", pinned);
     c.unpin_resident();
     CHECK(c.n_pinned() == 0, "unpin_resident");
+  }
+
+  printf("-- T12 (ExpertLayout::from_gguf rejects invalid n_layers / n_experts)\n");
+  {
+    const char* tmp = getenv("TMPDIR");
+    auto make_layout_gguf = [&](const std::string& p, int64_t n_layers, int64_t n_experts) {
+      std::vector<uint8_t> b;
+      auto put = [&](const void* ptr, size_t n) { const auto* s = (const uint8_t*)ptr; b.insert(b.end(), s, s + n); };
+      auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+      auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+      auto put_i64 = [&](int64_t v) { put(&v, 8); };
+      auto put_str = [&](const std::string& s) { put_u64(s.size()); put(s.data(), s.size()); };
+      put("GGUF", 4); put_u32(3); put_u64(0); put_u64(2);
+      put_str("deepseek41.block_count"); put_u32((uint32_t)ms::KvType::I64); put_i64(n_layers);
+      put_str("deepseek41.expert_count"); put_u32((uint32_t)ms::KvType::I64); put_i64(n_experts);
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      out.write((const char*)b.data(), (std::streamsize)b.size());
+      return out.good();
+    };
+    std::string gp = std::string(tmp ? tmp : "/tmp") + "/ms_test_bad_experts_" + std::to_string((long long)getpid()) + ".gguf";
+    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {-1, 8}, {1, -4}}) {
+      CHECK(make_layout_gguf(gp, nl, ne), "write bad expert layout gguf");
+      ms::Gguf g(std::vector<std::string>{gp});
+      bool threw = false;
+      try {
+        (void)ms::ExpertLayout::from_gguf(g);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw, "ExpertLayout::from_gguf rejects n_layers=%lld n_experts=%lld", (long long)nl, (long long)ne);
+      unlink(gp.c_str());
+    }
   }
 
   unlink(S.path.c_str());

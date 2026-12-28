@@ -18,7 +18,9 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <sstream>
 
@@ -37,17 +39,25 @@ LayerStats& LayerStats::operator+=(const LayerStats& o) {
 
 ExpertLayout ExpertLayout::from_gguf(const Gguf& g, bool nocache) {
   ExpertLayout L;
-  L.n_layers = (int)g.get_i64("deepseek41.block_count", 0);
-  L.n_experts = (int)g.get_i64("deepseek41.expert_count", 0);
+  int64_t n_layers = g.get_i64("deepseek41.block_count", 0);
+  int64_t n_experts = g.get_i64("deepseek41.expert_count", 0);
+  if (n_layers < 0 || n_layers > std::numeric_limits<int>::max() ||
+      n_experts <= 0 || n_experts > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("experts: invalid layout (n_layers=" + std::to_string(n_layers) +
+                             ", n_experts=" + std::to_string(n_experts) + ")");
+  }
+  L.n_layers = (int)n_layers;
+  L.n_experts = (int)n_experts;
   static const char* names[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
   for (int l = 0; l < L.n_layers; l++) {
     ExpertLayerLayout ll;
     for (int k = 0; k < 3; k++) {
       const TensorInfo& t = g.at("blk." + std::to_string(l) + "." + names[k] + ".weight");
-      if (t.ne[2] != L.n_experts || t.nbytes % L.n_experts) { fprintf(stderr, "experts: bad tensor %s\n", t.name.c_str()); abort(); }
+      if (t.ne[2] != L.n_experts || t.nbytes % (uint64_t)L.n_experts != 0)
+        throw std::runtime_error("experts: bad tensor " + t.name);
       ExpertMat& m = ll.mat[k];
       m.fd = nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-      m.base = t.offset; m.stride = t.nbytes / L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
+      m.base = t.offset; m.stride = t.nbytes / (uint64_t)L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
       m.file_size = g.file_size(t.split);
     }
     L.layers.push_back(ll);
@@ -106,57 +116,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
   // ---- size classes: exact per-layer regions (max over experts of the 16K-rounded span at offset mod 16K) ----
-  std::vector<std::array<uint64_t, 3>> lreg(NL);
-  std::vector<uint64_t> lslot(NL, 0);
-  for (int l = 0; l < NL; l++) {
-    for (int k = 0; k < 3; k++) {
-      const ExpertMat& m = L_.layers[l].mat[k];
-      uint64_t r = 0;
-      for (int e = 0; e < NE; e++) r = std::max(r, rup((m.base + (uint64_t)e * m.stride) % kPage + m.len, kPage));
-      lreg[l][k] = r;
-    }
-    lslot[l] = lreg[l][0] + lreg[l][1] + lreg[l][2];
-  }
-  layer_class_.assign(NL, 0);
-  if (o_.class_slack_pct <= 0.0) {
-    std::map<std::vector<uint64_t>, int> cls_of;
-    for (int l = 0; l < NL; l++) {
-      std::vector<uint64_t> key = {lreg[l][0], lreg[l][1], lreg[l][2], (uint64_t)L_.layers[l].mat[0].type,
-                                   (uint64_t)L_.layers[l].mat[1].type, (uint64_t)L_.layers[l].mat[2].type};
-      auto it = cls_of.find(key);
-      if (it == cls_of.end()) {
-        ClassInfo ci; ci.region[0] = key[0]; ci.region[1] = key[1]; ci.region[2] = key[2];
-        ci.slot_bytes = lslot[l]; ci.n_slots = 0;
-        it = cls_of.emplace(key, (int)classes_.size()).first;
-        classes_.push_back(ci);
-      }
-      layer_class_[l] = it->second;
-      classes_[it->second].layers.push_back(l);
-    }
-  } else {
-    // Coalesce layers whose slot sizes lie within class_slack_pct % of each bucket's smallest layer, so models with
-    // many mixed quant combos (e.g. 1214's 8 combos) form 2-3 balanced pools instead of starved 1-layer silos.
-    std::vector<int> ord(NL);
-    for (int l = 0; l < NL; l++) ord[l] = l;
-    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return lslot[a] < lslot[b]; });
-    const double lim = 1.0 + o_.class_slack_pct / 100.0;
-    uint64_t bmin = 0;
-    for (int l : ord) {
-      if (classes_.empty() || (double)lslot[l] > (double)bmin * lim) {
-        ClassInfo ci; ci.region[0] = lreg[l][0]; ci.region[1] = lreg[l][1]; ci.region[2] = lreg[l][2];
-        ci.slot_bytes = lslot[l]; ci.n_slots = 0;
-        classes_.push_back(ci);
-        bmin = lslot[l];
-      }
-      int c = (int)classes_.size() - 1;
-      ClassInfo& ci = classes_[c];
-      for (int k = 0; k < 3; k++) ci.region[k] = std::max(ci.region[k], lreg[l][k]);
-      ci.slot_bytes = ci.region[0] + ci.region[1] + ci.region[2];
-      layer_class_[l] = c;
-      ci.layers.push_back(l);
-    }
-    for (auto& ci : classes_) std::sort(ci.layers.begin(), ci.layers.end());
-  }
+  L_.build_classes(o_.class_slack_pct, classes_, layer_class_);
   // ---- split the arena across classes ----
   const int C = (int)classes_.size();
   std::vector<double> rstats;

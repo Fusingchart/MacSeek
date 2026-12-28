@@ -9,9 +9,18 @@
 #include <fstream>
 #endif
 
+#include <algorithm>
 #include <cstdio>
+#include <limits>
 
 namespace ms {
+
+namespace {
+constexpr uint64_t sat_add(uint64_t a, uint64_t b) {
+  return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+constexpr uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+}  // namespace
 
 MemStatus mem_status() {
   MemStatus m;
@@ -84,12 +93,10 @@ uint64_t recommend_arena_bytes_for(const MemStatus& m, uint64_t planned_other, u
                                    uint64_t gpu_budget) {
   // Pages this process already owns are not in `available`; arena memory not yet touched is not counted either, so
   // the caller should ask BEFORE allocating the arena.
-  const uint64_t need = (headroom > ~0ull - planned_other) ? ~0ull : (headroom + planned_other);
-  uint64_t r = m.available > need ? (m.available - need) : 0;
+  uint64_t r = sat_sub(m.available, sat_add(headroom, planned_other));
   if (r > cap) r = cap;
   if (gpu_budget > 0) {
-    const uint64_t used = (m.self_footprint > ~0ull - planned_other) ? ~0ull : (m.self_footprint + planned_other);
-    const uint64_t budget_left = gpu_budget > used ? (gpu_budget - used) : 0;
+    const uint64_t budget_left = sat_sub(gpu_budget, sat_add(m.self_footprint, planned_other));
     if (r > budget_left) r = budget_left;
   }
   return r;
@@ -100,5 +107,60 @@ uint64_t recommend_arena_bytes(uint64_t planned_other, uint64_t headroom, uint64
 }
 
 bool swap_grew(const MemStatus& a, const MemStatus& b, uint64_t slack) { return b.swap_used > a.swap_used + slack; }
+
+ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req) {
+  ArenaBudgetResult res;
+  res.model_working_set = req.model_working_set;
+  res.host_allowed = sat_sub(req.mem.available, sat_add(req.headroom, req.planned_other));
+
+  if (req.auto_arena) {
+    if (req.explicit_gpu_budget > 0) {
+      res.gpu_budget = req.explicit_gpu_budget;
+      res.has_gpu_budget = true;
+    } else if (req.recommended_working_set > 0) {
+      res.gpu_budget = sat_sub(req.recommended_working_set, req.gpu_margin);
+      res.has_gpu_budget = true;
+    }
+  } else {
+    res.gpu_budget = req.explicit_gpu_budget > 0 ? req.explicit_gpu_budget : kLegacyGpuBudgetBytes;
+    res.has_gpu_budget = true;
+  }
+
+  if (res.has_gpu_budget) {
+    res.gpu_allowed = sat_sub(res.gpu_budget, sat_add(req.mem.self_footprint, req.planned_other));
+  }
+
+  if (req.explicit_arena > 0) {
+    res.arena_bytes = req.explicit_arena;
+    res.explicit_override = true;
+    return res;
+  }
+
+  const uint64_t cap = req.auto_arena ? req.explicit_cap
+                                      : (req.explicit_cap > 0 ? req.explicit_cap : kLegacyArenaCapBytes);
+
+  uint64_t non_host_limit = std::numeric_limits<uint64_t>::max();
+  if (cap > 0) non_host_limit = std::min(non_host_limit, cap);
+  if (res.has_gpu_budget) non_host_limit = std::min(non_host_limit, res.gpu_allowed);
+  if (req.auto_arena && req.model_working_set > 0) {
+    non_host_limit = std::min(non_host_limit, req.model_working_set);
+  }
+
+  res.host_clamped = res.host_allowed < non_host_limit;
+
+  uint64_t arena = res.host_allowed;
+  if (cap > 0 && cap < arena) arena = cap;
+  if (res.has_gpu_budget && res.gpu_allowed < arena) {
+    arena = res.gpu_allowed;
+    res.gpu_clamped = true;
+  }
+  if (req.auto_arena && req.model_working_set > 0 && req.model_working_set < arena) {
+    arena = req.model_working_set;
+    res.gpu_clamped = false;
+    res.model_clamped = true;
+  }
+  res.arena_bytes = arena;
+  return res;
+}
 
 }  // namespace ms
