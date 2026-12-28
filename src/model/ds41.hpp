@@ -10,11 +10,13 @@
 #include "core/metal.hpp"
 #include "kernels/quant_types.hpp"
 #include "model/config.hpp"
+#include "model/engram_hash.hpp"
 #include "model/telemetry.hpp"
 #include "model/vision.hpp"
 
 namespace ms {
-class Gguf; class Weights; class TokenEmbd; class ExpertCache; class EngramFetcher; struct EngramHashParams; class EngramHasher;
+class Gguf; class Weights; class TokenEmbd; class ExpertCache; class EngramFetcher;
+namespace attn { struct State; }
 }
 
 namespace ms::ds41 {
@@ -93,9 +95,11 @@ class Model {
   void reset();
 
   // Append n tokens. logits_all: [n][vocab] F32 for every position (n <= max_logits_rows) or nullptr.
-  // logits_last: [vocab] for the last position or nullptr. Returns the greedy next token after the last position.
+  // logits_last: [vocab] for the last position or nullptr. Returns the greedy (temperature 0) or Gumbel-sampled
+  // next token after the last position.
   int32_t prefill(const int32_t* toks, int n, float* logits_all = nullptr, float* logits_last = nullptr,
-                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
+                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0,
+                  float temperature = 0.f, uint64_t seed = 0);
   // Same, but runs GPU top-k (k <= 64) + exact full-vocab logsumexp on the last position instead of copying logits.
   int32_t prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
                        const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
@@ -114,6 +118,9 @@ class Model {
   void warmup_verify(int max_k = 8);
   // Top1 - second-chunk-max logit margin from the most recent decode() call (0-cost read from argmax sample_part).
   float last_margin() const { return last_margin_; }
+  // Read-only view of the completed last-position logits ([config().vocab] F32) in unified memory after
+  // prefill* / decode*, valid until the next forward call.
+  const float* last_logits() const;
 
   bool save_state(const std::string& path) const;
   bool load_state(const std::string& path);
@@ -169,5 +176,24 @@ class Model {
 
 // Convert a [128, 512] indexer.attn_k tensor from Q8_0 / F16 / F32 / BF16 into raw BF16 [128][512] for attn_kv.metal.
 void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* dst_bf16);
+
+// Versioned state file and in-memory snapshot I/O helpers (used by Model and unit tests).
+constexpr uint64_t kStateMagic = 0x3134534b5345534dull;  // "MSESKS41"
+constexpr uint64_t kStateVersion = 2;
+constexpr size_t kHasherStateBytes = 20;  // packed int32_t hist[3] + int64_t pos (no struct padding)
+
+uint64_t state_config_fingerprint(const Config& cfg);
+void pack_hasher_state(const EngramHasher::State& hs, uint8_t out[kHasherStateBytes]);
+EngramHasher::State unpack_hasher_state(const uint8_t in[kHasherStateBytes]);
+
+bool save_state_file(const std::string& path, const Config& cfg, const attn::State& ast,
+                     const EngramHasher::State& hs, int pos);
+bool load_state_file(const std::string& path, const Config& cfg, attn::State& ast,
+                     EngramHasher::State& hs, int& pos,
+                     const std::function<void()>& before_mutate = {},
+                     const std::function<void()>& on_mid_load_error = {});
+std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos);
+bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
+                   const std::function<void()>& before_mutate = {});
 
 }  // namespace ms::ds41
