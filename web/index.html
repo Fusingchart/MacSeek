@@ -46,6 +46,8 @@ body {
   display: grid; grid-template-rows: auto 1fr; overflow: hidden;
 }
 button, input, textarea, select { font: inherit; color: inherit; }
+:focus:not(:focus-visible) { outline: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 ::selection { background: var(--ink); color: var(--paper); }
 
 /* ---------- top bar ---------- */
@@ -53,9 +55,9 @@ header {
   display: grid; grid-template-columns: auto 1fr auto; align-items: stretch; border-bottom: var(--rule);
   text-transform: uppercase; letter-spacing: .08em; font-size: 12px;
 }
-header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; }
+header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
 header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
-header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; }
+header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
 header .status > span:first-child { border-left: none; }
 header .status > #model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 header .status b { font-weight: 700; }
@@ -63,6 +65,7 @@ header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
 header .acts button:hover, header .acts button[aria-expanded="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover:focus-visible, header .acts button[aria-expanded="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
@@ -85,20 +88,24 @@ main.nosettings .chat { border-right: none; }
 .msg .who .n { font-size: 22px; font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
-.msg .tools { display: flex; gap: 0; margin-top: 12px; }
-.msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
+.msg .tools { display: flex; flex-wrap: wrap; gap: 0; margin-top: 12px; }
+.msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: 28px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
 .msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:focus-visible { position: relative; z-index: 1; }
+.msg .tools button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
 details.think { border: var(--hair); margin: 0 0 12px; }
 details.think summary { cursor: pointer; padding: 4px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
-  list-style: none; display: flex; justify-content: space-between; }
+  list-style: none; display: flex; justify-content: space-between; align-items: center; }
 details.think summary::-webkit-details-marker { display: none; }
 details.think summary::after { content: "+"; font-weight: 700; }
 details.think[open] summary::after { content: "−"; }
 details.think[open] summary { border-bottom: var(--hair); background: var(--ink); color: var(--paper); }
+details.think summary:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+details.think[open] summary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-wrap; font-size: 13px; max-height: 360px; overflow-y: auto; }
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
@@ -124,16 +131,22 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; overflow-wrap: normal; word-break: normal; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
+.body a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* ---------- composer ---------- */
 form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(--rule); }
-#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; outline: none; background: var(--paper); }
+#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; background: var(--paper); }
+#input:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; }
 #send { border: none; border-left: var(--rule); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 120px; }
 #send:hover { background: var(--paper); color: var(--ink); }
+#send:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+#send:hover:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #send.stop { background: var(--paper); color: var(--ink); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
+#send.stop:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+#send.stop:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 
@@ -147,23 +160,41 @@ aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field label { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
   display: flex; flex-direction: column; justify-content: center; }
 .field label small { text-transform: none; letter-spacing: 0; color: var(--mute); font-size: 10px; }
-.field input { border: none; padding: 6px 10px; width: 100%; text-align: right; outline: none; font-variant-numeric: tabular-nums; background: var(--paper); }
+.field input { border: none; padding: 6px 10px; width: 100%; text-align: right; font-variant-numeric: tabular-nums; background: var(--paper); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
-textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; background: var(--paper); }
+.field input:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; background: var(--paper); }
+textarea.box:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: 11px;
   text-transform: uppercase; letter-spacing: .1em; }
 .seg button:last-child { border-right: none; }
 .seg button:hover, .seg button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.seg button[aria-pressed="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .row-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: var(--hair); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
 .row-btns button + button { border-left: var(--hair); }
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
+.row-btns button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
-code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
-code.api:hover { background: var(--ink); color: var(--paper); }
+button.api { display: flex; align-items: center; width: 100%; border: none; border-top: var(--hair); background: var(--paper);
+  padding: 8px 10px; font-size: 11px; text-align: left; word-break: break-all; cursor: copy; }
+button.api code { font: inherit; word-break: break-all; }
+button.api:hover { background: var(--ink); color: var(--paper); }
+button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+
+@media (pointer: coarse), (max-width: 860px) {
+  header .acts button,
+  .msg .tools button,
+  details.think summary,
+  .seg button,
+  .row-btns button,
+  button.api,
+  .field input { min-height: 44px; }
+  .msg .tools button { padding: 8px 12px; }
+}
 
 @media (max-width: 1020px) {
   header .status > span:nth-child(n+3) { display: none; }
@@ -218,6 +249,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   header .acts button:focus-visible,
   .seg button:focus-visible,
   .row-btns button:focus-visible,
+  button.api:focus-visible,
   #send:focus-visible,
   .msg .tools button:focus-visible,
   details.think summary:focus-visible {
@@ -243,27 +275,27 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span>LAST <b id="lastspeed">—</b></span>
   </div>
   <div class="acts">
-    <button id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
-    <button id="togglesettings" type="button" aria-controls="settings" aria-expanded="true">SETTINGS</button>
+    <button type="button" id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
+    <button type="button" id="togglesettings" aria-controls="settings" aria-expanded="true">SETTINGS</button>
   </div>
 </header>
 <main id="main">
   <div class="chat">
     <div id="log"></div>
     <form id="composer" autocomplete="off">
-      <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
+      <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
   </div>
-  <aside id="settings">
+  <aside id="settings" aria-label="Settings">
     <section>
       <h2><span>01</span><em>MODE · THEME</em></h2>
-      <div class="seg" id="seg-mode">
-        <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
+      <div class="seg" id="seg-mode" role="group" aria-label="Thinking mode">
+        <button type="button" data-v="thinking">THINK</button><button type="button" data-v="chat">CHAT</button>
       </div>
-      <div class="seg" id="seg-effort">
-        <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
+      <div class="seg" id="seg-effort" role="group" aria-label="Reasoning effort">
+        <button type="button" data-v="low">LOW</button><button type="button" data-v="high">HIGH</button><button type="button" data-v="max">MAX</button>
       </div>
       <div class="seg" id="seg-theme" role="group" aria-label="Theme">
         <button type="button" data-v="auto">AUTO</button><button type="button" data-v="light">LIGHT</button><button type="button" data-v="dark">DARK</button>
@@ -271,13 +303,13 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </section>
     <section>
       <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
-      <textarea class="box" id="system" placeholder="Optional system prompt"></textarea>
+      <textarea class="box" id="system" aria-label="System prompt" placeholder="Optional system prompt"></textarea>
     </section>
     <section>
       <h2><span>03</span><em>SAMPLING</em></h2>
       <div id="fields"></div>
-      <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
-      <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
+      <div class="field"><label for="f-stop">STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
+      <div class="row-btns"><button type="button" id="resetdefaults">RESET DEFAULTS</button><button type="button" id="greedy">GREEDY</button></div>
     </section>
     <section>
       <h2><span>04</span><em>ENGINE</em></h2>
@@ -291,8 +323,8 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
-      <code class="api" id="api-base"></code>
-      <code class="api" id="api-curl"></code>
+      <button type="button" class="api" id="api-base" aria-label="Copy API base URL"><code></code></button>
+      <button type="button" class="api" id="api-curl" aria-label="Copy sample curl command"><code></code></button>
     </section>
   </aside>
 </main>
@@ -501,8 +533,8 @@ function metaHtml(m) {
 }
 function toolsHtml(role, idx) {
   return `<div class="tools">` +
-    (role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
+    (role === "assistant" ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>` : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
+    `<button type="button" data-act="del" data-i="${idx}">DELETE</button></div>`;
 }
 function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
 function ensureThinkSlot(slots, state, openByDefault) {
@@ -872,8 +904,8 @@ setInterval(refreshStats, 1500);
 // ---------- server props & capabilities ----------
 function renderApiBox() {
   const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
-  $("#api-base").textContent = BASE + "/v1";
-  $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  $("#api-base code").textContent = BASE + "/v1";
+  $("#api-curl code").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
 }
 function renderCapabilities() {
   if (!serverProps) return;
@@ -916,7 +948,7 @@ async function loadProps() {
 
 // ---------- API box ----------
 renderApiBox();
-document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
+document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", () => navigator.clipboard.writeText(b.querySelector("code").textContent)));
 
 setSettingsOpen(!mobileMQ.matches); renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
