@@ -92,9 +92,11 @@ class Model {
   void reset();
 
   // Append n tokens. logits_all: [n][vocab] F32 for every position (n <= max_logits_rows) or nullptr.
-  // logits_last: [vocab] for the last position or nullptr. Returns the greedy next token after the last position.
+  // logits_last: [vocab] for the last position or nullptr. Returns the greedy (temperature 0) or Gumbel-sampled
+  // next token after the last position.
   int32_t prefill(const int32_t* toks, int n, float* logits_all = nullptr, float* logits_last = nullptr,
-                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
+                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0,
+                  float temperature = 0.f, uint64_t seed = 0);
   // Same, but runs GPU top-k (k <= 64) + exact full-vocab logsumexp on the last position instead of copying logits.
   int32_t prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
                        const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
@@ -113,6 +115,9 @@ class Model {
   void warmup_verify(int max_k = 8);
   // Top1 - second-chunk-max logit margin from the most recent decode() call (0-cost read from argmax sample_part).
   float last_margin() const { return last_margin_; }
+  // Read-only view of the completed last-position logits ([config().vocab] F32) in unified memory after
+  // prefill* / decode*, valid until the next forward call.
+  const float* last_logits() const;
 
   bool save_state(const std::string& path) const;
   bool load_state(const std::string& path);

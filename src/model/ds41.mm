@@ -54,6 +54,7 @@ struct Model::Impl {
   Buffer h, x, sub, mixA, mixF, mix_ident, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
   Buffer pf_ws, dec_edeq, dec_ekv, dec_oa;
   Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
+  size_t last_logits_offset = 0;
   Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
@@ -692,7 +693,8 @@ void Model::reset() {
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
-                       const VlSpan* vl_spans, int n_vl_spans) {
+                       const VlSpan* vl_spans, int n_vl_spans,
+                       float temperature, uint64_t seed) {
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -700,7 +702,7 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
-                   0.f, 0, nullptr, 0, vl_spans, n_vl_spans, i);
+                   last ? temperature : 0.f, last ? seed : 0, nullptr, 0, vl_spans, n_vl_spans, i);
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -751,6 +753,11 @@ int32_t Model::decode(int32_t tok, float* logits, float temperature, uint64_t se
 int32_t Model::decode_topk(int32_t tok, int k, float temperature, TopKOut& out) {
   if (pinned_) { cache_->unpin_resident(); pinned_ = 0; }
   return forward(&tok, 1, nullptr, nullptr, temperature, 0, &out, k);
+}
+
+const float* Model::last_logits() const {
+  if (!p_ || !p_->logits) return nullptr;
+  return (const float*)p_->logits.cpu() + p_->last_logits_offset;
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -1739,8 +1746,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     fwrite(P.dbg2.cpu(), 4, 3 * 8 * 32768, f);
     fclose(f);
   }
+  P.last_logits_offset = logits_all ? (size_t)(n - 1) * V : 0;
   if (logits_all) memcpy(logits_all, P.logits.cpu(), (size_t)n * V * 4);
-  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + (logits_all ? (size_t)(n - 1) * V : 0), (size_t)V * 4);
+  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + P.last_logits_offset, (size_t)V * 4);
   pos_ += n;
   const LayerStats st1 = cache_->total_stats();
   if (dec) {
