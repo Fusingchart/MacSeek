@@ -76,7 +76,6 @@ struct HcStep {
 // the per-token kernel).
 void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s);
 void fill_identity_mix(float* mix24);                      // pre = [1,0,0,0], post = 0, comb = 0
-void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n);  // out[t][d] = mean_j h[t][j][d] (dspark main_hidden)
 
 // ---------------- router ----------------
 // Decode, fused F32 matvec (ffn_gate_inp [384][5120]) + sqrt(softplus) + bias top-6 + normalize*1.5, 1 dispatch.

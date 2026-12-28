@@ -1,11 +1,12 @@
 #include <algorithm>
-// Model-backed CLI commands: gen, logits, snapshot, bench. Hooked from main.cpp.
+// Model-backed CLI commands: gen, bench, logits, snapshot, profile. Dispatched from main.cpp.
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
 
+#include "core/cli.hpp"
 #include "core/env.hpp"
 #include "core/timer.hpp"
 #include "model/ds41.hpp"
@@ -15,11 +16,6 @@
 #include "tok/tokenizer.hpp"
 
 namespace {
-std::string arg(int argc, char** argv, const char* k, const char* dflt = "") {
-  for (int i = 2; i + 1 < argc; i++) if (!strcmp(argv[i], k)) return argv[i + 1];
-  return dflt;
-}
-bool flag(int argc, char** argv, const char* k) { for (int i = 2; i < argc; i++) if (!strcmp(argv[i], k)) return true; return false; }
 std::vector<int32_t> read_ids(const std::string& path) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
@@ -42,8 +38,8 @@ static std::vector<std::string> split_csv(const std::string& s) {
   while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size(); if (b > a) v.push_back(s.substr(a, b - a)); a = b + 1; }
   return v;
 }
-int cmd_logits(int argc, char** argv) {
-  auto ins = split_csv(arg(argc, argv, "--ids")), outs = split_csv(arg(argc, argv, "--out"));
+int cmd_logits(const ms::cli::ParsedArgs& a) {
+  auto ins = split_csv(a.get("--ids")), outs = split_csv(a.get("--out"));
   if (ins.empty() || ins.size() != outs.size()) { fprintf(stderr, "logits: --ids and --out lists must match\n"); return 2; }
   ms::ds41::Model m;
   const int V = m.config().vocab;
@@ -55,7 +51,7 @@ int cmd_logits(int argc, char** argv) {
     ms::Timer t;
     // --decode K: positions 0..K-1 by prefill, the rest token by token through decode() (teacher forcing). Checks the
     // decode kernels (hc step, router, decode attention, MoE table path) against the same oracle as prefill.
-    const int dk = std::stoi(arg(argc, argv, "--decode", "0"));
+    const int dk = std::stoi(a.get("--decode", "0"));
     if (dk > 0 && dk < n) {
       m.prefill(toks.data(), dk, lg.data());
       for (int p = dk; p < n; p++) m.decode(toks[p], lg.data() + (size_t)p * V);
@@ -65,14 +61,14 @@ int cmd_logits(int argc, char** argv) {
     fprintf(stderr, "logits: %s %d tokens in %.2f s (%.1f tok/s)\n", ins[i].c_str(), n, t.ms() / 1e3, n / (t.ms() / 1e3));
     write_logits(outs[i], toks, lg.data(), n, V, 0);
   }
-  if (flag(argc, argv, "--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
+  if (a.flag("--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
   return 0;
 }
 
 // macseek snapshot --ids corpus.ids --save state.bin [--n N]
-int cmd_snapshot(int argc, char** argv) {
-  auto toks = read_ids(arg(argc, argv, "--ids"));
-  int n = std::stoi(arg(argc, argv, "--n", "0"));
+int cmd_snapshot(const ms::cli::ParsedArgs& a) {
+  auto toks = read_ids(a.get("--ids"));
+  int n = std::stoi(a.get("--n", "0"));
   if (n <= 0 || n > (int)toks.size()) n = (int)toks.size();
   ms::ds41::Model m;
   ms::Timer t;
@@ -83,9 +79,9 @@ int cmd_snapshot(int argc, char** argv) {
     m.prefill(toks.data() + i, c);
     fprintf(stderr, "snapshot: %d / %d tokens, chunk %.1f tok/s, avg %.1f tok/s\n", i + c, n, c / (tc.ms() / 1e3), (i + c) / (t.ms() / 1e3));
   }
-  std::string path = arg(argc, argv, "--save");
+  std::string path = a.get("--save");
   if (!m.save_state(path)) { fprintf(stderr, "save failed\n"); return 1; }
-  std::string rpath = arg(argc, argv, "--save-routing");
+  std::string rpath = a.get("--save-routing");
   if (!rpath.empty()) m.experts().write_routing_stats(rpath);
   fprintf(stderr, "snapshot: saved %s at pos %d (%.1f s)\n%s\n%s\n", path.c_str(), m.pos(), t.ms() / 1e3,
           m.prefill_profile().str().c_str(), m.stats_report().c_str());
@@ -95,12 +91,12 @@ int cmd_snapshot(int argc, char** argv) {
 // macseek bench --state s.bin --ids corpus.ids [--decode 128] [--prefill 2048] [--warm 8]
 // Loads the snapshot, decodes N greedy tokens (after a few warm-up tokens), then reloads and times one prefill chunk
 // of real corpus tokens at that depth. Prints one JSON line.
-int cmd_bench(int argc, char** argv) {
-  std::string st = arg(argc, argv, "--state");
-  int nd = std::stoi(arg(argc, argv, "--decode", "128"));
-  int np = std::stoi(arg(argc, argv, "--prefill", "2048"));
-  int warm = std::stoi(arg(argc, argv, "--warm", "8"));
-  auto corpus = read_ids(arg(argc, argv, "--ids"));
+int cmd_bench(const ms::cli::ParsedArgs& a) {
+  std::string st = a.get("--state");
+  int nd = std::stoi(a.get("--decode", "128"));
+  int np = std::stoi(a.get("--prefill", "2048"));
+  int warm = std::stoi(a.get("--warm", "8"));
+  auto corpus = read_ids(a.get("--ids"));
   ms::MemStatus m0 = ms::mem_status();
   ms::ds41::Model m;
   double load_s = 0;
@@ -137,7 +133,7 @@ int cmd_bench(int argc, char** argv) {
   auto& p = m.profile();
   ms::LayerStats es = m.experts().total_stats();
   // --verify-exact K: verify bit-exactness and wall-time of Model::verify_step(K) against ref_toks (both oracle & forced rollback)
-  const int vex = std::stoi(arg(argc, argv, "--verify-exact", "0"));
+  const int vex = std::stoi(a.get("--verify-exact", "0"));
   if (vex >= 2 && vex <= 8 && !st.empty()) {
     m.warmup_verify(vex);
     for (int mode = 0; mode < 2; mode++) {  // mode 0 = oracle (100% hit), mode 1 = forced rollback at K/2
@@ -183,15 +179,15 @@ int cmd_bench(int argc, char** argv) {
     }
   }
   // --spec K: live end-to-end bit-exact speculative decoding with 6-tier PPM/occurrence/resync/byte SpecDrafter
-  const int spk = std::stoi(arg(argc, argv, "--spec", "0"));
+  const int spk = std::stoi(a.get("--spec", "0"));
   if (spk >= 2 && spk <= 8) {
     m.warmup_verify(spk);
     load();
     std::string tk_err;
     auto tk_obj = ms::tok::Tokenizer::load_from_gguf(ms::tok::default_gguf_path(), &tk_err);
     ms::ds41::SpecDrafter::Options so; so.max_k = spk;
-    so.use_bigram = std::stoi(arg(argc, argv, "--spec-bigram", "1")) != 0;
-    so.use_byte = std::stoi(arg(argc, argv, "--spec-byte", "1")) != 0;
+    so.use_bigram = std::stoi(a.get("--spec-bigram", "1")) != 0;
+    so.use_byte = std::stoi(a.get("--spec-byte", "1")) != 0;
     ms::ds41::SpecDrafter drafter(so, tk_obj.get());
     int idx_n = std::min((int)corpus.size(), depth);
     if (idx_n > 0) drafter.observe(corpus.data(), idx_n, false);
@@ -263,7 +259,7 @@ int cmd_bench(int argc, char** argv) {
             drafter.tier_hits(7), drafter.tier_props(7), drafter.tier_hits(8), drafter.tier_props(8),
             drafter.cost_ms(1), drafter.cost_ms(2), drafter.cost_ms(4), drafter.cost_ms(6));
     // Also run a warm n=1 bracket right after --spec so warm-cache comparison is 100% fair!
-    if (arg(argc, argv, "--warm-ctrl", "0") == "1") {
+    if (a.get("--warm-ctrl", "0") == "1") {
       load();
       int32_t wtk = depth < (int)corpus.size() ? corpus[depth] : 1;
       for (int i = 0; i < warm; i++) wtk = m.decode(wtk);
@@ -276,7 +272,7 @@ int cmd_bench(int argc, char** argv) {
   }
   // --verify K: cost of K-token forward passes through the multi-token path right after decode (speculative-verify
   // cost model): 16 consecutive passes over the corpus continuation, warm expert cache. Printed to stderr.
-  const int vk = std::stoi(arg(argc, argv, "--verify", "0"));
+  const int vk = std::stoi(a.get("--verify", "0"));
   if (vk > 0) {
     int at = m.pos();
     std::vector<double> ts;
@@ -307,35 +303,35 @@ int cmd_bench(int argc, char** argv) {
          p.io_stall_ms / std::max(1, p.tokens), es.hit_rate(),
          es.bytes_read / 1e9 / std::max(1, nd), np, np > 0 ? np / pf_s : 0.0, load_s, ms::swap_grew(m0, m1) ? "true" : "false", (unsigned long long)th, first.c_str(),
          (unsigned long long)es.prefetch_issued, (unsigned long long)es.prefetch_used, (unsigned long long)es.prefetch_wasted);
-  std::string rpath = arg(argc, argv, "--save-routing");
+  std::string rpath = a.get("--save-routing");
   if (!rpath.empty()) m.experts().write_routing_stats(rpath);
-  if (flag(argc, argv, "--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
+  if (a.flag("--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
   return 0;
 }
 
 // macseek gen -p "text" [-n 64] [--chat] [--temp T] [--ids file]
-int cmd_gen(int argc, char** argv) {
+int cmd_gen(const ms::cli::ParsedArgs& a) {
   std::string err;
   auto tk = ms::tok::Tokenizer::load_from_gguf(ms::tok::default_gguf_path(), &err);
   if (!tk) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
   std::vector<int32_t> ids;
-  std::string idf = arg(argc, argv, "--ids");
+  std::string idf = a.get("--ids");
   if (!idf.empty()) ids = read_ids(idf);
   else {
-    std::string p = arg(argc, argv, "-p");
-    if (flag(argc, argv, "--chat")) p = "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c><\xef\xbd\x9cUser\xef\xbd\x9c>" + p + "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c></think>";
+    std::string p = a.get("-p");
+    if (a.flag("--chat")) p = "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c><\xef\xbd\x9cUser\xef\xbd\x9c>" + p + "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c></think>";
     ids = tk->encode(p, true, false);
   }
-  int n = std::stoi(arg(argc, argv, "-n", "64"));
-  float temp = std::stof(arg(argc, argv, "--temp", "0"));
-  bool ignore_eos = flag(argc, argv, "--ignore-eos");
-  int spec_k = std::stoi(arg(argc, argv, "--spec", std::to_string((int)ms::env_int("MACSEEK_SPEC", 8)).c_str()));
+  int n = std::stoi(a.get("-n", "64"));
+  float temp = std::stof(a.get("--temp", "0"));
+  bool ignore_eos = a.flag("--ignore-eos");
+  int spec_k = std::stoi(a.get("--spec", std::to_string((int)ms::env_int("MACSEEK_SPEC", 8))));
   if (temp > 0.f || spec_k < 2) spec_k = 0;
   if (spec_k > 8) spec_k = 8;
   ms::ds41::Model m;
   if (spec_k >= 2) m.warmup_verify(spec_k);
   // --state S: continue from a snapshot; the prompt is ids[pos..] (the snapshot holds ids[0..pos))
-  std::string st = arg(argc, argv, "--state");
+  std::string st = a.get("--state");
   size_t from = 0;
   if (!st.empty()) { if (!m.load_state(st)) { fprintf(stderr, "load_state failed\n"); return 1; } from = (size_t)m.pos(); }
   ms::Timer t;
@@ -357,7 +353,7 @@ int cmd_gen(int argc, char** argv) {
   int i = 0, spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
   float last_m = -1.f;
-  const bool quiet = flag(argc, argv, "--quiet");
+  const bool quiet = a.flag("--quiet");
   auto emit_tok = [&](int32_t tk_id) -> bool {
     if (!ignore_eos && tk->is_eog(tk_id)) return false;
     std::string s = dec.push(tk_id);
@@ -420,18 +416,18 @@ int cmd_gen(int argc, char** argv) {
     std::string w; for (size_t k = 0; k < win.size(); k++) { char b[32]; snprintf(b, sizeof b, "%s%.2f", k ? "," : "", win[k]); w += b; }
     fprintf(stderr, "decode windows (tok/s per 64): %s\n", w.c_str());
   }
-  std::string out = arg(argc, argv, "--out");
+  std::string out = a.get("--out");
   if (!out.empty()) { std::ofstream f(out); f << text; }
-  if (flag(argc, argv, "--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
+  if (a.flag("--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
   return 0;
 }
 
 // macseek profile --ids corpus.ids [--n 8192] [--decode 64]: prefill n corpus tokens (MACSEEK_CHUNK sized chunks), then
 // decode; prints the prefill and decode time split (where does the time go).
-int cmd_profile(int argc, char** argv) {
-  auto toks = read_ids(arg(argc, argv, "--ids"));
-  int n = std::stoi(arg(argc, argv, "--n", "8192"));
-  int nd = std::stoi(arg(argc, argv, "--decode", "64"));
+int cmd_profile(const ms::cli::ParsedArgs& a) {
+  auto toks = read_ids(a.get("--ids"));
+  int n = std::stoi(a.get("--n", "8192"));
+  int nd = std::stoi(a.get("--decode", "64"));
   if (n > (int)toks.size()) n = (int)toks.size();
   ms::MemStatus m0 = ms::mem_status();
   ms::ds41::Model m;
@@ -452,6 +448,6 @@ int cmd_profile(int argc, char** argv) {
           p.gpu_wait_ms / k, p.expert_ms / k, p.io_stall_ms / k, p.encode_ms / k, p.engram_ms / k, es.hit_rate(), p.io_bytes / 1e9 / k);
   ms::MemStatus m1 = ms::mem_status();
   fprintf(stderr, "mem: %s | swap grew: %s\n", m1.str().c_str(), ms::swap_grew(m0, m1) ? "YES" : "no");
-  if (flag(argc, argv, "--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
+  if (a.flag("--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
   return 0;
 }
