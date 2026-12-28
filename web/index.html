@@ -49,13 +49,28 @@ button, input, textarea, select { font: inherit; color: inherit; }
 :focus:not(:focus-visible) { outline: none; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 ::selection { background: var(--ink); color: var(--paper); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.skip-link {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.skip-link:focus {
+  position: fixed; top: 8px; left: 8px; z-index: 1000;
+  width: auto; height: auto; margin: 0; overflow: visible; clip: auto; white-space: nowrap;
+  padding: 8px 14px; background: var(--ink); color: var(--paper);
+  border: var(--rule); outline: 2px solid var(--paper); outline-offset: -4px;
+  text-decoration: none; text-transform: uppercase; letter-spacing: .1em; font-size: 12px; font-weight: 700;
+}
 
 /* ---------- top bar ---------- */
 header {
   display: grid; grid-template-columns: auto 1fr auto; align-items: stretch; border-bottom: var(--rule);
   text-transform: uppercase; letter-spacing: .08em; font-size: 12px;
 }
-header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
+header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; margin: 0; font-size: inherit; line-height: inherit; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
 header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
 header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
 header .status > span:first-child { border-left: none; }
@@ -76,13 +91,13 @@ header .acts button:disabled { color: var(--mute); border-color: var(--mute); cu
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
 main.nosettings { grid-template-columns: 1fr 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); }
+.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; }
 .empty { padding: 48px 32px; color: var(--mute); text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-.empty h1 { font-size: 56px; line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; }
+.empty .hero { font-size: 56px; font-weight: 700; line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; }
 .msg { display: grid; grid-template-columns: 112px 1fr; border-bottom: var(--hair); }
 .msg .who { padding: 14px 12px; border-right: var(--hair); text-transform: uppercase; letter-spacing: .1em; font-size: 11px;
   display: flex; flex-direction: column; gap: 8px; }
@@ -334,8 +349,9 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
 </style>
 </head>
 <body>
+<a class="skip-link" href="#input">Skip to message composer</a>
 <header>
-  <div class="brand">MACSEEK</div>
+  <h1 class="brand">MACSEEK</h1>
   <div class="status" id="status">
     <span><i class="dot off" id="dot"></i><b id="phase">CONNECTING</b></span>
     <span id="model">—</span>
@@ -348,14 +364,15 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   </div>
 </header>
 <main id="main">
-  <div class="chat">
+  <section class="chat" aria-labelledby="chat-heading">
+    <h2 id="chat-heading" class="sr-only">Conversation</h2>
     <div id="log"></div>
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
-  </div>
+  </section>
   <aside id="settings" aria-label="Settings">
     <section>
       <h2><span>01</span><em>MODE · THEME</em></h2>
@@ -1034,7 +1051,7 @@ function render() {
   activeState = null;
   const log = $("#log");
   if (!msgs.length) {
-    log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
+    log.innerHTML = `<div class="empty"><div class="hero">MacSeek</div>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
   const atBottom = isAtBottom(log);
@@ -1149,11 +1166,17 @@ $("#log").addEventListener("click", async (e) => {
     return;
   }
   if (busy) return;
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
+  if (act === "del") {
+    msgs.splice(i, 1); save(); render();
+    if (!msgs.length) { $("#input").focus(); return; }
+    const targetIdx = Math.min(i, msgs.length - 1);
+    ($(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) || $("#input")).focus();
+    return;
+  }
   if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
   if (act === "regen") {
     if (!ensureValidTools()) return;
-    msgs.splice(i); save(); render(); generate(); return;
+    msgs.splice(i); save(); render(); generate(); $("#send").focus(); return;
   }
   if (act === "tool-save" || act === "tool-submit") {
     const callId = b.dataset.callId;
