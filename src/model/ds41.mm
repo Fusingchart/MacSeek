@@ -37,7 +37,7 @@ ModelOptions ModelOptions::from_env() {
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
   o.moe_group = (int)env_int("MACSEEK_MOE_GROUP", 64);
-  o.verbose = env_int("MACSEEK_VERBOSE", 1) != 0;
+  o.verbose = env_bool("MACSEEK_VERBOSE", true);
   return o;
 }
 

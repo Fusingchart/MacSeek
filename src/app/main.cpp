@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "core/env.hpp"
 #include "core/timer.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
@@ -103,7 +104,8 @@ std::unique_ptr<tok::Tokenizer> load_tok(const Args& a) {
     fprintf(stderr, "error: %s\n", err.c_str());
     exit(1);
   }
-  if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
+  if (env_bool("MACSEEK_VERBOSE", true))
+    fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
   return tk;
 }
 
@@ -309,7 +311,13 @@ void usage() {
           "  detok        token ids -> text\n"
           "  chat-format  render a chat request with the DeepSeek V4.1 template\n"
           "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --max-tokens, --ui, --echo)\n"
-          "  gen | bench | logits | snapshot   (integration hooks)\n");
+          "  gen | bench | logits | snapshot   (integration hooks)\n"
+          "  common opts: -m/--model GGUF, --mmproj GGUF, --engram GGUF\n"
+          "\n"
+          "environment (see docs/env.md for full reference):\n"
+          "  MACSEEK_MODEL, MACSEEK_MODEL_DIR   model split 1 path or directory\n"
+          "  MACSEEK_MMPROJ, MACSEEK_ENGRAM, MACSEEK_ENGRAM_GGUF   vision / standalone Engram GGUF\n"
+          "  MACSEEK_SPEC (default 8), MACSEEK_VERBOSE (default 1)\n");
 }
 
 }  // namespace

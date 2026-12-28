@@ -122,7 +122,7 @@ Full methodology and raw numbers: [docs/modules/oracle.md](docs/modules/oracle.m
 | Cold startup (warm shader archive) | **1.4–2.5 s** | `MTLBinaryArchive` pipeline cache |
 | Prefill, full 199K-token prompt | **416.1 tok/s (7m 58s)** | 429.8 @ 32K → 406.2 @ 196K, zero swap growth |
 | Prefill chunk (4K @ 31K / 199K depth) | **441.8 / 423.5 tok/s** | 460.8 tok/s @ 31K with `MACSEEK_CHUNK=6144` |
-| Decode @ 31K depth (warm, 256 tokens) | **20.48 tok/s** | 27.49 tok/s GPU-only (`PROF_FORCE=2`) |
+| Decode @ 31K depth (warm, 256 tokens) | **20.48 tok/s** | 27.49 tok/s GPU-only (`MACSEEK_PROF_FORCE=2`) |
 | Decode @ 199K depth (512 tokens) | **18.15 tok/s** | 36.8 GiB expert arena, 93.6% hit rate |
 | 32K & 200K needle-in-a-haystack | **pass** | Exact `MAPLE-7314-QUARTZ` |
 | Quality vs 1214 llama.cpp oracle (`chat`) | **97.9% / 97.2% top-1** | Prefill / decode; median KL 0.0009 / 0.0006 |
@@ -268,6 +268,7 @@ Per decode token, ~6.15 GiB of dense weights (attention, shared expert, exact BF
 | [docs/modules/tok.md](docs/modules/tok.md) | Tokenizer, chat template, HTTP server |
 | [docs/modules/oracle.md](docs/modules/oracle.md) | Correctness oracle, quality gate, llama.cpp baseline |
 | [docs/speculative.md](docs/speculative.md) | 0-ULP bit-exact speculative decoding (`SpecDrafter v6.2` + multi-token verification) |
+| [docs/env.md](docs/env.md) | Tiered environment variable reference (user-facing, tuning, and debug/test switches) |
 
 ## Correctness
 
