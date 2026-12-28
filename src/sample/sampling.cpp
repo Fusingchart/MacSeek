@@ -8,8 +8,9 @@ namespace ms::sample {
 SamplingPlan plan_sampling(const server::GenParams& p, bool gpu_sampling_enabled) {
   const bool has_cpu_penalties = !p.logit_bias.empty() || p.ignore_eos ||
                                  (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
-                                  p.repetition_penalty != 1.0 && p.repeat_last_n > 0) ||
-                                 p.presence_penalty != 0.0 || p.frequency_penalty != 0.0;
+                                  p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1)) ||
+                                 (std::isfinite(p.presence_penalty) && p.presence_penalty != 0.0) ||
+                                 (std::isfinite(p.frequency_penalty) && p.frequency_penalty != 0.0);
   const bool is_greedy = !std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1;
   if (has_cpu_penalties) return SamplingPlan{SamplingMode::CpuLogits, 0};
   if (is_greedy) return SamplingPlan{SamplingMode::GpuGreedy, 0};

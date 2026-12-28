@@ -40,6 +40,11 @@ server::GenStats ModelBackend::last_stats() const {
   return last_;
 }
 
+server::GenError ModelBackend::last_error() const {
+  std::lock_guard<std::mutex> g(smu_);
+  return last_err_;
+}
+
 std::string ModelBackend::status_json() const {
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
@@ -97,8 +102,9 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
   for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
   if (p.ignore_eos) for (int32_t e : eog_) if (e >= 0 && e < V) lg[e] = -INFINITY;
   // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 && p.repetition_penalty != 1.0 && p.repeat_last_n > 0) {
-    const size_t n = std::min(hist_.size(), (size_t)p.repeat_last_n);
+  if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 && p.repetition_penalty != 1.0 &&
+      (p.repeat_last_n > 0 || p.repeat_last_n == -1)) {
+    const size_t n = p.repeat_last_n == -1 ? hist_.size() : std::min(hist_.size(), (size_t)p.repeat_last_n);
     if (n > 0) {
       std::vector<int32_t> seen(hist_.end() - n, hist_.end());
       std::sort(seen.begin(), seen.end());
@@ -108,11 +114,13 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
     }
   }
   // presence / frequency penalties (OpenAI): over the tokens generated in this request
-  if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
+  const double pres = std::isfinite(p.presence_penalty) ? p.presence_penalty : 0.0;
+  const double freq = std::isfinite(p.frequency_penalty) ? p.frequency_penalty : 0.0;
+  if (pres != 0.0 || freq != 0.0) {
     std::unordered_map<int32_t, int> cnt;
     for (int32_t id : gen) cnt[id]++;
     for (auto& [id, c] : cnt)
-      if (id >= 0 && id < V) lg[id] -= (float)(p.frequency_penalty * c + p.presence_penalty);
+      if (id >= 0 && id < V) lg[id] -= (float)(freq * c + pres);
   }
   return sample::sample_logits_cpu(lg.data(), V, p, rng_, cand_, probs_);
 }
@@ -124,18 +132,45 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; gen_n_ = 0; gen_ms_ = 0;
     last_ = server::GenStats{};
     last_.prompt_n = (int)prompt.size();
+    last_err_ = server::GenError{};
   }
-  auto set_phase = [&](const char* ph) { std::lock_guard<std::mutex> g(smu_); phase_ = ph; };
-  if (prompt.empty()) { set_phase("idle"); return Finish::Error; }
+  auto set_error = [&](int status, const char* type, std::string msg, std::string code = "") {
+    std::lock_guard<std::mutex> g(smu_);
+    phase_ = "idle";
+    last_err_.http_status = status;
+    last_err_.type = type;
+    last_err_.code = std::move(code);
+    last_err_.message = std::move(msg);
+  };
+  auto set_error_if_empty = [&](int status, const char* type, std::string msg, std::string code = "") {
+    std::lock_guard<std::mutex> g(smu_);
+    phase_ = "idle";
+    if (last_err_.message.empty()) {
+      last_err_.http_status = status;
+      last_err_.type = type;
+      last_err_.code = std::move(code);
+      last_err_.message = std::move(msg);
+    }
+  };
+  if (prompt.empty()) {
+    set_error(400, "invalid_request_error", "prompt must not be empty");
+    return Finish::Error;
+  }
   if ((int)prompt.size() >= max_ctx_) {
-    fprintf(stderr, "serve: prompt of %zu tokens exceeds the context (%d)\n", prompt.size(), max_ctx_);
-    set_phase("idle");
+    std::string msg = "prompt of " + std::to_string(prompt.size()) +
+                      " tokens exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
+    fprintf(stderr, "serve: %s\n", msg.c_str());
+    set_error(400, "invalid_request_error", std::move(msg), "context_length_exceeded");
+    return Finish::Error;
+  }
+  if (p.max_tokens <= 0) {
+    set_error(400, "invalid_request_error", "max_tokens must be >= 1");
     return Finish::Error;
   }
   if (p.has_seed) rng_.seed(p.seed);
   auto prefix_imgs_match = [&](size_t plen, const std::vector<ImgMeta>& prev) -> bool {
     for (const auto& cur : p.images) {
-      if ((size_t)cur.start < plen && plen < (size_t)(cur.start + cur.n_tokens)) return false;
+      if ((size_t)cur.start < plen && plen < (size_t)((int64_t)cur.start + (int64_t)cur.n_tokens)) return false;
     }
     size_t k = 0;
     for (const auto& cur : p.images) {
@@ -151,7 +186,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   auto to_img_meta = [&](size_t limit) {
     std::vector<ImgMeta> out;
     for (const auto& cur : p.images) {
-      if ((size_t)(cur.start + cur.n_tokens) <= limit)
+      if ((size_t)((int64_t)cur.start + (int64_t)cur.n_tokens) <= limit)
         out.push_back(ImgMeta{cur.start, cur.n_tokens, cur.hash_lo, cur.hash_hi});
     }
     return out;
@@ -160,6 +195,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::string vl_err;
     if (!server::slice_image_attachments(p.images, seg_off, seg_len, m_->config().dim, sp, &vl_err)) {
       fprintf(stderr, "serve: %s\n", vl_err.c_str());
+      set_error(500, "server_error", vl_err.empty() ? "failed to slice image attachments" : vl_err);
       return false;
     }
     return true;
@@ -216,14 +252,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     const ds41::VlSpan* vp = vsp.empty() ? nullptr : vsp.data();
     const int vn = (int)vsp.size();
     if (need_cpu_logits) {
-      m_->prefill(ptr, len, nullptr, lg.data(), vp, vn);
+      if (m_->prefill(ptr, len, nullptr, lg.data(), vp, vn) < 0) return false;
     } else if (gpu_topk) {
-      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn);
+      if (m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn) < 0) return false;
       first_tok = sample_from_topk(tk_out);
     } else if (gpu_gumbel) {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn, (float)p.temperature, rng_());
+      if (first_tok < 0) return false;
     } else {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn);
+      if (first_tok < 0) return false;
     }
     return true;
   };
@@ -237,15 +275,24 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     for (size_t i = prompt.size(); i-- > 0;) if (prompt[i] == assistant_id_) { cut = i + 1; break; }
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
-    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
-    m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
-                vsp.empty() ? nullptr : vsp.data(), (int)vsp.size());
+    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) return Finish::Error;
+    if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
+                    vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
+      set_error_if_empty(500, "server_error", "prefill failed");
+      return Finish::Error;
+    }
     snap_ = m_->snapshot();
     snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
     snap_imgs_ = to_img_meta(cut);
-    if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) { set_phase("idle"); return Finish::Error; }
+    if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) {
+      set_error_if_empty(500, "server_error", "prefill failed");
+      return Finish::Error;
+    }
   } else {
-    if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) { set_phase("idle"); return Finish::Error; }
+    if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) {
+      set_error_if_empty(500, "server_error", "prefill failed");
+      return Finish::Error;
+    }
     if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; snap_imgs_ = to_img_meta(prompt.size()); }
   }
   const double pf_ms = tp.ms();

@@ -553,42 +553,47 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Model-free regression tests (synthetic VocabData via Tokenizer::init)
 static std::unique_ptr<tok::Tokenizer> make_synthetic_tokenizer() {
   tok::VocabData vd;
   vd.model = "gpt2";
   vd.pre = "joyai-llm";
-  vd.bos = 0;
-  vd.eos = 1;
-  auto add = [&](std::string s, int32_t ty) {
-    vd.tokens.push_back(std::move(s));
-    vd.types.push_back(ty);
-  };
-  add("<｜begin▁of▁sentence｜>", tok::kTokControl);
-  add("<｜end▁of▁sentence｜>", tok::kTokControl);
-  add("<｜User｜>", tok::kTokControl);
-  add("<｜Assistant｜>", tok::kTokControl);
-  add("<｜System｜>", tok::kTokControl);
-  add("<think>", tok::kTokUserDefined);
-  add("</think>", tok::kTokUserDefined);
-  // All 256 GPT-2 byte-level tokens required by Tokenizer::init().
-  for (int b = 0, n = 0; b < 256; b++) {
+  int n_extra = 0;
+  for (int b = 0; b < 256; b++) {
     bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n++);
+    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
     std::string s;
-    if (cp < 0x80) {
-      s += (char)cp;
-    } else {
-      s += (char)(0xC0 | (cp >> 6));
-      s += (char)(0x80 | (cp & 63));
-    }
-    add(std::move(s), tok::kTokNormal);
+    if (cp < 0x80) s += (char)cp;
+    else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+    vd.tokens.push_back(std::move(s));
+    vd.types.push_back(tok::kTokNormal);
   }
+  auto add_tok = [&](const std::string& t, tok::TokenType ty) -> int32_t {
+    int32_t id = (int32_t)vd.tokens.size();
+    vd.tokens.push_back(t);
+    vd.types.push_back(ty);
+    return id;
+  };
+  add_tok("aa", tok::kTokNormal);
+  add_tok("aaaa", tok::kTokNormal);
+  add_tok("aaaaaaaa", tok::kTokNormal);
+  vd.merges = {"a a", "aa aa", "aaaa aaaa"};
+
+  vd.bos = add_tok("<｜begin▁of▁sentence｜>", tok::kTokControl);
+  vd.eos = add_tok("<｜end▁of▁sentence｜>", tok::kTokControl);
+  add_tok("<｜User｜>", tok::kTokControl);
+  add_tok("<｜Assistant｜>", tok::kTokControl);
+  add_tok("<｜System｜>", tok::kTokControl);
+  add_tok("<think>", tok::kTokUserDefined);
+  add_tok("</think>", tok::kTokUserDefined);
+  add_tok("｜DSML｜", tok::kTokUserDefined);
+
   auto tk = std::make_unique<tok::Tokenizer>();
   std::string err;
-  if (!tk->init(std::move(vd), &err)) {
-    fprintf(stderr, "make_synthetic_tokenizer failed: %s\n", err.c_str());
-    return nullptr;
-  }
+  bool ok = tk->init(std::move(vd), &err);
+  if (!ok) fprintf(stderr, "synthetic tokenizer init failed: %s\n", err.c_str());
+  CHECK(ok);
   return tk;
 }
 
@@ -596,15 +601,27 @@ class BoundedEchoBackend : public server::EchoBackend {
  public:
   BoundedEchoBackend(const tok::Tokenizer& t, int max_ctx) : EchoBackend(t), max_ctx_(max_ctx) {}
   int max_context() const override { return max_ctx_; }
+  server::GenError last_error() const override { return err_; }
+  void force_error(int status, std::string type, std::string msg, std::string code = "") {
+    fail_ = true;
+    err_ = server::GenError{status, std::move(type), std::move(code), std::move(msg)};
+  }
+  void clear_error() {
+    fail_ = false;
+    err_ = server::GenError{};
+  }
   server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
                           const std::function<bool(int32_t)>& emit) override {
     calls++;
+    if (fail_) return server::Finish::Error;
     return EchoBackend::generate(prompt, p, emit);
   }
   std::atomic<int> calls{0};
 
  private:
   int max_ctx_;
+  bool fail_ = false;
+  server::GenError err_;
 };
 
 static void test_server_validation() {
@@ -622,13 +639,15 @@ static void test_server_validation() {
   int port = srv.port();
   CHECK(port > 0);
 
-  auto check_400 = [&](const std::string& path, const std::string& body) {
+  auto check_400 = [&](const std::string& path, const std::string& body, const char* expected_code = nullptr) {
     int before = be.calls.load();
     Resp r = http(port, "POST", path, body);
     CHECK_EQ(r.status, 400);
     CHECK(r.headers.find("application/json") != std::string::npos);
     CHECK(r.headers.find("text/event-stream") == std::string::npos);
-    CHECK(json::parse_or_null(r.body)["error"]["message"].is_string());
+    json::Value parsed = json::parse_or_null(r.body);
+    CHECK(parsed["error"]["message"].is_string());
+    if (expected_code) CHECK_EQ(parsed["error"]["code"].as_string(), std::string(expected_code));
     CHECK_EQ(be.calls.load(), before);
   };
 
@@ -652,7 +671,9 @@ static void test_server_validation() {
 
   // Invalid sampling parameters on /v1/completions and /v1/chat/completions
   const std::string chat_base = R"("messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat")";
+  check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": 0})");
   check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": -1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "max_completion_tokens": 0})");
   check_400("/v1/completions", R"({"prompt": "hi", "max_completion_tokens": -5})");
   check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": 1.5})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": -0.1})");
@@ -667,12 +688,19 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "repetition_penalty": 0.0})");
   check_400("/v1/completions", R"({"prompt": "hi", "repetition_penalty": -1.0})");
   check_400("/v1/completions", R"({"prompt": "hi", "repeat_penalty": 0.0})");
-  check_400("/v1/completions", R"({"prompt": "hi", "repeat_last_n": -1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "repeat_last_n": -2})");
   check_400("/v1/completions", R"({"prompt": "hi", "presence_penalty": -2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "presence_penalty": 2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": -2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": 2.1})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"temperature":3.0})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"max_tokens":0})");
+
+  // repeat_last_n == -1 (full-context penalty) is accepted
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "repeat_last_n": -1, "repetition_penalty": 1.1})");
+    CHECK_EQ(r.status, 200);
+  }
 
   // logit_bias validation: key parsing, vocab bounds, bias bounds, max entries (256)
   check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"abc": 1.0}})");
@@ -724,14 +752,47 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "stop": 123})");
   check_400("/v1/completions", R"({"prompt": "hi", "stop": ["ok", 42]})");
 
-  // Oversized prompts rejected with HTTP 400 before SSE or locking on both streaming & non-streaming routes
+  // Oversized prompts rejected with HTTP 400 + context_length_exceeded before SSE or locking
   const std::string long_text(40, 'x');  // >= 32 tokens with byte-level synthetic tokenizer
-  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": false}");
-  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": true}");
+  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": false}", "context_length_exceeded");
+  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": true}", "context_length_exceeded");
   check_400("/v1/chat/completions",
-            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":false})");
+            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":false})",
+            "context_length_exceeded");
   check_400("/v1/chat/completions",
-            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":true})");
+            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":true})",
+            "context_length_exceeded");
+
+  // Backend Finish::Error mapping: HTTP 400/500 JSON for non-streaming and SSE error event for streaming
+  {
+    be.force_error(500, "server_error", "prefill boom");
+    Resp rc = http(port, "POST", "/v1/chat/completions", "{" + chat_base + "}");
+    CHECK_EQ(rc.status, 500);
+    json::Value jc = json::parse_or_null(rc.body);
+    CHECK_EQ(jc["error"]["type"].as_string(), std::string("server_error"));
+    CHECK_EQ(jc["error"]["message"].as_string(), std::string("prefill boom"));
+
+    Resp rcs = http(port, "POST", "/v1/chat/completions", "{" + chat_base + R"(,"stream":true})");
+    CHECK_EQ(rcs.status, 200);
+    bool done = false;
+    auto ev = sse_events(rcs.body, &done);
+    CHECK(done && !ev.empty());
+    CHECK_EQ(ev.back()["error"]["message"].as_string(), std::string("prefill boom"));
+
+    be.force_error(400, "invalid_request_error", "ctx overflow", "context_length_exceeded");
+    Resp rcm = http(port, "POST", "/v1/completions", R"({"prompt": "hi"})");
+    CHECK_EQ(rcm.status, 400);
+    json::Value jcm = json::parse_or_null(rcm.body);
+    CHECK_EQ(jcm["error"]["code"].as_string(), std::string("context_length_exceeded"));
+
+    Resp rcms = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "stream": true})");
+    CHECK_EQ(rcms.status, 200);
+    bool done2 = false;
+    auto ev2 = sse_events(rcms.body, &done2);
+    CHECK(done2 && !ev2.empty());
+    CHECK_EQ(ev2.back()["error"]["code"].as_string(), std::string("context_length_exceeded"));
+    be.clear_error();
+  }
 
   // Short valid chat request succeeds on bounded backend
   {
@@ -740,6 +801,239 @@ static void test_server_validation() {
   }
 
   srv.stop();
+}
+
+static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
+  // Long ASCII run (> 4096 bytes): split inside encode_raw while pretokenize stays intact.
+  std::string long_ascii(100000, 'a');
+  auto pieces = tk.pretokenize(long_ascii);
+  CHECK_EQ(pieces.size(), (size_t)1);
+  CHECK_EQ(pieces[0].size(), long_ascii.size());
+  auto ids = tk.encode(long_ascii);
+  CHECK_EQ(ids.size(), (size_t)(100000 / 8));
+  CHECK(tk.decode(ids) == long_ascii);
+
+  // Non-multiple of 4096 ASCII run
+  std::string odd_ascii(10003, 'a');
+  auto odd_ids = tk.encode(odd_ascii);
+  CHECK(tk.decode(odd_ids) == odd_ascii);
+
+  // Multi-byte UTF-8 runs where 4096 lands on a continuation byte (2-byte 'é' and 3-byte '中').
+  std::string long_utf8_2 = "a";
+  for (int i = 0; i < 3000; i++) long_utf8_2 += "é";
+  auto p2 = tk.pretokenize(long_utf8_2);
+  CHECK_EQ(p2.size(), (size_t)1);
+  CHECK_EQ(p2[0].size(), long_utf8_2.size());
+  auto ids_u2 = tk.encode(long_utf8_2);
+  CHECK(tk.decode(ids_u2) == long_utf8_2);
+
+  std::string long_utf8_3 = "a";
+  for (int i = 0; i < 2000; i++) long_utf8_3 += "中";
+  auto ids_u3 = tk.encode(long_utf8_3);
+  CHECK(tk.decode(ids_u3) == long_utf8_3);
+
+  // Cache cap (> 65536 distinct short pieces) + post-cap lookups.
+  std::string many_pieces;
+  many_pieces.reserve(70000 * 7);
+  auto make_word = [](uint32_t x) {
+    char buf[7];
+    buf[0] = ' ';
+    for (int i = 0; i < 5; i++) {
+      buf[1 + i] = (char)('a' + (x % 26));
+      x /= 26;
+    }
+    buf[6] = '\0';
+    return std::string(buf, 6);
+  };
+  for (uint32_t i = 0; i < 70000; i++) many_pieces += make_word(i);
+  for (uint32_t i = 0; i < 1000; i++) many_pieces += make_word(i);
+  auto many_ids = tk.encode(many_pieces);
+  CHECK(tk.decode(many_ids) == many_pieces);
+
+  // Unseeded FNV-1a bucket-colliding short pieces (low 10 bits equal to 0).
+  auto unseeded_fnv1a = [](std::string_view s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+  };
+  std::string colliding;
+  uint32_t found = 0;
+  for (uint32_t i = 0; found < 2048; i++) {
+    std::string w = make_word(i);
+    if ((unseeded_fnv1a(w) & 0x3FFu) == 0) {
+      colliding += w;
+      found++;
+    }
+  }
+  auto col_ids = tk.encode(colliding);
+  CHECK(tk.decode(col_ids) == colliding);
+}
+
+class SyntheticBackend : public server::Backend {
+ public:
+  SyntheticBackend(const tok::Tokenizer& t, int max_ctx = 0) : t_(t), max_ctx_(max_ctx) {}
+  std::string model_id() const override { return "synthetic-test"; }
+  int max_context() const override { return max_ctx_; }
+  void set_reply_tokens(std::vector<int32_t> toks) { reply_ = std::move(toks); }
+  server::Finish generate(const std::vector<int32_t>& /*prompt*/, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    int n = 0;
+    for (int32_t id : reply_) {
+      if (p.max_tokens >= 0 && n >= p.max_tokens) return server::Finish::Length;
+      if (!emit(id)) return server::Finish::Cancelled;
+      n++;
+      if (t_.is_eog(id)) return server::Finish::Stop;
+    }
+    if (!emit(t_.eos())) return server::Finish::Cancelled;
+    return server::Finish::Stop;
+  }
+
+ private:
+  const tok::Tokenizer& t_;
+  int max_ctx_;
+  std::vector<int32_t> reply_;
+};
+
+static void test_synthetic_http_limits_and_streaming(const tok::Tokenizer& tk) {
+  // 1) max_context() == 0 -> uses cfg.max_prompt_bytes
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_prompt_bytes = 1024;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    auto chat_req = [](const std::string& content) {
+      json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+      m.set("role", json::Value("user"));
+      m.set("content", json::Value(content));
+      msgs.push_back(std::move(m));
+      rq.set("messages", std::move(msgs));
+      rq.set("thinking_mode", json::Value("chat"));
+      return rq.dump();
+    };
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", chat_req(std::string(2000, 'a'))).status, 413);
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", chat_req("hello")).status, 200);
+
+    json::Value cr = json::Value::object();
+    cr.set("prompt", json::Value(std::string(2000, 'b')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    json::Value arr = json::Value::array();
+    arr.push_back(json::Value(std::string(2000, 'c')));
+    cr.set("prompt", std::move(arr));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    cr.set("prompt", json::Value("short prompt"));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 200);
+    srv.stop();
+  }
+
+  // 2) max_context() > 0 -> uses min(max_body_bytes, max_context() * 32)
+  {
+    SyntheticBackend be(tk, /*max_ctx=*/16);  // 16 * 32 = 512 bytes
+    be.set_reply_tokens(tk.encode("ok", true, false));
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_prompt_bytes = 4u << 20;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+    m.set("role", json::Value("user"));
+    m.set("content", json::Value(std::string(600, 'a')));
+    msgs.push_back(std::move(m));
+    rq.set("messages", std::move(msgs));
+    rq.set("thinking_mode", json::Value("chat"));
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", rq.dump()).status, 413);
+
+    json::Value cr = json::Value::object();
+    cr.set("prompt", json::Value(std::string(600, 'a')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    cr.set("prompt", json::Value(std::string(100, 'a')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 200);
+    srv.stop();
+  }
+
+  // 3) Linear streaming scans + reasoning/tool-call cursor clamping
+  {
+    SyntheticBackend be(tk, /*max_ctx=*/0);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.default_max_tokens = 32768;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    auto stream_chat = [&](const std::string& thinking_mode, std::string& out_content, std::string& out_reasoning,
+                           std::string& out_fin, std::string& out_tool_name) {
+      json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+      m.set("role", json::Value("user"));
+      m.set("content", json::Value("go"));
+      msgs.push_back(std::move(m));
+      rq.set("messages", std::move(msgs));
+      rq.set("thinking_mode", json::Value(thinking_mode));
+      rq.set("stream", json::Value(true));
+      Resp r = http(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = sse_events(r.body, &done);
+      CHECK(done);
+      out_content.clear();
+      out_reasoning.clear();
+      out_fin.clear();
+      out_tool_name.clear();
+      for (const auto& e : ev) {
+        const json::Value& ch = e["choices"][0];
+        const json::Value& d = ch["delta"];
+        out_content += d["content"].as_string();
+        out_reasoning += d["reasoning_content"].as_string();
+        if (d["tool_calls"].is_array() && d["tool_calls"].size() > 0)
+          out_tool_name = d["tool_calls"][0]["function"]["name"].as_string();
+        if (ch["finish_reason"].is_string()) out_fin = ch["finish_reason"].str();
+      }
+    };
+
+    // Case A: Long streamed reply (8000 single-byte tokens)
+    int32_t tok_x = tk.find_token("x");
+    CHECK(tok_x >= 0);
+    be.set_reply_tokens(std::vector<int32_t>(8000, tok_x));
+    std::string content, reasoning, fin, tool_name;
+    stream_chat("chat", content, reasoning, fin, tool_name);
+    CHECK_EQ(content.size(), (size_t)8000);
+    CHECK(content == std::string(8000, 'x'));
+    CHECK(fin == "stop");
+
+    // Case B: Tool-call marker inside reasoning before </think> must NOT trigger phase 2
+    std::string r_text = "thought\n\n<｜DSML｜ calls>\nmore</think>real answer";
+    be.set_reply_tokens(tk.encode(r_text, true, false));
+    stream_chat("thinking", content, reasoning, fin, tool_name);
+    CHECK(reasoning == "thought\n\n<｜DSML｜ calls>\nmore");
+    CHECK(content == "real answer");
+    CHECK(tool_name.empty());
+    CHECK(fin == "stop");
+
+    // Case C: Real tool-call marker after a long content prefix triggers phase 2
+    std::string prefix(2048, 'y');
+    std::string tc_reply =
+        prefix +
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"q\" "
+        "string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    be.set_reply_tokens(tk.encode(tc_reply, true, false));
+    stream_chat("chat", content, reasoning, fin, tool_name);
+    CHECK(content == prefix);
+    CHECK(tool_name == "lookup");
+    CHECK(fin == "tool_calls");
+
+    srv.stop();
+  }
 }
 
 static void test_read_gguf_vocab_synth() {
@@ -849,6 +1143,10 @@ int main() {
   test_chat_misc();
   test_server_validation();
   test_read_gguf_vocab_synth();
+  if (auto syn = make_synthetic_tokenizer()) {
+    test_synthetic_bpe_and_cache(*syn);
+    test_synthetic_http_limits_and_streaming(*syn);
+  }
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);

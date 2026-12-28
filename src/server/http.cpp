@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -282,12 +283,23 @@ static bool send_response(int fd, int code, const std::string& body, bool keep_a
   return send_str(fd, h) && send_str(fd, body);
 }
 
-static std::string error_json(const std::string& msg, const char* type = "invalid_request_error") {
+static std::string error_json(const std::string& msg, const char* type = "invalid_request_error",
+                              const std::string& code = "") {
   Value e = Value::object(), inner = Value::object();
   inner.set("message", Value(msg));
   inner.set("type", Value(type));
+  if (!code.empty()) inner.set("code", Value(code));
   e.set("error", std::move(inner));
   return e.dump();
+}
+
+static std::string format_gen_error(const GenError& ge, int& status) {
+  status = (ge.http_status >= 400 && ge.http_status < 600) ? ge.http_status : 500;
+  const char* type = !ge.type.empty()
+                         ? ge.type.c_str()
+                         : (status >= 400 && status < 500 ? "invalid_request_error" : "server_error");
+  const std::string msg = !ge.message.empty() ? ge.message : "generation failed";
+  return error_json(msg, type, ge.code);
 }
 
 // SSE over chunked transfer encoding
@@ -501,11 +513,15 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   p = GenParams{};
   p.max_tokens = default_max;
 
-  const Value* mt = body.find("max_completion_tokens");
-  if (!mt || mt->is_null()) mt = body.find("max_tokens");
+  const Value* mt = body.find("max_tokens");
   if (mt && !mt->is_null()) {
-    if (!mt->try_as_int<int>(p.max_tokens, 0))
-      return fail("max_tokens must be a non-negative integer");
+    if (!mt->try_as_int<int>(p.max_tokens, 1))
+      return fail("max_tokens must be an integer >= 1");
+  }
+  const Value* mct = body.find("max_completion_tokens");
+  if (mct && !mct->is_null()) {
+    if (!mct->try_as_int<int>(p.max_tokens, 1))
+      return fail("max_completion_tokens must be an integer >= 1");
   }
 
   auto parse_double_range = [&](const char* key, double& dst, double lo, double hi, bool lo_inclusive) -> bool {
@@ -540,7 +556,7 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   }
 
   if (const Value* v = body.find("repeat_last_n"); v && !v->is_null()) {
-    if (!v->try_as_int<int>(p.repeat_last_n, 0)) return fail("repeat_last_n must be a non-negative integer");
+    if (!v->try_as_int<int>(p.repeat_last_n, -1)) return fail("repeat_last_n must be an integer >= -1");
   }
 
   if (const Value* v = body.find("seed"); v && !v->is_null()) {
@@ -694,6 +710,12 @@ struct TextStream {
 
 }  // namespace
 
+size_t Server::prompt_byte_limit() const {
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0) return std::min(cfg_.max_body_bytes, (size_t)max_ctx * 32);
+  return cfg_.max_prompt_bytes;
+}
+
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   Value body;
   std::string err;
@@ -704,6 +726,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
     return send_response(fd, 400, error_json(err), keep_alive);
+  const size_t max_prompt = prompt_byte_limit();
+  if (prompt.size() > max_prompt) {
+    return send_response(fd, 413,
+                         error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                    " bytes > max " + std::to_string(max_prompt) + ")"),
+                         keep_alive);
+  }
   const bool thinking = opt.thinking_mode == "thinking";
   GenParams gp;
   if (!parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &err))
@@ -728,7 +757,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
     return send_response(fd, 400,
                          error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
-                                    std::to_string(max_ctx) + ")"),
+                                    std::to_string(max_ctx) + ")",
+                                    "invalid_request_error", "context_length_exceeded"),
                          keep_alive);
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
@@ -775,7 +805,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
-      size_t m = ts.text.find(tc_marker, content_start);
+      const size_t scan_from =
+          std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
+      size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
         if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
         ts.emitted = m;
@@ -800,6 +832,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
 
   Finish fin;
   GenStats stats;
+  GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -820,6 +853,16 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
     stats = be_.last_stats();
+    if (fin == Finish::Error) gen_err = be_.last_error();
+  }
+  if (fin == Finish::Error) {
+    int status = 500;
+    std::string payload = format_gen_error(gen_err, status);
+    if (stream) {
+      sse.event(payload);
+      return sse.end();
+    }
+    return send_response(fd, status, payload, keep_alive);
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -927,6 +970,13 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   const Value& pr = body["prompt"];
   const int32_t n_vocab = tok_.n_vocab();
   if (pr.is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr.str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr.str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr.str(), true, false);
   } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
     ids.reserve(pr.size());
@@ -939,6 +989,13 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       ids.push_back(tid);
     }
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr[0].str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
@@ -955,7 +1012,8 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
     return send_response(fd, 400,
                          error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
-                                    std::to_string(max_ctx) + ")"),
+                                    std::to_string(max_ctx) + ")",
+                                    "invalid_request_error", "context_length_exceeded"),
                          keep_alive);
   const bool stream = body["stream"].as_bool(false);
   const std::string id = "cmpl-" + std::to_string(++req_counter_);
@@ -989,6 +1047,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   if (stream && !sse.begin(keep_alive)) return false;
   Finish fin;
   GenStats stats;
+  GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -1002,6 +1061,16 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
     stats = be_.last_stats();
+    if (fin == Finish::Error) gen_err = be_.last_error();
+  }
+  if (fin == Finish::Error) {
+    int status = 500;
+    std::string payload = format_gen_error(gen_err, status);
+    if (stream) {
+      sse.event(payload);
+      return sse.end();
+    }
+    return send_response(fd, status, payload, keep_alive);
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -1107,19 +1176,31 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
     if (err) *err = "invalid model_dim or segment bounds for image slice";
     return false;
   }
+  const int64_t seg_start = (int64_t)seg_off;
+  const int64_t seg_end = seg_start + (int64_t)seg_len;
+  if (seg_end > (int64_t)INT_MAX) {
+    if (err) *err = "segment bounds overflow int32 for image slice";
+    return false;
+  }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (size_t idx = 0; idx < images.size(); idx++) {
     const auto& cur = images[idx];
     if (cur.start < 0 || cur.n_tokens <= 0 || !cur.embeds) {
       if (err) *err = "invalid ImageAttachment metadata or null embedding buffer";
       return false;
     }
-    if (idx > 0 && cur.start < prev_end) {
+    const int64_t cur_start = (int64_t)cur.start;
+    const int64_t cur_end = cur_start + (int64_t)cur.n_tokens;
+    if (cur_end > (int64_t)INT_MAX) {
+      if (err) *err = "ImageAttachment span end exceeds INT_MAX";
+      return false;
+    }
+    if (idx > 0 && cur_start < prev_end) {
       if (err) *err = "overlapping or unsorted ImageAttachment spans";
       return false;
     }
-    prev_end = cur.start + cur.n_tokens;
+    prev_end = cur_end;
     if ((size_t)cur.n_tokens > cur.embeds_len / dim) {
       if (err) {
         *err = "image embedding buffer length (" + std::to_string(cur.embeds_len) +
@@ -1127,10 +1208,10 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
       }
       return false;
     }
-    const int lo = std::max(seg_off, cur.start);
-    const int hi = std::min(seg_off + seg_len, cur.start + cur.n_tokens);
+    const int64_t lo = std::max(seg_start, cur_start);
+    const int64_t hi = std::min(seg_end, cur_end);
     if (hi > lo) {
-      const size_t row0 = (size_t)(lo - cur.start);
+      const size_t row0 = (size_t)(lo - cur_start);
       const size_t sub_tokens = (size_t)(hi - lo);
       const size_t off = row0 * dim;
       const size_t rem = cur.embeds_len - off;
@@ -1138,7 +1219,7 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
         if (err) *err = "image embedding slice exceeds attachment buffer length";
         return false;
       }
-      out_spans.push_back(ds41::VlSpan{lo - seg_off, hi - lo, cur.embeds + off, rem});
+      out_spans.push_back(ds41::VlSpan{(int)(lo - seg_start), (int)(hi - lo), cur.embeds + off, rem});
     }
   }
   return true;

@@ -443,9 +443,25 @@ void test_defensive_sampling_guards() {
     GenParams p;
     p.temperature = 0.8;
     p.repetition_penalty = 1.2;
+    p.repeat_last_n = -1;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::CpuLogits,
+          "repeat_last_n=-1 (full-context penalty) forces CpuLogits");
+  }
+  {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = 1.2;
+    p.repeat_last_n = 0;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGumbel,
+          "repeat_last_n=0 does not force CpuLogits");
+  }
+  {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = 1.2;
     p.repeat_last_n = -5;
     check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGumbel,
-          "negative repeat_last_n does not force CpuLogits");
+          "repeat_last_n < -1 does not force CpuLogits");
   }
 }
 

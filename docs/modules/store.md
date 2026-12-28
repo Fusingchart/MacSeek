@@ -29,14 +29,15 @@ ms::Weights w(g);                                  // WeightsOptions::from_env()
 const ms::WTensor& q = w.at("blk.0.attn_q_b.weight");   // {name, type, n_dims, ne[4], nbytes, Buffer buf, void* host, info}
 w.buffers();                                       // MTLBuffers (for a residency set)
 w.repack([](const WTensor& src, WTensor& out) { ...; return true; });   // per-tensor hook; frees replaced arena pages
-ms::TokenEmbd te(g, &w); te.fetch(tokens, n, dst); // n x 4200 B Q6_K rows
+ms::TokenEmbd te(g, &w); te.fetch(tokens, n, dst); // n x te.row_bytes() rows (Q6_K/Q5_K/Q8_0/BF16/F16; 4200 B for Q6_K)
 ```
 - Loads every tensor except `*_exps`, `per_layer_token_embd` and (by default) `token_embd`: **921 tensors, 6.154 GiB**.
 - Tensors are grouped into contiguous file runs (gaps <= 256 KiB merged). Each run goes into the arena at a
   16 KiB-aligned position with `dst == file offset mod 16 KiB`, so every pread is 16 KiB-aligned on both sides and every
   tensor keeps its 32 B GGUF alignment. One anonymous mmap, wrapped into MTLBuffers of <= min(maxBufferLength, 16 GiB);
   a run never straddles two buffers.
-- **token_embd is pread-on-demand (default).** Decode needs 1 row (4200 B) per token, issued right after sampling
+- **token_embd is pread-on-demand (default).** Supports all 5 `embed_supported` formats (`Q6_K`, `Q5_K`, `Q8_0`, `BF16`,
+  `F16`; e.g. 4200 B/row for `Q6_K`). Decode needs 1 row per token, issued right after sampling
   (~0.1 ms, cached fd: hot tokens stay in the *reclaimable* OS page cache); prefill batches rows in parallel. Making
   it resident would pin 518 MiB, i.e. ~70 expert slots (~1.3% of the arena), for a lookup that touches 0.0008% of it.
   `MACSEEK_EMBD_RESIDENT=1` switches it to resident (memcpy rows).
@@ -133,10 +134,15 @@ bytes_read, streamed/stream_bytes, stall_ms (CPU time blocked in wait / wait_rea
 
 ```cpp
 ms::EngramFetcher ef(g);   // EngramOptions::from_env(): MACSEEK_ENGRAM_THREADS (QD), _MODE=exact|4k|16k, _CACHE_MB
-auto tk = ef.fetch(rows, n, dst);   // async: row i -> dst + i*144 (dst = contents of a shared MTLBuffer)
+auto tk = ef.fetch(rows, n, dst);   // async: row i -> dst + i*ef.row_bytes() (dst = contents of a shared MTLBuffer)
 tk.wait();                          // or ef.fetch_sync(...)
 ```
-Rows (global ids into the [256 x 768022850] IQ4_NL table) are sorted and deduped. Repeats come from a set-associative
+Rows (global ids into the `[256 x 768022850]` `per_layer_token_embd` table, supporting all 9 `engram_row_supported`
+formats: `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F8_E4M3`; `ef.row_bytes()` varies by format,
+e.g. 144 B for `IQ4_NL`) are sorted and deduped. When `per_layer_token_embd.weight` is absent from the main model GGUF,
+`ds41.mm` loads a standalone external Engram GGUF via `--engram`, `MACSEEK_ENGRAM`, `MACSEEK_ENGRAM_GGUF`, or
+`find_engram_path()` (`src/core/model_path.hpp`, probing `$MACSEEK_MODEL_DIR`, the model directory, its parent, and
+adjacent `engram/` folders for `*engram*.gguf`). Repeats come from a set-associative
 8-way LRU row cache (default 512 MiB, 256 lock stripes, no allocations). Misses become preads on the pool. In 4k/16k
 modes, misses sharing or abutting a block are merged into one read (<= 64 KiB) and read into worker scratch, then
 scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the hashes depend only on token ids).
@@ -206,8 +212,8 @@ config, 41-55 MB per call):**
 - Latency is flat at ~3.6-3.8 ms for 6 misses (~12 GB/s; the SSD ceiling for this size is ~14-15 GB/s). Threads,
   chunk size and alignment don't change latency within noise. They do change **CPU**: 16 KiB-aligned 1 MiB chunks
   on 8 threads cost 339 µs per 7 MB miss, the same as a bare pread (~46 µs/MB, separate probe). Exact
-  (unaligned) ranges cost 1.4-1.7x more CPU, and whole-matrix preads more again. Defaults: **8 threads, 1 MiB chunks,
-  16 KiB alignment**.
+  (unaligned) ranges cost 1.4-1.7x more CPU, and whole-matrix preads more again. Current defaults: **8 threads, 384 KiB
+  chunks, 16 KiB alignment** (reduced from 1 MiB for Two-Phase `GU-first` overlap; see §3).
 - ensure() call time (lock + policy + request build + submit) went from 35-86 µs to 3.5-6 µs once the submit woke
   one worker instead of all 16 (chain wake-up: each woken worker wakes the next while work remains).
 - 16 concurrent clients, 1 miss each (16 pool threads): 160 experts, 1.21 GB in 86.6 ms = **13.9 GB/s**; per-ensure
@@ -281,14 +287,8 @@ Prompt batch, 256 tokens = 12288 rows in one async request:
 
 1. Feed real routing traces (from the oracle or engine) into `bench_experts_io sim` style replay to pick the policy
    and `pin_fraction`; Static + LFU-tail is likely best.
-2. Prefetch with a predictor: run layer L+1's router on layer L's hidden state (or a small learned predictor), then
-   `prefetch()`. Measure prefetch_used/wasted per layer.
-3. Prefill stream -> cache admission: insert streamed experts into evictable slots when the policy rates them above the
+2. Prefill stream -> cache admission: insert streamed experts into evictable slots when the policy rates them above the
    current victim (no extra reads).
-4. Batch decode / speculative verify: `ensure()` the union of experts for k positions in one call (one ticket).
-5. Expert-major file layout (a one-time rewrite of the 107 GiB of experts so each slot is one contiguous read)
+3. Expert-major file layout (a one-time rewrite of the 107 GiB of experts so each slot is one contiguous read)
    would turn 3 reads/miss into 1 and allow > 1 MiB sequential runs. Measure first: the chunked reads already reach
    12 GB/s.
-6. Engram decode: issue the 48 rows right after sampling (the hashes need only token ids), overlapped with
-   token_embd + layer 0; layer 1 waits on the ticket. That hides the ~0.3 ms fetch. Prefill: fetch chunk k+1's rows
-   during chunk k, and try QD 64-128.
