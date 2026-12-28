@@ -133,6 +133,37 @@ int main(int argc, char** argv) {
         bad += memcmp(got2.data(), ref.data(), n * 48 * 4) != 0;
         bad += memcmp(tmp.data(), &ref[k * 48], (n - k) * 48 * 4) != 0;
       }
+      // engram_ahead simulation: hash_from() -> saved next_state -> set_state(next_state) across chunks (masked & unmasked)
+      {
+        EngramHasher ha(&p);
+        std::vector<uint32_t> got_ahead((size_t)n * 48);
+        std::vector<int> cuts = {0};
+        while (cuts.back() < n) {
+          int c = 1 + (int)(g() % 7);
+          cuts.push_back(std::min(n, cuts.back() + c));
+        }
+        bool has_pend = false;
+        EngramHasher::State pend_next{};
+        for (size_t ci = 0; ci + 1 < cuts.size(); ci++) {
+          const int a = cuts[ci], len = cuts[ci + 1] - a;
+          if (has_pend) {
+            ha.set_state(pend_next);
+            has_pend = false;
+          } else {
+            ha.hash(&toks[a], len, &got_ahead[(size_t)a * 48], use_mask ? mk + a : nullptr);
+          }
+          if (ci + 2 < cuts.size()) {
+            const int na = cuts[ci + 1], nlen = cuts[ci + 2] - na;
+            const EngramHasher::State cur_st = ha.state();
+            pend_next = ha.hash_from(cur_st, &toks[na], nlen, &got_ahead[(size_t)na * 48], use_mask ? mk + na : nullptr);
+            // hash_from must not mutate ha.state()
+            bad += memcmp(&ha.state(), &cur_st, sizeof cur_st) != 0;
+            has_pend = true;
+          }
+        }
+        bad += got_ahead != ref;
+        bad += memcmp(&ha.state(), &h.state(), sizeof(EngramHasher::State)) != 0;
+      }
     }
     printf("synthetic: streaming/chunked/masked/state round-trips vs whole-sequence ref: %s (%d bad)\n",
            bad ? "FAIL" : "ok", bad);

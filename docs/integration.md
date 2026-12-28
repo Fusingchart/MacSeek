@@ -65,6 +65,10 @@ Per layer:
 4. **Scan-resistant residency:** Token-weighted prefill LFU (`MACSEEK_PF_WEIGHTED_LFU=1`) + balanced per-layer pinning
    (`pin_layer_resident`, `MACSEEK_PF_PIN_BALANCED=1`) pins hot resident experts per layer before `prefetch(l+1)` runs.
 5. **Engram lookahead (`MACSEEK_ENGRAM_AHEAD=1`):** Fetches chunk `i+1`'s Engram rows asynchronously while chunk `i` computes.
+6. **Split per-layer Engram sync (`MACSEEK_ENGRAM_SPLIT_SYNC=0`, opt-in):** Splits `tk0`/`tk1` waits to Layer 1 and Layer 14
+   across prefill/VL (`lazy_ekv`), single-token decode (`dec_engram_overlap` with `engram_bg == 0`), and `verify_step`, and
+   reuses the saved `EngramHasher::State` on `engram_ahead` hits instead of re-hashing. Apple Silicon GPU/SSD overlap
+   timings are untested until verified on Apple Silicon hardware.
 
 ## State snapshot
 
