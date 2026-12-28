@@ -139,6 +139,7 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
@@ -162,6 +163,7 @@ class Server {
   bool handle(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive);
+  size_t prompt_byte_limit() const;
 
   const tok::Tokenizer& tok_;
   Backend& be_;

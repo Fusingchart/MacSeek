@@ -525,39 +525,49 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Model-free regression tests (synthetic VocabData via Tokenizer::init)
 static std::unique_ptr<tok::Tokenizer> make_synthetic_tokenizer() {
-  tok::VocabData v;
-  v.model = "gpt2";
-  v.pre = "joyai-llm";
-  int n = 0;
+  tok::VocabData vd;
+  vd.model = "gpt2";
+  vd.pre = "joyai-llm";
+  int n_extra = 0;
   for (int b = 0; b < 256; b++) {
     bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n++);
+    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
     std::string s;
     if (cp < 0x80) s += (char)cp;
     else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
-    v.tokens.push_back(s);
-    v.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back(std::move(s));
+    vd.types.push_back(tok::kTokNormal);
   }
-  auto add_special = [&](const char* s, tok::TokenType ty) -> int32_t {
-    int32_t id = (int32_t)v.tokens.size();
-    v.tokens.push_back(s);
-    v.types.push_back(ty);
+  auto add_tok = [&](const std::string& t, tok::TokenType ty) -> int32_t {
+    int32_t id = (int32_t)vd.tokens.size();
+    vd.tokens.push_back(t);
+    vd.types.push_back(ty);
     return id;
   };
-  v.bos = add_special("<｜begin▁of▁sentence｜>", tok::kTokControl);
-  v.eos = add_special("<｜end▁of▁sentence｜>", tok::kTokControl);
-  add_special("<｜User｜>", tok::kTokControl);
-  add_special("<｜Assistant｜>", tok::kTokControl);
-  add_special("<｜System｜>", tok::kTokControl);
-  add_special("<think>", tok::kTokUserDefined);
-  add_special("</think>", tok::kTokUserDefined);
+  add_tok("aa", tok::kTokNormal);
+  add_tok("aaaa", tok::kTokNormal);
+  add_tok("aaaaaaaa", tok::kTokNormal);
+  vd.merges = {"a a", "aa aa", "aaaa aaaa"};
+
+  vd.bos = add_tok("<｜begin▁of▁sentence｜>", tok::kTokControl);
+  vd.eos = add_tok("<｜end▁of▁sentence｜>", tok::kTokControl);
+  add_tok("<｜User｜>", tok::kTokControl);
+  add_tok("<｜Assistant｜>", tok::kTokControl);
+  add_tok("<｜System｜>", tok::kTokControl);
+  add_tok("<think>", tok::kTokUserDefined);
+  add_tok("</think>", tok::kTokUserDefined);
+  add_tok("｜DSML｜", tok::kTokUserDefined);
   // Multi-kilobyte token so stalled-client tests reliably saturate kernel TCP buffers on both macOS and Linux.
-  v.tokens.push_back(std::string(4096, 'A'));
-  v.types.push_back(tok::kTokNormal);
+  add_tok(std::string(4096, 'A'), tok::kTokNormal);
+
   auto tk = std::make_unique<tok::Tokenizer>();
   std::string err;
-  CHECK(tk->init(std::move(v), &err));
+  bool ok = tk->init(std::move(vd), &err);
+  if (!ok) fprintf(stderr, "synthetic tokenizer init failed: %s\n", err.c_str());
+  CHECK(ok);
   return tk;
 }
 
@@ -654,19 +664,17 @@ static int connect_with_rcvbuf(int port, int rcvbuf) {
   return fd;
 }
 
-static void test_server_async_sse() {
-  auto tk = make_synthetic_tokenizer();
-  if (!tk) return;
-  const int32_t big_tok = tk->find_token(std::string(4096, 'A'));
-  const int32_t small_tok = tk->find_token("a");
+static void test_server_async_sse(const tok::Tokenizer& tk) {
+  const int32_t big_tok = tk.find_token(std::string(4096, 'A'));
+  const int32_t small_tok = tk.find_token("a");
   CHECK(big_tok >= 0 && small_tok >= 0);
 
   // 1. Keep-alive connection reuse after a healthy SSE stream.
   {
-    server::EchoBackend be(*tk);
+    server::EchoBackend be(tk);
     server::ServerConfig cfg;
     cfg.port = 0;
-    server::Server srv(*tk, be, cfg);
+    server::Server srv(tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
     int fd = connect_to(srv.port());
@@ -698,13 +706,13 @@ static void test_server_async_sse() {
 
   // 2. Stalled streaming client unblocks concurrent inference on both /v1/chat/completions and /v1/completions.
   for (int ep = 0; ep < 2; ep++) {
-    StallTestBackend be(*tk, big_tok, small_tok);
+    StallTestBackend be(tk, big_tok, small_tok);
     server::ServerConfig cfg;
     cfg.port = 0;
     cfg.send_timeout_ms = 150;
     cfg.sse_max_queued_chunks = 16;
     cfg.sse_max_queued_bytes = 32768;
-    server::Server srv(*tk, be, cfg);
+    server::Server srv(tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
     int port = srv.port();
@@ -752,13 +760,13 @@ static void test_server_async_sse() {
 
   // 3a. Bounded queue cap cancels generation and releases gen_mu_ much faster than a long SO_SNDTIMEO.
   {
-    StallTestBackend be(*tk, big_tok, small_tok);
+    StallTestBackend be(tk, big_tok, small_tok);
     server::ServerConfig cfg;
     cfg.port = 0;
     cfg.send_timeout_ms = 4000;
     cfg.sse_max_queued_chunks = 8;
     cfg.sse_max_queued_bytes = 16384;
-    server::Server srv(*tk, be, cfg);
+    server::Server srv(tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
 
@@ -788,20 +796,20 @@ static void test_server_async_sse() {
 
   // 3b. SO_SNDTIMEO alone cancels a stalled writer even with unbounded queue limits.
   {
-    StallTestBackend be(*tk, big_tok, small_tok);
+    StallTestBackend be(tk, big_tok, small_tok);
     server::ServerConfig cfg;
     cfg.port = 0;
     cfg.send_timeout_ms = 150;
     cfg.sse_max_queued_chunks = 0;
     cfg.sse_max_queued_bytes = 0;
-    server::Server srv(*tk, be, cfg);
+    server::Server srv(tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
 
     int stalled_fd = connect_with_rcvbuf(srv.port(), 4096);
     CHECK(stalled_fd >= 0);
     std::string body_a =
-        R"({"messages":[{"role":"user","content":"timeout"}],"thinking_mode":"chat","stream":true,"max_tokens":4000})";
+        R"({"messages":[{"role":"user","content":"timeout"}],"thinking_mode":"chat","stream":true,"max_tokens":20000})";
     std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                         "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
     CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
@@ -824,13 +832,13 @@ static void test_server_async_sse() {
 
   // 4. Stress test: rapid client disconnects (FIN & RST) mid-stream and clean Server::stop().
   {
-    StallTestBackend be(*tk, big_tok, small_tok);
+    StallTestBackend be(tk, big_tok, small_tok);
     server::ServerConfig cfg;
     cfg.port = 0;
     cfg.send_timeout_ms = 100;
     cfg.sse_max_queued_chunks = 32;
     cfg.sse_max_queued_bytes = 65536;
-    server::Server srv(*tk, be, cfg);
+    server::Server srv(tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
     for (int i = 0; i < 20; i++) {
@@ -854,6 +862,239 @@ static void test_server_async_sse() {
     // Verify server still serves healthy requests cleanly after disconnect storm.
     Resp ok_r = http(srv.port(), "GET", "/health");
     CHECK_EQ(ok_r.status, 200);
+    srv.stop();
+  }
+}
+
+static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
+  // Long ASCII run (> 4096 bytes): split inside encode_raw while pretokenize stays intact.
+  std::string long_ascii(100000, 'a');
+  auto pieces = tk.pretokenize(long_ascii);
+  CHECK_EQ(pieces.size(), (size_t)1);
+  CHECK_EQ(pieces[0].size(), long_ascii.size());
+  auto ids = tk.encode(long_ascii);
+  CHECK_EQ(ids.size(), (size_t)(100000 / 8));
+  CHECK(tk.decode(ids) == long_ascii);
+
+  // Non-multiple of 4096 ASCII run
+  std::string odd_ascii(10003, 'a');
+  auto odd_ids = tk.encode(odd_ascii);
+  CHECK(tk.decode(odd_ids) == odd_ascii);
+
+  // Multi-byte UTF-8 runs where 4096 lands on a continuation byte (2-byte 'é' and 3-byte '中').
+  std::string long_utf8_2 = "a";
+  for (int i = 0; i < 3000; i++) long_utf8_2 += "é";
+  auto p2 = tk.pretokenize(long_utf8_2);
+  CHECK_EQ(p2.size(), (size_t)1);
+  CHECK_EQ(p2[0].size(), long_utf8_2.size());
+  auto ids_u2 = tk.encode(long_utf8_2);
+  CHECK(tk.decode(ids_u2) == long_utf8_2);
+
+  std::string long_utf8_3 = "a";
+  for (int i = 0; i < 2000; i++) long_utf8_3 += "中";
+  auto ids_u3 = tk.encode(long_utf8_3);
+  CHECK(tk.decode(ids_u3) == long_utf8_3);
+
+  // Cache cap (> 65536 distinct short pieces) + post-cap lookups.
+  std::string many_pieces;
+  many_pieces.reserve(70000 * 7);
+  auto make_word = [](uint32_t x) {
+    char buf[7];
+    buf[0] = ' ';
+    for (int i = 0; i < 5; i++) {
+      buf[1 + i] = (char)('a' + (x % 26));
+      x /= 26;
+    }
+    buf[6] = '\0';
+    return std::string(buf, 6);
+  };
+  for (uint32_t i = 0; i < 70000; i++) many_pieces += make_word(i);
+  for (uint32_t i = 0; i < 1000; i++) many_pieces += make_word(i);
+  auto many_ids = tk.encode(many_pieces);
+  CHECK(tk.decode(many_ids) == many_pieces);
+
+  // Unseeded FNV-1a bucket-colliding short pieces (low 10 bits equal to 0).
+  auto unseeded_fnv1a = [](std::string_view s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+  };
+  std::string colliding;
+  uint32_t found = 0;
+  for (uint32_t i = 0; found < 2048; i++) {
+    std::string w = make_word(i);
+    if ((unseeded_fnv1a(w) & 0x3FFu) == 0) {
+      colliding += w;
+      found++;
+    }
+  }
+  auto col_ids = tk.encode(colliding);
+  CHECK(tk.decode(col_ids) == colliding);
+}
+
+class SyntheticBackend : public server::Backend {
+ public:
+  SyntheticBackend(const tok::Tokenizer& t, int max_ctx = 0) : t_(t), max_ctx_(max_ctx) {}
+  std::string model_id() const override { return "synthetic-test"; }
+  int max_context() const override { return max_ctx_; }
+  void set_reply_tokens(std::vector<int32_t> toks) { reply_ = std::move(toks); }
+  server::Finish generate(const std::vector<int32_t>& /*prompt*/, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    int n = 0;
+    for (int32_t id : reply_) {
+      if (p.max_tokens >= 0 && n >= p.max_tokens) return server::Finish::Length;
+      if (!emit(id)) return server::Finish::Cancelled;
+      n++;
+      if (t_.is_eog(id)) return server::Finish::Stop;
+    }
+    if (!emit(t_.eos())) return server::Finish::Cancelled;
+    return server::Finish::Stop;
+  }
+
+ private:
+  const tok::Tokenizer& t_;
+  int max_ctx_;
+  std::vector<int32_t> reply_;
+};
+
+static void test_synthetic_http_limits_and_streaming(const tok::Tokenizer& tk) {
+  // 1) max_context() == 0 -> uses cfg.max_prompt_bytes
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_prompt_bytes = 1024;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    auto chat_req = [](const std::string& content) {
+      json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+      m.set("role", json::Value("user"));
+      m.set("content", json::Value(content));
+      msgs.push_back(std::move(m));
+      rq.set("messages", std::move(msgs));
+      rq.set("thinking_mode", json::Value("chat"));
+      return rq.dump();
+    };
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", chat_req(std::string(2000, 'a'))).status, 413);
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", chat_req("hello")).status, 200);
+
+    json::Value cr = json::Value::object();
+    cr.set("prompt", json::Value(std::string(2000, 'b')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    json::Value arr = json::Value::array();
+    arr.push_back(json::Value(std::string(2000, 'c')));
+    cr.set("prompt", std::move(arr));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    cr.set("prompt", json::Value("short prompt"));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 200);
+    srv.stop();
+  }
+
+  // 2) max_context() > 0 -> uses min(max_body_bytes, max_context() * 32)
+  {
+    SyntheticBackend be(tk, /*max_ctx=*/16);  // 16 * 32 = 512 bytes
+    be.set_reply_tokens(tk.encode("ok", true, false));
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_prompt_bytes = 4u << 20;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+    m.set("role", json::Value("user"));
+    m.set("content", json::Value(std::string(600, 'a')));
+    msgs.push_back(std::move(m));
+    rq.set("messages", std::move(msgs));
+    rq.set("thinking_mode", json::Value("chat"));
+    CHECK_EQ(http(port, "POST", "/v1/chat/completions", rq.dump()).status, 413);
+
+    json::Value cr = json::Value::object();
+    cr.set("prompt", json::Value(std::string(600, 'a')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 413);
+
+    cr.set("prompt", json::Value(std::string(100, 'a')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", cr.dump()).status, 200);
+    srv.stop();
+  }
+
+  // 3) Linear streaming scans + reasoning/tool-call cursor clamping
+  {
+    SyntheticBackend be(tk, /*max_ctx=*/0);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.default_max_tokens = 32768;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    auto stream_chat = [&](const std::string& thinking_mode, std::string& out_content, std::string& out_reasoning,
+                           std::string& out_fin, std::string& out_tool_name) {
+      json::Value rq = json::Value::object(), msgs = json::Value::array(), m = json::Value::object();
+      m.set("role", json::Value("user"));
+      m.set("content", json::Value("go"));
+      msgs.push_back(std::move(m));
+      rq.set("messages", std::move(msgs));
+      rq.set("thinking_mode", json::Value(thinking_mode));
+      rq.set("stream", json::Value(true));
+      Resp r = http(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = sse_events(r.body, &done);
+      CHECK(done);
+      out_content.clear();
+      out_reasoning.clear();
+      out_fin.clear();
+      out_tool_name.clear();
+      for (const auto& e : ev) {
+        const json::Value& ch = e["choices"][0];
+        const json::Value& d = ch["delta"];
+        out_content += d["content"].as_string();
+        out_reasoning += d["reasoning_content"].as_string();
+        if (d["tool_calls"].is_array() && d["tool_calls"].size() > 0)
+          out_tool_name = d["tool_calls"][0]["function"]["name"].as_string();
+        if (ch["finish_reason"].is_string()) out_fin = ch["finish_reason"].str();
+      }
+    };
+
+    // Case A: Long streamed reply (8000 single-byte tokens)
+    int32_t tok_x = tk.find_token("x");
+    CHECK(tok_x >= 0);
+    be.set_reply_tokens(std::vector<int32_t>(8000, tok_x));
+    std::string content, reasoning, fin, tool_name;
+    stream_chat("chat", content, reasoning, fin, tool_name);
+    CHECK_EQ(content.size(), (size_t)8000);
+    CHECK(content == std::string(8000, 'x'));
+    CHECK(fin == "stop");
+
+    // Case B: Tool-call marker inside reasoning before </think> must NOT trigger phase 2
+    std::string r_text = "thought\n\n<｜DSML｜ calls>\nmore</think>real answer";
+    be.set_reply_tokens(tk.encode(r_text, true, false));
+    stream_chat("thinking", content, reasoning, fin, tool_name);
+    CHECK(reasoning == "thought\n\n<｜DSML｜ calls>\nmore");
+    CHECK(content == "real answer");
+    CHECK(tool_name.empty());
+    CHECK(fin == "stop");
+
+    // Case C: Real tool-call marker after a long content prefix triggers phase 2
+    std::string prefix(2048, 'y');
+    std::string tc_reply =
+        prefix +
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"q\" "
+        "string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    be.set_reply_tokens(tk.encode(tc_reply, true, false));
+    stream_chat("chat", content, reasoning, fin, tool_name);
+    CHECK(content == prefix);
+    CHECK(tool_name == "lookup");
+    CHECK(fin == "tool_calls");
+
     srv.stop();
   }
 }
@@ -963,8 +1204,12 @@ int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
-  test_server_async_sse();
   test_read_gguf_vocab_synth();
+  if (auto syn = make_synthetic_tokenizer()) {
+    test_server_async_sse(*syn);
+    test_synthetic_bpe_and_cache(*syn);
+    test_synthetic_http_limits_and_streaming(*syn);
+  }
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);

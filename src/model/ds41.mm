@@ -2675,46 +2675,15 @@ bool read_exact(std::ifstream& f, void* dst, size_t n) {
 
 uint64_t state_config_fingerprint(const Config& cfg) {
   Fnv1a64 h;
-  // Config fields (src/model/config.hpp:L11-L27)
+  // Config fields (src/model/config.hpp)
   h.update_val<int32_t>(cfg.n_layers);
   h.update_val<int32_t>(cfg.dim);
   h.update_val<int32_t>(cfg.vocab);
-  h.update_val<int32_t>(cfg.n_heads);
-  h.update_val<int32_t>(cfg.head_dim);
-  h.update_val<int32_t>(cfg.rope_dim);
-  h.update_val<int32_t>(cfg.q_lora);
-  h.update_val<int32_t>(cfg.o_groups);
-  h.update_val<int32_t>(cfg.o_lora);
-  h.update_val<int32_t>(cfg.window);
-  h.update_val<int32_t>(cfg.n_experts);
-  h.update_val<int32_t>(cfg.n_active);
-  h.update_val<int32_t>(cfg.inter);
-  h.update_f32(cfg.route_scale);
-  h.update_f32(cfg.swiglu_limit);
-  h.update_val<int32_t>(cfg.hc);
-  h.update_val<int32_t>(cfg.sinkhorn_iters);
-  h.update_f32(cfg.hc_eps);
   h.update_f32(cfg.norm_eps);
-  h.update_val<int32_t>(cfg.idx_heads);
-  h.update_val<int32_t>(cfg.idx_dim);
-  h.update_val<int32_t>(cfg.idx_topk);
-  h.update_val<int32_t>(cfg.cand_source);
-  h.update_val<int32_t>(cfg.cand_topk_blocks);
-  h.update_val<int32_t>(cfg.cand_block);
-  h.update_f32(cfg.rope_theta);
-  h.update_f32(cfg.compress_rope_theta);
-  h.update_f32(cfg.rope_factor);
-  h.update_val<int32_t>(cfg.original_ctx);
-  h.update_f32(cfg.beta_fast);
-  h.update_f32(cfg.beta_slow);
   h.update_vec(cfg.compress_ratio);
   h.update_vec(cfg.kv_sources);
   h.update_vec(cfg.index_sources);
   h.update_vec(cfg.engram_layers);
-  h.update_vec(cfg.dspark_targets);
-  h.update_val<int32_t>(cfg.engram_heads);
-  h.update_val<int32_t>(cfg.engram_head_dim);
-  h.update_val<int32_t>(cfg.engram_max_ngram);
   // Attention layout constants (src/kernels/attn.hpp:L12-L14)
   h.update_val<int32_t>(attn::kLayers);
   h.update_val<int32_t>(attn::kD);
