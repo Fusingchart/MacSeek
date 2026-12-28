@@ -6,15 +6,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <ctime>
 #include <limits>
 #include <string_view>
 
 #include "model/ds41.hpp"
-#include "model/vision.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
 
@@ -54,8 +55,13 @@ Finish EchoBackend::generate(const std::vector<int32_t>& prompt, const GenParams
 
 bool send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
+#ifdef MSG_NOSIGNAL
+  constexpr int flags = MSG_NOSIGNAL;
+#else
+  constexpr int flags = 0;
+#endif
   while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
+    ssize_t k = ::send(fd, c, n, flags);
     if (k < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -606,6 +612,12 @@ struct TextStream {
 
 }  // namespace
 
+size_t Server::prompt_byte_limit() const {
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0) return std::min(cfg_.max_body_bytes, (size_t)max_ctx * 32);
+  return cfg_.max_prompt_bytes;
+}
+
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   Value body;
   std::string err;
@@ -616,6 +628,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
     return send_response(fd, 400, error_json(err), keep_alive);
+  const size_t max_prompt = prompt_byte_limit();
+  if (prompt.size() > max_prompt) {
+    return send_response(fd, 413,
+                         error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                    " bytes > max " + std::to_string(max_prompt) + ")"),
+                         keep_alive);
+  }
   const bool thinking = opt.thinking_mode == "thinking";
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
@@ -675,7 +694,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
-      size_t m = ts.text.find(tc_marker, content_start);
+      const size_t scan_from =
+          std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
+      size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
         if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
         ts.emitted = m;
@@ -826,10 +847,24 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
   if (pr.is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr.str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr.str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr.str(), true, false);
   } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
     for (const Value& v : pr.arr()) ids.push_back((int32_t)v.as_int());
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr[0].str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
@@ -898,89 +933,6 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   return send_response(fd, 200, r.dump(), keep_alive);
 }
 
-bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
-                               const std::vector<json::Value>& image_blocks,
-                               const std::vector<int32_t>& raw_ids,
-                               std::vector<int32_t>& expanded_ids,
-                               std::vector<ImageAttachment>& out_atts,
-                               std::string* err,
-                               int* http_status) {
-  if (http_status) *http_status = 400;
-  if (image_blocks.empty()) {
-    expanded_ids = raw_ids;
-    out_atts.clear();
-    return true;
-  }
-  if (!ve) {
-    if (err) *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
-    return false;
-  }
-#ifndef MACSEEK_HAS_METAL
-  (void)model_dim; (void)raw_ids; (void)expanded_ids; (void)out_atts;
-  if (err) *err = "vision projector (mmproj) is unavailable in CPU-only builds (MACSEEK_BUILD_METAL=OFF)";
-  return false;
-#else
-  if (!ve->validate_for_model_dim(model_dim, err)) {
-    return false;
-  }
-  const auto& lim = ve->limits();
-  if ((int)image_blocks.size() > lim.max_images_per_request) {
-    if (http_status) *http_status = 413;
-    if (err) {
-      *err = "too many images in request (" + std::to_string(image_blocks.size()) +
-             " > max " + std::to_string(lim.max_images_per_request) + ")";
-    }
-    return false;
-  }
-  size_t n_ph = 0;
-  for (int32_t id : raw_ids) if (id == ds41::kImageTokenId) n_ph++;
-  if (n_ph != image_blocks.size()) {
-    if (err) {
-      *err = "image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
-             std::to_string(image_blocks.size()) + " image blocks)";
-    }
-    return false;
-  }
-  const size_t dim = (size_t)model_dim;
-  uint64_t rem_pixels = lim.max_request_pixels;
-  expanded_ids.clear();
-  out_atts.clear();
-  expanded_ids.reserve(raw_ids.size() + image_blocks.size() * 256);
-  out_atts.reserve(image_blocks.size());
-  size_t img_idx = 0;
-  for (int32_t id : raw_ids) {
-    if (id != ds41::kImageTokenId) {
-      expanded_ids.push_back(id);
-      continue;
-    }
-    bool over_budget = false;
-    auto sp = ve->encode_json_block(image_blocks[img_idx++], /*allow_local_file=*/false, err, &over_budget, &rem_pixels);
-    if (!sp) {
-      if (over_budget && http_status) *http_status = 413;
-      return false;
-    }
-    if (sp->n_tokens <= 0 || sp->proj_dim != model_dim || sp->embeds.size() != (size_t)sp->n_tokens * dim) {
-      if (err) {
-        *err = "encoded image embedding buffer size (" + std::to_string(sp->embeds.size()) +
-               ") does not match expected (" + std::to_string((size_t)std::max(0, sp->n_tokens) * dim) + ")";
-      }
-      return false;
-    }
-    ImageAttachment att;
-    att.hash_lo = sp->hash_lo;
-    att.hash_hi = sp->hash_hi;
-    att.start = (int)expanded_ids.size();
-    att.n_tokens = sp->n_tokens;
-    att.embeds = sp->embeds.data();
-    att.embeds_len = sp->embeds.size();
-    att.owner = sp;
-    out_atts.push_back(std::move(att));
-    expanded_ids.insert(expanded_ids.end(), (size_t)sp->n_tokens, ds41::kImageTokenId);
-  }
-  return true;
-#endif
-}
-
 bool slice_image_attachments(const std::vector<ImageAttachment>& images,
                              int seg_off, int seg_len, int model_dim,
                              std::vector<ds41::VlSpan>& out_spans,
@@ -991,19 +943,31 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
     if (err) *err = "invalid model_dim or segment bounds for image slice";
     return false;
   }
+  const int64_t seg_start = (int64_t)seg_off;
+  const int64_t seg_end = seg_start + (int64_t)seg_len;
+  if (seg_end > (int64_t)INT_MAX) {
+    if (err) *err = "segment bounds overflow int32 for image slice";
+    return false;
+  }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (size_t idx = 0; idx < images.size(); idx++) {
     const auto& cur = images[idx];
     if (cur.start < 0 || cur.n_tokens <= 0 || !cur.embeds) {
       if (err) *err = "invalid ImageAttachment metadata or null embedding buffer";
       return false;
     }
-    if (idx > 0 && cur.start < prev_end) {
+    const int64_t cur_start = (int64_t)cur.start;
+    const int64_t cur_end = cur_start + (int64_t)cur.n_tokens;
+    if (cur_end > (int64_t)INT_MAX) {
+      if (err) *err = "ImageAttachment span end exceeds INT_MAX";
+      return false;
+    }
+    if (idx > 0 && cur_start < prev_end) {
       if (err) *err = "overlapping or unsorted ImageAttachment spans";
       return false;
     }
-    prev_end = cur.start + cur.n_tokens;
+    prev_end = cur_end;
     if ((size_t)cur.n_tokens > cur.embeds_len / dim) {
       if (err) {
         *err = "image embedding buffer length (" + std::to_string(cur.embeds_len) +
@@ -1011,10 +975,10 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
       }
       return false;
     }
-    const int lo = std::max(seg_off, cur.start);
-    const int hi = std::min(seg_off + seg_len, cur.start + cur.n_tokens);
+    const int64_t lo = std::max(seg_start, cur_start);
+    const int64_t hi = std::min(seg_end, cur_end);
     if (hi > lo) {
-      const size_t row0 = (size_t)(lo - cur.start);
+      const size_t row0 = (size_t)(lo - cur_start);
       const size_t sub_tokens = (size_t)(hi - lo);
       const size_t off = row0 * dim;
       const size_t rem = cur.embeds_len - off;
@@ -1022,7 +986,7 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
         if (err) *err = "image embedding slice exceeds attachment buffer length";
         return false;
       }
-      out_spans.push_back(ds41::VlSpan{lo - seg_off, hi - lo, cur.embeds + off, rem});
+      out_spans.push_back(ds41::VlSpan{(int)(lo - seg_start), (int)(hi - lo), cur.embeds + off, rem});
     }
   }
   return true;

@@ -65,9 +65,6 @@ list(APPEND CORE_SRCS
 add_library(macseek_core STATIC ${CORE_SRCS})
 target_include_directories(macseek_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(macseek_core PUBLIC Threads::Threads)
-if(MACSEEK_BUILD_METAL)
-  target_compile_definitions(macseek_core PUBLIC MACSEEK_HAS_METAL=1)
-endif()
 
 if(MACSEEK_BUILD_METAL)
   # ---- macOS Metal engine library (links portable macseek_core) ----
@@ -76,11 +73,12 @@ if(MACSEEK_BUILD_METAL)
     ${CMAKE_SOURCE_DIR}/src/store/*.mm
     ${CMAKE_SOURCE_DIR}/src/kernels/*.cpp ${CMAKE_SOURCE_DIR}/src/kernels/*.mm
     ${CMAKE_SOURCE_DIR}/src/model/*.mm
-    ${CMAKE_SOURCE_DIR}/src/sample/*.mm)
+    ${CMAKE_SOURCE_DIR}/src/sample/*.mm
+    ${CMAKE_SOURCE_DIR}/src/server/*.mm)
   list(APPEND METAL_LIB_SRCS ${CMAKE_SOURCE_DIR}/src/store/weights.cpp)
   add_library(macseek_lib STATIC ${METAL_LIB_SRCS})
   target_include_directories(macseek_lib PUBLIC ${CMAKE_SOURCE_DIR}/src)
-  target_compile_definitions(macseek_lib PUBLIC MACSEEK_METALLIB="${METALLIB}")
+  target_compile_definitions(macseek_lib PUBLIC MACSEEK_HAS_METAL=1 MACSEEK_METALLIB="${METALLIB}")
   target_link_libraries(macseek_lib PUBLIC macseek_core "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics")
   add_dependencies(macseek_lib metallib)
 

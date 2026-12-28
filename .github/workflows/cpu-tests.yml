@@ -23,5 +23,5 @@ jobs:
         run: |
           ctest --test-dir build-cpu -L cpu --output-on-failure
           echo ""
-          echo "NOTE: All 20 Apple Silicon Metal GPU tests (label: metal_gpu) and GPU benchmarks"
+          echo "NOTE: Apple Silicon Metal GPU tests (label: metal_gpu) and GPU benchmarks"
           echo "are untested on this Linux runner and require local Apple Silicon verification."
