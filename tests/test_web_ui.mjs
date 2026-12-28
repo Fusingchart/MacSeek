@@ -9,9 +9,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.resolve(__dirname, "../web/index.html");
 
 function extractScript(html) {
-  const m = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(m, "Expected <script> block in web/index.html");
-  return m[1];
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length > 0, "Expected <script> block in web/index.html");
+  return scripts[scripts.length - 1];
 }
 
 // Lightweight DOM shim with mutation tracking for testing web/index.html in Node.
@@ -240,6 +240,7 @@ function createHarness(initialMsgs = []) {
   const docListeners = new Map();
 
   const document = {
+    documentElement: new MockElement("html"),
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
