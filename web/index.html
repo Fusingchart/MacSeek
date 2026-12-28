@@ -135,6 +135,11 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
 code.api:hover { background: var(--ink); color: var(--paper); }
 
+#log:focus-visible,
+aside#settings:focus-visible,
+details.think .tbody:focus-visible,
+.body pre code:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
   main aside { display: none; }
@@ -162,14 +167,14 @@ code.api:hover { background: var(--ink); color: var(--paper); }
 </header>
 <main id="main">
   <div class="chat">
-    <div id="log"></div>
+    <div id="log" tabindex="0" role="region" aria-label="Chat transcript"></div>
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
     </form>
   </div>
-  <aside id="settings">
+  <aside id="settings" tabindex="0" role="region" aria-label="Settings panel">
     <section>
       <h2><span>01</span><em>MODE</em></h2>
       <div class="seg" id="seg-mode">
@@ -271,7 +276,8 @@ function md(src) {
       const buf = []; i++;
       while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
       i++;
-      out.push(`<pre>${fence[1] ? `<span class="lang">${esc(fence[1])}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
+      const lang = fence[1] ? esc(fence[1]) : "";
+      out.push(`<pre>${lang ? `<span class="lang">${lang}</span>` : ""}<code tabindex="0" role="region" aria-label="${lang ? `Code block, ${lang}` : "Code block"}">${esc(buf.join("\n"))}</code></pre>`);
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
@@ -323,7 +329,7 @@ function msgHtml(m, idx, live) {
   const who = m.role === "user" ? "USER" : "MODEL";
   let body = "";
   if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
+    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody" tabindex="0" role="region" aria-label="Model reasoning">${esc(m.reasoning)}</div></details>`;
     if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
     body += m.content ? md(m.content) : "";
     if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
