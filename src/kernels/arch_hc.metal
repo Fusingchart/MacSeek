@@ -433,12 +433,3 @@ kernel void arch_hc_mixes_rows(device const float* h [[buffer(0)]],
   if (sg == 0) arch_hc_split(raw, rstd_h[t], mix_out + (ulong)t * ARCH_MIX, scale, base, lane, p.iters, p.hc_eps,
                              lane < 16);
 }
-
-// dspark helper: mean over the hc copies. out[t][d] = mean_j h[t][j][d]. grid: n*5120 threads.
-kernel void arch_hc_mean(device const float* h [[buffer(0)]], device float* out [[buffer(1)]],
-                         constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  if (i >= n * ARCH_DIM) return;
-  uint t = i / ARCH_DIM, d = i - t * ARCH_DIM;
-  device const float* hp = h + (ulong)t * ARCH_HCD + d;
-  out[i] = 0.25f * (hp[0] + hp[ARCH_DIM] + hp[2 * ARCH_DIM] + hp[3 * ARCH_DIM]);
-}

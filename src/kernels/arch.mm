@@ -165,16 +165,6 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   else e.dispatch_groups(a.n, 1, 1, 256);
 }
 
-void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n) {
-  ARCH_PSO(p, "arch_hc_mean");
-  uint32_t nn = n;
-  e.set_pipeline(p);
-  e.set_buffer(0, h);
-  e.set_buffer(1, out);
-  e.set_value(2, nn);
-  e.dispatch_threads(n * kDim, 1, 1, 256);
-}
-
 void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s, bool bf16) {
   ARCH_PSO(p_f32, "arch_router_fused");
   ARCH_PSO(p_bf16, "arch_router_fused_bf16");
