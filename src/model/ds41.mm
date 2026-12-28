@@ -22,6 +22,7 @@
 #include "model/engram_hash.hpp"
 #include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/prefetch_policy.hpp"
 #include "store/memguard.hpp"
 #include "store/weights.hpp"
 
@@ -975,23 +976,28 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);      // experts prefetched per predicted layer
+  static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   static const int pred_k2 = (int)env_int("MACSEEK_PRED_K2", 0);    // optional smaller K for d >= 2 lookahead
   static const int pred_depth = std::min(4, (int)env_int("MACSEEK_PRED_DEPTH", 1));
   static const float pred_adapt_thresh = (float)env_f("MACSEEK_PRED_ADAPT_THRESH", 0.0);
   static const int pred_k_min = (int)env_int("MACSEEK_PRED_K_MIN", 0);
   static const int pred_k_max = std::min(Impl::kPredTrackMax, (int)env_int("MACSEEK_PRED_K_MAX", 8));
   static const float pred_margin = (float)env_f("MACSEEK_PRED_MARGIN", -1.0);
-  static const int pred_max_miss = (int)env_int("MACSEEK_PRED_MAX_MISS", 0);
   static const float lfu_cost_alpha = (float)env_f("MACSEEK_LFU_COST_ALPHA", 0.0);
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
   static const bool pred_dbg = env_int("MACSEEK_PRED_DBG", 0) != 0;
   const bool pred_track = pred_adapt_thresh > 0.f || lfu_cost_alpha > 0.f || pred_dbg;
+  auto pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(pf_env, slot_bytes);
+  };
   auto prefetch_predicted = [&](int l) {
     for (int d = 1; d <= pred_depth && l + d < cfg_.n_layers; d++) {
+      const int tgt_l = l + d;
+      const PrefetchPolicy pf_pol = pf_policy_for(tgt_l);
       const float* lg = (const float*)P.plog.cpu() + (d - 1) * 384;
-      const float* bias = (const float*)P.L[l + d].bias.b.cpu();
+      const float* bias = (const float*)P.L[tgt_l].bias.b.cpu();
       const float* bema = (d == 1 && pred_bias_alpha > 0.f) ? P.pred_adapt.bias_ema[l + 1] : nullptr;
       if (bema) {
         memcpy(P.pred_adapt.last_plog[l + 1], lg, 384 * sizeof(float));
@@ -1003,7 +1009,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         float sp = v > 20.f ? v : std::log1p(std::exp(v));
         sc[x] = {std::sqrt(sp) + bias[x], x};
       }
-      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pred_k);
+      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pf_pol.pred_k);
       const int k_sort = std::min(384, std::max({k_base, (d == 1 && pred_track) ? pred_k_max : 0, pred_margin >= 0.f ? 7 : 0}));
       std::partial_sort(sc, sc + k_sort, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
       if (d == 1 && pred_track) {
@@ -1022,7 +1028,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
         ids[cnt++] = sc[r].second;
       }
-      if (cnt > 0) cache_->prefetch(l + d, ids, cnt, d == 1 ? pred_max_miss : 0);
+      if (cnt > 0) cache_->prefetch(tgt_l, ids, cnt, d == 1 ? pf_pol.pred_max_miss : 0);
     }
   };
   static std::vector<int> all_ids = [] { std::vector<int> v(384); for (int i = 0; i < 384; i++) v[i] = i; return v; }();
@@ -1389,7 +1395,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (pred_track) P.pred_adapt.update(l, rids_cur);
           if (pf) prefetch_predicted(l);
         };
-        static const bool dec_late_pf = env_int("MACSEEK_DEC_LATE_PF", 1) != 0;
+        const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+        const bool dec_late_pf = pf_policy_for(pf_l).dec_late_pf;
         if (dec_two_phase && dsync == 2 && lease.ticket) {
           if (!dec_late_pf) dec_post();
           lease.wait_gu();
@@ -1914,7 +1921,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
   static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);
+  static const PrefetchEnvConfig v_pf_env = PrefetchEnvConfig::from_env();
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
@@ -2326,8 +2333,13 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   std::vector<ExpertLease> leases;
   leases.reserve(cfg_.n_layers);
   int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
+  auto v_pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(v_pf_env, slot_bytes);
+  };
   auto prefetch_next_n = [&](int l) {
     if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    const PrefetchPolicy pf_pol = v_pf_policy_for(l + 1);
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
     if (pred_bias_alpha > 0.f) {
@@ -2339,7 +2351,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     int cand_ids[64], cand_cnt = 0;
     for (int t = 0; t < n; t++) {
       if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
-      const int k_per = (t == 0) ? std::min(pred_k, 8) : std::min(pred_k, 6);
+      const int k_per = (t == 0) ? std::min(pf_pol.pred_k, 8) : std::min(pf_pol.pred_k, 6);
       const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
       std::pair<float, int> sc[384];
       for (int x = 0; x < 384; x++) {
@@ -2360,10 +2372,15 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         return votes[a] != votes[b] ? votes[a] > votes[b] : best_sc[a] > best_sc[b];
       });
     }
-    static const int vpf_max_issue = (int)env_int("MACSEEK_VERIFY_PF_MAX_ISSUE", 2);
+    static const auto vpf_max_issue_opt = PrefetchEnvConfig::opt_env_int("MACSEEK_VERIFY_PF_MAX_ISSUE");
+    const int vpf_max_issue = vpf_max_issue_opt.value_or(2);
     const int max_pf = std::min(cand_cnt, 8 + 2 * n);
-    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    const int d1_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol.pred_max_miss > 0)
+                                 ? pf_pol.pred_max_miss
+                                 : (vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, d1_max_issue);
     if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
+      const PrefetchPolicy pf_pol2 = v_pf_policy_for(l + 2);
       const float* bias2 = (const float*)P.L[l + 2].bias.b.cpu();
       const float* bema2 = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 2] : nullptr;
       uint8_t v2[384] = {};
@@ -2391,7 +2408,10 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         std::sort(c2, c2 + cc2, [&](int a, int b) { return v2[a] != v2[b] ? v2[a] > v2[b] : bs2[a] > bs2[b]; });
       }
       const int max_pf2 = std::min(cc2, verify_pred_k2 + n);
-      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, vpf_max_issue > 0 ? 2 : 0);
+      const int d2_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol2.pred_max_miss > 0)
+                                   ? std::min(2, pf_pol2.pred_max_miss)
+                                   : (vpf_max_issue > 0 ? 2 : 0);
+      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, d2_max_issue);
     }
   };
 
@@ -2465,7 +2485,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
       prefetch_next_n(l);
     };
-    static const bool v_late_pf = env_int("MACSEEK_VERIFY_LATE_PF", 1) != 0;
+    const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+    const bool v_late_pf = v_pf_policy_for(pf_l).verify_late_pf;
     if (!lease.ticket) {
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
       if (two_phase) vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;
