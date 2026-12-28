@@ -224,16 +224,20 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "system", "tools-json", "tools-bar", "tools-status",
-    "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
-    "togglesettings", "main", "composer", "input", "send", "hint-left",
+    "chat", "log", "fields", "f-stop", "f-budget", "system", "tools-json", "tools-bar", "tools-status",
+    "tools-format", "tools-clear", "tools-err", "composer-err",
+    "schema-box", "schema-name", "schema-body", "schema-status", "schema-format",
+    "resetdefaults", "greedy",
+    "togglesettings", "main", "composer", "input", "attach", "file-input", "send", "hint-left",
+    "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
+    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "f-api-key", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : "div");
   }
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -246,10 +250,14 @@ function createHarness(initialMsgs = []) {
 
   const rafQueue = [];
   let nextRafId = 1;
+  const timers = new Map();
+  let nextTimerId = 1;
   const docListeners = new Map();
 
   const document = {
     documentElement: new MockElement("html"),
+    body: new MockElement("body"),
+    execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
@@ -280,6 +288,7 @@ function createHarness(initialMsgs = []) {
   });
 
   const copied = [];
+  let clipboardImpl = async (t) => copied.push(t);
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
@@ -289,7 +298,7 @@ function createHarness(initialMsgs = []) {
       setItem: (k, v) => storage.set(k, String(v)),
     },
     navigator: {
-      clipboard: { writeText: async (t) => copied.push(t) },
+      clipboard: { writeText: (t) => clipboardImpl(t) },
     },
     matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
@@ -303,8 +312,14 @@ function createHarness(initialMsgs = []) {
     },
     setInterval: () => 1,
     clearInterval: () => {},
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
     performance,
     AbortController,
     TextDecoder,
@@ -315,7 +330,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, refreshStats, loadProps, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -323,6 +338,7 @@ function createHarness(initialMsgs = []) {
     byId,
     document,
     copied,
+    setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
     setFetch: (fn) => { fetchImpl = fn; },
@@ -332,6 +348,12 @@ function createHarness(initialMsgs = []) {
         if (!item.cancelled) item.cb();
       }
     },
+    flushTimers: () => {
+      const entries = [...timers.entries()];
+      timers.clear();
+      for (const [, t] of entries) t.fn();
+    },
+    pendingTimerCount: () => timers.size,
     pendingRafCount: () => rafQueue.filter((r) => !r.cancelled).length,
   };
 }
@@ -743,4 +765,287 @@ test("API key input sends Bearer auth header across /props, /v1/stats, /v1/model
     assert.ok(match, `Expected fetch to ${path}`);
     assert.equal(match.auth, "Bearer my-secret-token", `Expected Bearer auth on ${path}`);
   }
+});
+
+test("vision props load from /props without overwriting #hint-left or rerendering tray on refreshStats", async () => {
+  const imgA = { id: 1, name: "a.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,AAAA" };
+  const imgB = { id: 2, name: "b.png", type: "image/png", bytes: 200, width: 2000, height: 1000, dataUrl: "data:image/png;base64,BBBB" };
+  const h = createHarness([{ role: "user", content: "Look", images: [imgA] }]);
+
+  // Load /props with vision_loaded=false -> #attach disabled, #hint-left stays READY.
+  h.byId.get("hint-left").textContent = "READY";
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 12345678,
+          vision_loaded: false,
+          modalities: { vision: false },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), false);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 12345678);
+  assert.equal(h.byId.get("attach").disabled, true);
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+  assert.equal(h.byId.get("hint-left").textContent, "READY");
+
+  // Load /props with vision_loaded=true and custom vision_limits.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 50000000,
+          vision_loaded: true,
+          modalities: { vision: true },
+          vision_limits: {
+            max_images_per_request: 2,
+            max_image_edge: 4096,
+            max_image_pixels: 4000000,
+            max_request_pixels: 5000000,
+            max_image_bytes: 1000000,
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), true);
+  assert.equal(h.api.getVisionLimits().max_images_per_request, 2);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 50000000);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Stage an image: #tray-budget shows history + staged (1 + 1 = 2 IMG, 1.0 + 2.0 = 3.0 MP).
+  h.api.setStaged([imgB]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("tray-budget").textContent, "2 / 2 IMG · 3.0 / 5.0 MP (1 CHAT + 1 STAGED)");
+  const writesBefore = h.byId.get("tray-tiles").innerHTMLWrites;
+
+  // Stage a second image exceeding max_images_per_request (1 hist + 2 staged = 3 > 2), then dismiss error banner.
+  const imgC = { id: 3, name: "c.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,CCCC" };
+  h.api.setStaged([imgB, imgC]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("send").disabled, true);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+
+  const tilesWritesAfterStage = h.byId.get("tray-tiles").innerHTMLWrites;
+  assert.ok(tilesWritesAfterStage > writesBefore);
+
+  // Polling refreshStats() must NOT rewrite #tray-tiles or re-open the dismissed error banner.
+  await h.api.refreshStats();
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("tray-tiles").innerHTMLWrites, tilesWritesAfterStage);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+  const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
+  const badUrl = "javascript:alert(1)";
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Check",
+      images: [
+        { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
+        { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+      ],
+    },
+  ]);
+
+  assert.equal(h.api.safeImageUrl(badUrl), "");
+  assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
+  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
+  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
+  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // Tray tiles also escape dataUrl.
+  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  h.api.renderTray();
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(!trayHtml.includes('" onload="'));
+  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(!html.includes("#f5f5f5"));
+  assert.ok(!html.includes("#fafafa"));
+});
+
+test("drop_thinking defaults to true and includes past reasoning_content when explicitly false", () => {
+  const h = createHarness([
+    { role: "user", content: "First question" },
+    { role: "assistant", reasoning: "Deep thought 1", content: "Answer 1" },
+    { role: "user", content: "Follow-up" },
+  ]);
+
+  assert.equal(h.api.prefs.drop_thinking, true);
+  const bodyDefault = h.api.buildBody();
+  assert.equal(bodyDefault.chat_template_kwargs.drop_thinking, true);
+  assert.equal(bodyDefault.messages[1].reasoning_content, undefined);
+
+  h.api.prefs.drop_thinking = false;
+  const bodyKeep = h.api.buildBody();
+  assert.equal(bodyKeep.chat_template_kwargs.drop_thinking, false);
+  assert.equal(bodyKeep.messages[1].reasoning_content, "Deep thought 1");
+});
+
+test("RESET DEFAULTS only resets sampling parameters and preserves system, mode, theme, schema, and tools", () => {
+  const h = createHarness();
+  h.api.prefs.temperature = 1.3;
+  h.api.prefs.top_p = 0.5;
+  h.api.prefs.stop = "END";
+  h.api.prefs.ignore_eos = true;
+  h.api.prefs.system = "Be concise.";
+  h.api.prefs.mode = "chat";
+  h.api.prefs.effort = "none";
+  h.api.prefs.theme = "dark";
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_name = "answer";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"ping"}}]';
+
+  h.byId.get("resetdefaults").click();
+
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.95);
+  assert.equal(h.api.prefs.stop, "");
+  assert.equal(h.api.prefs.ignore_eos, false);
+  assert.equal(h.api.prefs.system, "Be concise.");
+  assert.equal(h.api.prefs.mode, "chat");
+  assert.equal(h.api.prefs.effort, "none");
+  assert.equal(h.api.prefs.theme, "dark");
+  assert.equal(h.api.prefs.output_format, "json_schema");
+  assert.equal(h.api.prefs.schema_name, "answer");
+  assert.equal(h.api.prefs.schema_body, '{"type":"object","properties":{"a":{"type":"string"}}}');
+  assert.equal(h.api.prefs.tools, '[{"type":"function","function":{"name":"ping"}}]');
+});
+
+test("updateCurl is debounced on #input typing and flushes on timer or blur", () => {
+  const h = createHarness();
+  const initialCurl = h.byId.get("api-curl").querySelector("code").textContent;
+  assert.ok(initialCurl.includes('"content":"hi"'));
+
+  const input = h.byId.get("input");
+  input.value = "Draft typing";
+  input.dispatchEvent({ type: "input" });
+  // Not synchronously re-serialized on every keystroke.
+  assert.equal(h.byId.get("api-curl").querySelector("code").textContent, initialCurl);
+  assert.equal(h.pendingTimerCount(), 1);
+
+  h.flushTimers();
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Draft typing"));
+
+  input.value = "Blur update";
+  input.dispatchEvent({ type: "input" });
+  assert.ok(!h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+  input.dispatchEvent({ type: "blur" });
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+});
+
+test("web/index.html uses CSS theme variables rather than hardcoded hex colors outside :root", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  // Strip :root theme variable blocks and check for leftover hex literals.
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+});
+
+test("copy and copy-code work while busy and fall back to execCommand when clipboard rejects", async () => {
+  const h = createHarness([
+    { role: "user", content: "Show code" },
+    { role: "assistant", content: "```js\nconst a = 1;\n```" },
+  ]);
+
+  // Trigger a pending request so busy === true
+  let abortSignal = null;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      abortSignal = opts.signal;
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Follow up";
+  h.byId.get("composer").requestSubmit();
+  assert.equal(h.api.getBusy(), true);
+
+  // Message COPY works while streaming
+  const copyBtn = { dataset: { act: "copy", i: "1" }, textContent: "COPY", closest: () => copyBtn };
+  h.log.dispatchEvent({ type: "click", target: copyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(copyBtn.textContent, "COPIED");
+  assert.deepEqual(h.copied, ["```js\nconst a = 1;\n```"]);
+
+  // Code-block COPY works while streaming
+  const preEl = { querySelector: (sel) => (sel === "code" ? { textContent: "const a = 1;" } : null) };
+  const codeCopyBtn = {
+    dataset: { act: "copy-code" },
+    textContent: "COPY",
+    closest: (sel) => (sel === "button[data-act]" ? codeCopyBtn : sel === "pre" ? preEl : null),
+  };
+  h.log.dispatchEvent({ type: "click", target: codeCopyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(codeCopyBtn.textContent, "COPIED");
+  assert.equal(h.copied[1], "const a = 1;");
+
+  // Existing message tools exempt data-act="copy" from disabled when busy
+  h.api.render();
+  const assistantTools = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(assistantTools.includes('data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button>'));
+  assert.ok(assistantTools.includes('data-act="regen" data-i="1" aria-label="Regenerate model message 2" disabled>REGEN</button>'));
+
+  // Clipboard API failure falls back to document.execCommand("copy")
+  let execCopied = null;
+  h.setClipboard(async () => { throw new Error("insecure context"); });
+  const origCreate = h.document.createElement;
+  h.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.select = () => {};
+    el.setSelectionRange = () => {};
+    return el;
+  };
+  h.document.execCommand = (cmd) => {
+    if (cmd === "copy") {
+      const ta = h.document.body.children[h.document.body.children.length - 1];
+      execCopied = ta ? ta.value : null;
+      return true;
+    }
+    return false;
+  };
+  const fallbackBtn = { dataset: { act: "copy", i: "0" }, textContent: "COPY", closest: () => fallbackBtn };
+  h.log.dispatchEvent({ type: "click", target: fallbackBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fallbackBtn.textContent, "COPIED");
+  assert.equal(execCopied, "Show code");
+  assert.equal(h.document.body.children.length, 0);
+
+  // Clean up pending request
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
 });

@@ -7,11 +7,14 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace ms {
 
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
+  const char* bs = getenv("MACSEEK_IOPOOL_BATCH_SCOPE");
+  batch_scope_ = bs && atoi(bs) != 0;
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 
@@ -21,29 +24,63 @@ IoPool::~IoPool() {
   for (auto& t : workers_) t.join();
 }
 
-void IoPool::submit(IoRequestPtr r) {
+uint64_t IoPool::next_batch_id() {
+  return next_batch_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void IoPool::submit(IoRequestPtr r, uint64_t batch_id) {
   r->remaining.store(r->chunks.size());
   size_t gu_cnt = 0;
   for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
   r->gu_remaining.store(gu_cnt);
-  if (r->chunks.empty()) { if (r->on_gu_done) r->on_gu_done(); if (r->on_done) r->on_done(*r); return; }
+  if (r->chunks.empty()) {
+    r->next = 0;
+    r->queued = false;
+    r->batch_id = 0;
+    if (r->on_gu_done) r->on_gu_done();
+    if (r->on_done) r->on_done(*r);
+    return;
+  }
   int p = r->priority ? 1 : 0;
   size_t n = r->chunks.size();
   {
     std::lock_guard<std::mutex> g(mu_);
     r->next = 0; r->queued = true;
+    r->batch_id = batch_id ? batch_id : next_batch_id();
     q_[p].push_back(std::move(r));
   }
-  (void)n;
-  cv_.notify_one();
+  if (n > 1) cv_.notify_all();
+  else cv_.notify_one();
 }
 
-void IoPool::submit(std::vector<IoRequestPtr>& rs) {
+void IoPool::submit(std::vector<IoRequestPtr>& rs, uint64_t batch_id) {
+  std::vector<IoRequestPtr> none;
+  promote_and_submit(none, rs, batch_id);
+}
+
+void IoPool::promote_and_submit(std::vector<IoRequestPtr>& to_promote, std::vector<IoRequestPtr>& to_submit,
+                                uint64_t batch_id) {
+  if (to_promote.empty() && to_submit.empty()) return;
   size_t chunks = 0;
   std::vector<IoRequestPtr> empty;
   {
     std::lock_guard<std::mutex> g(mu_);
-    for (auto& r : rs) {
+    const uint64_t bid = batch_id ? batch_id : next_batch_id();
+    for (auto& pr : to_promote) {
+      IoRequest* r = pr.get();
+      if (!r || !r->queued || r->priority == 0) continue;
+      for (auto it = q_[1].begin(); it != q_[1].end(); ++it) {
+        if (it->get() == r) {
+          IoRequestPtr p = *it;
+          q_[1].erase(it);
+          p->priority = 0;
+          p->batch_id = bid;
+          q_[0].push_back(std::move(p));
+          break;
+        }
+      }
+    }
+    for (auto& r : to_submit) {
       r->remaining.store(r->chunks.size());
       size_t gu_cnt = 0;
       for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
@@ -51,17 +88,19 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
       if (r->chunks.empty()) {
         r->next = 0;
         r->queued = false;
+        r->batch_id = 0;
         empty.push_back(std::move(r));
         continue;
       }
-      r->next = 0; r->queued = true;
+      r->next = 0; r->queued = true; r->batch_id = bid;
       chunks += r->chunks.size();
       q_[r->priority ? 1 : 0].push_back(std::move(r));
     }
   }
   if (chunks > 1) cv_.notify_all();
   else if (chunks == 1) cv_.notify_one();
-  rs.clear();
+  to_promote.clear();
+  to_submit.clear();
   for (auto& r : empty) {
     if (r->on_gu_done) r->on_gu_done();
     if (r->on_done) r->on_done(*r);
@@ -73,11 +112,19 @@ size_t IoPool::queued_prefetch_requests() const {
   return q_[1].size();
 }
 
-void IoPool::promote(IoRequest* r) {
+void IoPool::promote(IoRequest* r, uint64_t batch_id) {
+  if (!r) return;
   std::lock_guard<std::mutex> g(mu_);
   if (!r->queued || r->priority == 0) return;
   for (auto it = q_[1].begin(); it != q_[1].end(); ++it)
-    if (it->get() == r) { IoRequestPtr p = *it; q_[1].erase(it); p->priority = 0; q_[0].push_back(std::move(p)); return; }
+    if (it->get() == r) {
+      IoRequestPtr p = *it;
+      q_[1].erase(it);
+      p->priority = 0;
+      p->batch_id = batch_id ? batch_id : next_batch_id();
+      q_[0].push_back(std::move(p));
+      return;
+    }
 }
 
 void IoPool::cancel(IoRequest* r) {
@@ -105,8 +152,12 @@ void IoPool::cancel(IoRequest* r) {
 
 void IoPool::run(int id) {
   char name[32]; snprintf(name, sizeof name, "ms.io.%d", id);
+#ifdef __APPLE__
   pthread_setname_np(name);
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+  pthread_setname_np(pthread_self(), name);
+#endif
   // page-aligned scratch so uncached reads can DMA straight into it
   size_t sb = (scratch_ + 16383) & ~(size_t)16383;
   char* scratch = (char*)mmap(nullptr, sb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -129,7 +180,9 @@ void IoPool::run(int id) {
       // (Keep FIFO on q_[1] prefetches so highest-ranked prefetch finishes completely before cancel.)
       static const bool pf_gu2 = getenv("MACSEEK_IO_PF_GU2") && atoi(getenv("MACSEEK_IO_PF_GU2")) != 0;
       if (!q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
+        const uint64_t head_batch = q[0]->batch_id;
         for (size_t i = 1; i < q.size(); i++) {
+          if (batch_scope_ && q[i]->batch_id != head_batch) break;
           if (q[i]->chunks[q[i]->next].tag == 0) { pick = i; break; }
         }
       } else if (pf_gu2 && q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
@@ -156,8 +209,14 @@ void IoPool::run(int id) {
         got = pread_full(c.fd, bb, c.len, c.off);
         if (got > 0) memcpy(dst, bb, (size_t)got);
       } else got = pread_full(c.fd, dst, c.len, c.off);
-      if (got < 0) { r->errors++; perror("io pread"); }
-      else { r->bytes += (uint64_t)got; bytes_ += (uint64_t)got; }
+      if (got < 0) {
+        r->errors++;
+        perror("io pread");
+      } else {
+        r->bytes += (uint64_t)got;
+        bytes_ += (uint64_t)got;
+        if ((size_t)got != c.len) r->errors++;
+      }
       reads_++;
       if (r->on_chunk) r->on_chunk(*r, idx, dst, got);
       if (c.tag == 0 && r->gu_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1 && r->on_gu_done) r->on_gu_done();
