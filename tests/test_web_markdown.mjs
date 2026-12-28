@@ -63,7 +63,7 @@ test("parses tilde fenced code blocks", () => {
   const src = "~~~python\ndef f(x):\n    return x * 2\n~~~";
   assert.equal(
     md(src),
-    '<pre><span class="lang">python</span><code>def f(x):\n    return x * 2</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">python</span><button type="button" data-act="copy-code">COPY</button></div><code>def f(x):\n    return x * 2</code></pre>'
   );
 });
 
@@ -72,12 +72,12 @@ test("parses indented fenced code blocks with up to 3 leading spaces", () => {
   const src = "   ```js\nconst x = 1;\n   ```";
   assert.equal(
     md(src),
-    '<pre><span class="lang">js</span><code>const x = 1;</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">js</span><button type="button" data-act="copy-code">COPY</button></div><code>const x = 1;</code></pre>'
   );
   const srcTilde = "  ~~~sh\necho hi\n  ~~~";
   assert.equal(
     md(srcTilde),
-    '<pre><span class="lang">sh</span><code>echo hi</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">sh</span><button type="button" data-act="copy-code">COPY</button></div><code>echo hi</code></pre>'
   );
 });
 
@@ -85,15 +85,15 @@ test("parses indented fenced code blocks with up to 3 leading spaces", () => {
 test("preserves language tags containing #, ., +, and -", () => {
   assert.equal(
     md("```c#\nvar x = 1;\n```"),
-    '<pre><span class="lang">c#</span><code>var x = 1;</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">c#</span><button type="button" data-act="copy-code">COPY</button></div><code>var x = 1;</code></pre>'
   );
   assert.equal(
     md("```vb.net\nDim x = 1\n```"),
-    '<pre><span class="lang">vb.net</span><code>Dim x = 1</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">vb.net</span><button type="button" data-act="copy-code">COPY</button></div><code>Dim x = 1</code></pre>'
   );
   assert.equal(
     md("```objective-c++\nint main() {}\n```"),
-    '<pre><span class="lang">objective-c++</span><code>int main() {}</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">objective-c++</span><button type="button" data-act="copy-code">COPY</button></div><code>int main() {}</code></pre>'
   );
 });
 
@@ -109,7 +109,7 @@ test("keeps nested fences intact until matching outer closing fence", () => {
   ].join("\n");
   assert.equal(
     md(src),
-    '<pre><span class="lang">markdown</span><code>```js\nconsole.log(&#39;hi&#39;);\n```\n~~~</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">markdown</span><button type="button" data-act="copy-code">COPY</button></div><code>```js\nconsole.log(&#39;hi&#39;);\n```\n~~~</code></pre>'
   );
 });
 
@@ -197,11 +197,11 @@ test("terminates paragraphs before pipe tables and wraps tables in .table-wrap",
 test("closes unclosed streaming code fences cleanly at end of input", () => {
   assert.equal(
     md("Streaming:\n```cpp\nint x = 0;\nif (x < 1)"),
-    '<p>Streaming:</p><pre><span class="lang">cpp</span><code>int x = 0;\nif (x &lt; 1)</code></pre>'
+    '<p>Streaming:</p><pre><div class="pre-head"><span class="lang">cpp</span><button type="button" data-act="copy-code">COPY</button></div><code>int x = 0;\nif (x &lt; 1)</code></pre>'
   );
   assert.equal(
     md("~~~c#\nConsole.WriteLine(1);"),
-    '<pre><span class="lang">c#</span><code>Console.WriteLine(1);</code></pre>'
+    '<pre><div class="pre-head"><span class="lang">c#</span><button type="button" data-act="copy-code">COPY</button></div><code>Console.WriteLine(1);</code></pre>'
   );
 });
 
@@ -227,11 +227,11 @@ test("renders nested blockquotes and caps deep nesting without stack overflow", 
 test("stops paragraphs before tilde fences, indented fences, H5/H6, and horizontal rules", () => {
   assert.equal(
     md("Intro\n~~~ts\nconst a = 1;\n~~~"),
-    '<p>Intro</p><pre><span class="lang">ts</span><code>const a = 1;</code></pre>'
+    '<p>Intro</p><pre><div class="pre-head"><span class="lang">ts</span><button type="button" data-act="copy-code">COPY</button></div><code>const a = 1;</code></pre>'
   );
   assert.equal(
     md("Intro\n  ```sh\nls\n  ```"),
-    '<p>Intro</p><pre><span class="lang">sh</span><code>ls</code></pre>'
+    '<p>Intro</p><pre><div class="pre-head"><span class="lang">sh</span><button type="button" data-act="copy-code">COPY</button></div><code>ls</code></pre>'
   );
   assert.equal(
     md("Intro\n##### Subheading\n###### Minor"),

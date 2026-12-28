@@ -54,6 +54,20 @@ void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count)
 void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
                      bool accumulate = false, int x_stride = 0);
 
+// Descriptor for one matmul inside encode_matmul_h_batch (all items share token count `n`).
+struct MatmulHItem {
+  QType t;
+  Buffer W;
+  int rows, cols;
+  Buffer X16, Y;
+  bool accumulate = false;
+  int x_stride = 0;
+};
+// Batched encode_matmul_h for independent matmuls sharing `n`: non-predeq items dispatch directly without barriers;
+// predeq items share disjoint 256-byte aligned slices of deq_scratch behind a single barrier pair (split into
+// consecutive sub-batches if the combined FP16 footprint exceeds the 1 GiB scratch cap).
+void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n);
+
 // ---- MoE ----
 constexpr int kExpertDim = 5120, kExpertInter = 2304, kMaxRouted = 6;
 
@@ -118,8 +132,8 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
 // final reduction sums Y[t] += shared(t) + sum_k Z[slot_of[t][k]] in that fixed order (deterministic).
 // Scratch layout (caller-owned, shared storage; must not be in use by an in-flight command buffer because the host
 // writes the expert pointer / tile tables into its header at encode time):
-//   header | Xg half[(total+n) x 5120] | H half[(total+n) x 2304] | Z f32[(total+n) x 5120] | W16 half[2 x 2304 x 5120]
-// (W16: the shared expert's gate|up, later down, dequantized to half for the dense GEMMs)
+//   header | Xg half[(total+n) x 5120] | H half[(total+n) x 2304] | Z f32[(total+n) x 5120] | W16 half[3 x 2304 x 5120]
+// (W16: the shared expert's gate|up|down dequantized to half for the dense GEMMs, 67.5 MiB)
 struct MoePrefillArgs {
   QType t_gate_up = QType::IQ1_S, t_down = QType::IQ1_S;
   int n_tokens = 0;                   // rows of X / Y
