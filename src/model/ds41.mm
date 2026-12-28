@@ -560,17 +560,37 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.vl_mask = A(n, "vl_mask");
   P.vl_pos = A(n * 4, "vl_pos");
 
-  // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
+  // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
-  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.0) * 1073741824.0);
-  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 45.5) * 1073741824.0);
+  auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
+  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 1) != 0;
+  const uint64_t planned = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));  // lazy prefill scratch + transients
+  const uint64_t headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
+  const uint64_t gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));
+  const uint64_t explicit_cap = gb_to_bytes(env_f("MACSEEK_ARENA_CAP_GB", auto_arena ? 0.0 : 45.5));
+  const uint64_t explicit_gpu_budget = gb_to_bytes(env_f("MACSEEK_GPU_BUDGET_GB", auto_arena ? 0.0 : 60.0));
   const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
-  const bool explicit_arena = (o.arena_gb > 0) || (env_arena_gb > 0.0);
-  // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
+  const uint64_t explicit_arena = o.arena_gb > 0.0 ? gb_to_bytes(o.arena_gb) : gb_to_bytes(env_arena_gb);
+  const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
+  const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
+
+  ArenaBudgetRequest breq;
+  breq.recommended_working_set = rec_ws;
+  breq.planned_other = planned;
+  breq.headroom = headroom;
+  breq.gpu_margin = gpu_margin;
+  breq.explicit_cap = explicit_cap;
+  breq.explicit_gpu_budget = explicit_gpu_budget;
+  breq.explicit_arena = explicit_arena;
+  breq.model_working_set = model_ws;
+  breq.auto_arena = auto_arena;
+
+  // memory freed by a process that just exited takes a few seconds to show up: settle only if host RAM is the bottleneck
   MemStatus ms0 = mem_status();
-  if (!explicit_arena && ms0.available < planned + headroom + cap) {
+  breq.mem = ms0;
+  ArenaBudgetResult budget = compute_arena_budget(breq);
+  if (budget.host_clamped) {
     for (int i = 0; i < 40; i++) {
       usleep(250000);
       MemStatus m1 = mem_status();
@@ -578,14 +598,15 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       ms0 = m1;
       if (settled && i >= 3) break;
     }
+    breq.mem = ms0;
+    budget = compute_arena_budget(breq);
   }
-  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0)
-                                  : (env_arena_gb > 0.0 ? (uint64_t)(env_arena_gb * 1073741824.0)
-                                                        : recommend_arena_bytes(planned, headroom, cap));
-  // Respect GPU recommended working set (60 GiB budget when iogpu.wired_limit_mb=62259)
-  const uint64_t gpu_budget = (uint64_t)(env_f("MACSEEK_GPU_BUDGET_GB", 60.0) * 1073741824.0);
-  if (!explicit_arena && ms0.self_footprint + planned < gpu_budget) {
-    arena = std::min(arena, gpu_budget - ms0.self_footprint - planned);
+  const uint64_t arena = budget.arena_bytes;
+  if (o.verbose || arena == 0) {
+    fprintf(stderr,
+            "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
+            auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
+            model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);

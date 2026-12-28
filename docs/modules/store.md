@@ -141,18 +141,29 @@ Rows (global ids into the [256 x 768022850] IQ4_NL table) are sorted and deduped
 modes, misses sharing or abutting a block are merged into one read (<= 64 KiB) and read into worker scratch, then
 scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the hashes depend only on token ids).
 
-## 5. Memory guard (`ms::mem_status`, `ms::recommend_arena_bytes`)
+## 5. Memory guard (`ms::mem_status`, `ms::compute_arena_budget`, `ms::recommend_arena_bytes`)
 
 `mem_status()` gives total / free / inactive / speculative / purgeable / file-backed / active / wired / compressed
 (host_statistics64), swap used/total (`vm.swapusage`), and this process's RSS and phys_footprint (TASK_VM_INFO).
-`recommend_arena_bytes(planned_other, headroom = 8 GiB, cap)` = available - headroom - planned_other. Call it
-**before** allocating the arena. `swap_grew(before, after)` is for run hygiene.
+`compute_arena_budget(req)` sizes the startup expert arena from `MemStatus`, Metal's `Device::recommended_working_set()`,
+`planned_other`, `headroom`, `gpu_margin`, optional caps, and the model's 100% coalesced expert working set
+(`ExpertLayout::coalesced_working_set_bytes()`). `recommend_arena_bytes(planned_other, headroom = 8 GiB, cap)` remains
+available for simple callers. `swap_grew(before, after)` is for run hygiene.
 
-**Recommended arena (64 GiB M5 Pro with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
-`ds41.mm` defaults to `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and
-`MACSEEK_HEADROOM_GB=3.0`, yielding **`45.40 GiB`** actual arena (**6,440 slots = 41.9%** of Unsloth 1214 `UD-IQ1_S`
-experts: 3,220 / 2,254 / 966 across classes 0/1/2), ~56.4 GiB peak footprint, and `swap_grew=false`. Check
-`vm.swapusage` before and after runs when tuning higher caps.
+**Portable startup sizing (`MACSEEK_AUTO_ARENA=1`, default):**
+`ds41.mm` queries `Device::get().recommended_working_set()`, subtracts `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) for
+Metal runtime buffers, clamps to both `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB)
+and `gpu_budget - self_footprint - planned` (clamping cleanly to `0` on underflow), and caps at the model's 100% coalesced
+working set so high-memory Macs do not over-allocate unused slots. Unset or `0` `MACSEEK_ARENA_CAP_GB` /
+`MACSEEK_GPU_BUDGET_GB` are automatic; positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing.
+Setting `MACSEEK_AUTO_ARENA=0` restores the legacy `45.5 GiB` cap and `60.0 GiB` GPU budget. Multi-Mac (stock 64 GB,
+96 GB–192 GB) hardware runs are untested until verified locally on Apple Silicon.
+
+**Measured baseline (64 GiB M5 Pro with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
+With `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and `MACSEEK_HEADROOM_GB=3.0`,
+measured **`45.40 GiB`** actual arena (**6,440 slots = 41.9%** of Unsloth 1214 `UD-IQ1_S` experts: 3,220 / 2,254 / 966
+across classes 0/1/2), ~56.4 GiB peak footprint, and `swap_grew=false`. Check `vm.swapusage` before and after runs when
+tuning higher caps.
 
 ## 6. Tests (ctest; all pass)
 
