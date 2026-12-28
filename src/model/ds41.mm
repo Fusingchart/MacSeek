@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <type_traits>
 #include <unistd.h>
 
 #include "core/env.hpp"
@@ -20,6 +22,7 @@
 #include "model/engram_hash.hpp"
 #include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/prefetch_policy.hpp"
 #include "store/memguard.hpp"
 #include "store/weights.hpp"
 
@@ -54,6 +57,7 @@ struct Model::Impl {
   Buffer h, x, sub, mixA, mixF, mix_ident, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
   Buffer pf_ws, dec_edeq, dec_ekv, dec_oa;
   Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
+  size_t last_logits_offset = 0;
   Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
@@ -135,6 +139,47 @@ struct Model::Impl {
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
+    void ensure_init(const Config& cfg, const attn::State& ast) {
+      if (init) return;
+      auto& d = Device::get();
+      auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+      constexpr int M = 8;
+      h = AV(M * 20480ull * 4, "v.h");
+      h2 = AV(M * 20480ull * 4, "v.h2");
+      x = AV(M * 5120ull * 4, "v.x");
+      sub = AV(M * 5120ull * 4, "v.sub");
+      mixA = AV(M * 24ull * 4, "v.mixA");
+      mixF = AV(M * 24ull * 4, "v.mixF");
+      qa = AV(M * 1280ull * 4, "v.qa");
+      qrn = AV(M * 1280ull * 4, "v.qrn");
+      q = AV(M * 32768ull * 4, "v.q");
+      kv = AV(M * 512ull * 4, "v.kv");
+      for (int i = 0; i < 4; i++) {
+        ckv[i] = AV(M * 512ull * 4, "v.ckv");
+        cgate[i] = AV(M * 512ull * 4, "v.cgate");
+        cst_bak[i].resize(ast.cst[i].size);
+      }
+      iq = AV(M * 4096ull * 4, "v.iq");
+      iw = AV(M * 32ull * 4, "v.iw");
+      aout = AV(M * 32768ull * 4, "v.aout");
+      oa = AV(M * 8192ull * 4, "v.oa");
+      rids = AV(M * 6ull * 4, "v.rids");
+      rw = AV(M * 6ull * 4, "v.rw");
+      plog = AV(M * 384ull * 4, "v.plog");
+      plog2 = AV(M * 384ull * 4, "v.plog2");
+      ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
+      ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
+      edeq = AV(M * 24ull * 256 * 4, "v.edeq");
+      kv_stage = AV((size_t)cfg.n_layers * M * 512ull * 2, "v.kv_stage");
+      moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
+      ptr_tbl = AV((size_t)cfg.n_layers * 4096ull, "v.ptr_tbl");
+      uniq_tbl = AV((size_t)cfg.n_layers * 8192ull, "v.uniq_tbl");
+      ind_tbl = AV((size_t)cfg.n_layers * 64ull, "v.ind_tbl");
+      logits = AV((size_t)M * cfg.vocab * 4, "v.logits");
+      arg = AV(M * 4ull, "v.arg");
+      arg_val = AV(M * 4ull, "v.arg_val");
+      init = true;
+    }
   } vbuf;
 };
 
@@ -651,7 +696,8 @@ void Model::reset() {
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
-                       const VlSpan* vl_spans, int n_vl_spans) {
+                       const VlSpan* vl_spans, int n_vl_spans,
+                       float temperature, uint64_t seed) {
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -659,7 +705,7 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
-                   0.f, 0, nullptr, 0, vl_spans, n_vl_spans, i);
+                   last ? temperature : 0.f, last ? seed : 0, nullptr, 0, vl_spans, n_vl_spans, i);
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -710,6 +756,11 @@ int32_t Model::decode(int32_t tok, float* logits, float temperature, uint64_t se
 int32_t Model::decode_topk(int32_t tok, int k, float temperature, TopKOut& out) {
   if (pinned_) { cache_->unpin_resident(); pinned_ = 0; }
   return forward(&tok, 1, nullptr, nullptr, temperature, 0, &out, k);
+}
+
+const float* Model::last_logits() const {
+  if (!p_ || !p_->logits) return nullptr;
+  return (const float*)p_->logits.cpu() + p_->last_logits_offset;
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -925,23 +976,28 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);      // experts prefetched per predicted layer
+  static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   static const int pred_k2 = (int)env_int("MACSEEK_PRED_K2", 0);    // optional smaller K for d >= 2 lookahead
   static const int pred_depth = std::min(4, (int)env_int("MACSEEK_PRED_DEPTH", 1));
   static const float pred_adapt_thresh = (float)env_f("MACSEEK_PRED_ADAPT_THRESH", 0.0);
   static const int pred_k_min = (int)env_int("MACSEEK_PRED_K_MIN", 0);
   static const int pred_k_max = std::min(Impl::kPredTrackMax, (int)env_int("MACSEEK_PRED_K_MAX", 8));
   static const float pred_margin = (float)env_f("MACSEEK_PRED_MARGIN", -1.0);
-  static const int pred_max_miss = (int)env_int("MACSEEK_PRED_MAX_MISS", 0);
   static const float lfu_cost_alpha = (float)env_f("MACSEEK_LFU_COST_ALPHA", 0.0);
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
   static const bool pred_dbg = env_int("MACSEEK_PRED_DBG", 0) != 0;
   const bool pred_track = pred_adapt_thresh > 0.f || lfu_cost_alpha > 0.f || pred_dbg;
+  auto pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(pf_env, slot_bytes);
+  };
   auto prefetch_predicted = [&](int l) {
     for (int d = 1; d <= pred_depth && l + d < cfg_.n_layers; d++) {
+      const int tgt_l = l + d;
+      const PrefetchPolicy pf_pol = pf_policy_for(tgt_l);
       const float* lg = (const float*)P.plog.cpu() + (d - 1) * 384;
-      const float* bias = (const float*)P.L[l + d].bias.b.cpu();
+      const float* bias = (const float*)P.L[tgt_l].bias.b.cpu();
       const float* bema = (d == 1 && pred_bias_alpha > 0.f) ? P.pred_adapt.bias_ema[l + 1] : nullptr;
       if (bema) {
         memcpy(P.pred_adapt.last_plog[l + 1], lg, 384 * sizeof(float));
@@ -953,7 +1009,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         float sp = v > 20.f ? v : std::log1p(std::exp(v));
         sc[x] = {std::sqrt(sp) + bias[x], x};
       }
-      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pred_k);
+      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pf_pol.pred_k);
       const int k_sort = std::min(384, std::max({k_base, (d == 1 && pred_track) ? pred_k_max : 0, pred_margin >= 0.f ? 7 : 0}));
       std::partial_sort(sc, sc + k_sort, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
       if (d == 1 && pred_track) {
@@ -972,7 +1028,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
         ids[cnt++] = sc[r].second;
       }
-      if (cnt > 0) cache_->prefetch(l + d, ids, cnt, d == 1 ? pred_max_miss : 0);
+      if (cnt > 0) cache_->prefetch(tgt_l, ids, cnt, d == 1 ? pf_pol.pred_max_miss : 0);
     }
   };
   static std::vector<int> all_ids = [] { std::vector<int> v(384); for (int i = 0; i < 384; i++) v[i] = i; return v; }();
@@ -1135,6 +1191,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   bool head_done = false;
   std::unique_ptr<Enc> e_cb1;
   std::unique_ptr<Enc> prev_moe_tail;
+  ExpertLease dec_active_lease;
+  std::vector<ExpertLease> dec_leases;
   static id<MTLEvent> pchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
   static uint64_t pval = 0;
   // Each layer's expert-address table gets its own 1 KB (MACSEEK_TBL_STRIDE): with a packed table the GPU's read of
@@ -1298,12 +1356,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       eng_ev.signaledValue = ev_eng;
       engram_ms += tw_e.ms();
     }
-    std::vector<ExpertLease> leases;
-    leases.reserve(cfg_.n_layers);
+    static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+    if (!lease_release_early) dec_leases.reserve(cfg_.n_layers);
   for (int l = 0; l < cfg_.n_layers; l++) {
       Timer tw;
       while (rdy.signaledValue < b0 + 1 + l) { }
       wait_ms += tw.ms();
+      if (lease_release_early && l > 0) dec_active_lease.release();
       Timer tx;
       int rids_cur[6];
       const int* rsrc = tforce ? tforced : (const int*)P.rids.cpu();
@@ -1339,7 +1398,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (pred_track) P.pred_adapt.update(l, rids_cur);
           if (pf) prefetch_predicted(l);
         };
-        static const bool dec_late_pf = env_int("MACSEEK_DEC_LATE_PF", 1) != 0;
+        const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+        const bool dec_late_pf = pf_policy_for(pf_l).dec_late_pf;
         if (dec_two_phase && dsync == 2 && lease.ticket) {
           if (!dec_late_pf) dec_post();
           lease.wait_gu();
@@ -1354,7 +1414,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
         }
       }
-      leases.push_back(std::move(lease));
+      if (lease_release_early) dec_active_lease = std::move(lease);
+      else dec_leases.push_back(std::move(lease));
       exp_ms += tx.ms();
       if (do_dec_2cb && l == 0) {
         // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
@@ -1680,6 +1741,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   wait_ms += tw.ms();
   gpu_ms += e->gpu_ms();
   if (e_cb1) { e_cb1->wait(); gpu_ms += e_cb1->gpu_ms(); e_cb1.reset(); }
+  dec_active_lease.release();
+  dec_leases.clear();
   if (prev_moe_tail) { prev_moe_tail->wait(); moe_gpu_ms += prev_moe_tail->gpu_ms(); prev_moe_tail.reset(); }
   if (!P.cache_flushed) { Device::get().flush_shader_cache(); P.cache_flushed = true; }
   if (topk_out) {
@@ -1698,8 +1761,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     fwrite(P.dbg2.cpu(), 4, 3 * 8 * 32768, f);
     fclose(f);
   }
+  P.last_logits_offset = logits_all ? (size_t)(n - 1) * V : 0;
   if (logits_all) memcpy(logits_all, P.logits.cpu(), (size_t)n * V * 4);
-  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + (logits_all ? (size_t)(n - 1) * V : 0), (size_t)V * 4);
+  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + P.last_logits_offset, (size_t)V * 4);
   pos_ += n;
   const LayerStats st1 = cache_->total_stats();
   if (dec) {
@@ -1758,45 +1822,7 @@ void Model::warmup_verify(int max_k) {
   auto& P = *p_;
   auto& V = P.vbuf;
   auto& d = Device::get();
-  if (!V.init) {
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
   // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
   const int lim = std::min(std::max(max_k, 2), 8);
   for (int nt : {2, 4, 6, 8}) {
@@ -1856,46 +1882,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     fprintf(stderr, "macseek: verify_step pos %d + n %d > max_pos %d\n", pos_, n, P.ast.opt.max_pos);
     abort();
   }
-  if (!V.init) {
-    auto& d = Device::get();
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
 
   Timer tt;
   const int start = pos_;
@@ -1940,7 +1927,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
   static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);
+  static const PrefetchEnvConfig v_pf_env = PrefetchEnvConfig::from_env();
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
@@ -2349,11 +2336,18 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 
   // 4) CPU handshake loop across all 40 layers: deduplicate experts, single batch ensure(), fill tables, prefetch l+1
   double wait_ms = 0, exp_ms = 0;
+  static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+  ExpertLease active_lease;
   std::vector<ExpertLease> leases;
-  leases.reserve(cfg_.n_layers);
+  if (!lease_release_early) leases.reserve(cfg_.n_layers);
   int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
+  auto v_pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(v_pf_env, slot_bytes);
+  };
   auto prefetch_next_n = [&](int l) {
     if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    const PrefetchPolicy pf_pol = v_pf_policy_for(l + 1);
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
     if (pred_bias_alpha > 0.f) {
@@ -2365,7 +2359,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     int cand_ids[64], cand_cnt = 0;
     for (int t = 0; t < n; t++) {
       if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
-      const int k_per = (t == 0) ? std::min(pred_k, 8) : std::min(pred_k, 6);
+      const int k_per = (t == 0) ? std::min(pf_pol.pred_k, 8) : std::min(pf_pol.pred_k, 6);
       const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
       std::pair<float, int> sc[384];
       for (int x = 0; x < 384; x++) {
@@ -2386,10 +2380,15 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         return votes[a] != votes[b] ? votes[a] > votes[b] : best_sc[a] > best_sc[b];
       });
     }
-    static const int vpf_max_issue = (int)env_int("MACSEEK_VERIFY_PF_MAX_ISSUE", 2);
+    static const auto vpf_max_issue_opt = PrefetchEnvConfig::opt_env_int("MACSEEK_VERIFY_PF_MAX_ISSUE");
+    const int vpf_max_issue = vpf_max_issue_opt.value_or(2);
     const int max_pf = std::min(cand_cnt, 8 + 2 * n);
-    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    const int d1_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol.pred_max_miss > 0)
+                                 ? pf_pol.pred_max_miss
+                                 : (vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, d1_max_issue);
     if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
+      const PrefetchPolicy pf_pol2 = v_pf_policy_for(l + 2);
       const float* bias2 = (const float*)P.L[l + 2].bias.b.cpu();
       const float* bema2 = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 2] : nullptr;
       uint8_t v2[384] = {};
@@ -2417,7 +2416,10 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         std::sort(c2, c2 + cc2, [&](int a, int b) { return v2[a] != v2[b] ? v2[a] > v2[b] : bs2[a] > bs2[b]; });
       }
       const int max_pf2 = std::min(cc2, verify_pred_k2 + n);
-      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, vpf_max_issue > 0 ? 2 : 0);
+      const int d2_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol2.pred_max_miss > 0)
+                                   ? std::min(2, pf_pol2.pred_max_miss)
+                                   : (vpf_max_issue > 0 ? 2 : 0);
+      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, d2_max_issue);
     }
   };
 
@@ -2425,6 +2427,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     Timer tw;
     while (vrdy.signaledValue < b0 + 1 + (uint64_t)l) {}
     wait_ms += tw.ms();
+    if (lease_release_early && l > 0) active_lease.release();
     Timer tx;
     const int* rids = (const int*)V.rids.cpu();
     memcpy(layer_rids[l], rids, (size_t)n * 6 * sizeof(int));
@@ -2491,7 +2494,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
       prefetch_next_n(l);
     };
-    static const bool v_late_pf = env_int("MACSEEK_VERIFY_LATE_PF", 1) != 0;
+    const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+    const bool v_late_pf = v_pf_policy_for(pf_l).verify_late_pf;
     if (!lease.ticket) {
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
       if (two_phase) vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;
@@ -2511,7 +2515,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       lease.wait();
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
     }
-    leases.push_back(std::move(lease));
+    if (lease_release_early) active_lease = std::move(lease);
+    else leases.push_back(std::move(lease));
     exp_ms += tx.ms();
     if (do_2cb && l == 0) {
       // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
@@ -2526,6 +2531,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   Timer tw_tail;
   if (e1) e1->wait();
   e0.wait();
+  active_lease.release();
+  leases.clear();
   wait_ms += tw_tail.ms();
   const double gpu_ms = e0.gpu_ms() + (e1 ? e1->gpu_ms() : 0.0);
 
@@ -2604,62 +2611,308 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 }
 
 // ---------------------------------------------------------------- snapshot ----
-static constexpr uint64_t kMagic = 0x3134534b5345534dull;  // "MSESKS41"
+namespace {
 
-bool Model::save_state(const std::string& path) const {
-  std::ofstream f(path, std::ios::binary);
-  if (!f) return false;
-  auto spans = attn::persistent_state(p_->ast, pos_);
-  uint64_t hdr[3] = {kMagic, (uint64_t)pos_, spans.size()};
-  f.write((const char*)hdr, sizeof hdr);
-  EngramHasher::State hs = hasher_->state();
-  f.write((const char*)&hs, sizeof hs);
-  for (auto& s : spans) { uint64_t b = s.bytes; f.write((const char*)&b, 8); f.write((const char*)s.buf.cpu(), s.bytes); }
-  return (bool)f;
-}
-
-bool Model::load_state(const std::string& path) {
-  p_->pre.clear();
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  uint64_t hdr[3];
-  f.read((char*)hdr, sizeof hdr);
-  if (hdr[0] != kMagic) return false;
-  EngramHasher::State hs;
-  f.read((char*)&hs, sizeof hs);
-  auto spans = attn::persistent_state(p_->ast, (int)hdr[1]);
-  if (spans.size() != hdr[2]) return false;
-  attn::reset(p_->ast);
-  for (auto& s : spans) {
-    uint64_t b; f.read((char*)&b, 8);
-    if (b != s.bytes) return false;
-    f.read((char*)s.buf.cpu(), b);
+struct Fnv1a64 {
+  uint64_t h = 14695981039346656037ull;
+  void update(const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
   }
-  hasher_->set_state(hs);
-  pos_ = (int)hdr[1];
+  template <typename T>
+  void update_val(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&v, sizeof(T));
+  }
+  void update_f32(float v) {
+    const float norm = (v == 0.f) ? 0.f : v;
+    uint32_t bits = 0;
+    memcpy(&bits, &norm, sizeof(bits));
+    update_val(bits);
+  }
+  void update_vec(const std::vector<int>& v) {
+    const uint64_t n = v.size();
+    update_val(n);
+    for (int x : v) {
+      const int32_t x32 = x;
+      update_val(x32);
+    }
+  }
+};
+
+bool write_exact(std::ofstream& f, const void* src, size_t n) {
+  const auto* p = (const char*)src;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.write(p, chunk);
+    if (!f) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+bool read_exact(std::ifstream& f, void* dst, size_t n) {
+  auto* p = (char*)dst;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.read(p, chunk);
+    if (!f || f.gcount() != chunk) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+}  // namespace
+
+uint64_t state_config_fingerprint(const Config& cfg) {
+  Fnv1a64 h;
+  // Config fields (src/model/config.hpp)
+  h.update_val<int32_t>(cfg.n_layers);
+  h.update_val<int32_t>(cfg.dim);
+  h.update_val<int32_t>(cfg.vocab);
+  h.update_f32(cfg.norm_eps);
+  h.update_vec(cfg.compress_ratio);
+  h.update_vec(cfg.kv_sources);
+  h.update_vec(cfg.index_sources);
+  h.update_vec(cfg.engram_layers);
+  // Attention layout constants (src/kernels/attn.hpp:L12-L14)
+  h.update_val<int32_t>(attn::kLayers);
+  h.update_val<int32_t>(attn::kD);
+  h.update_val<int32_t>(attn::kRD);
+  h.update_val<int32_t>(attn::kH);
+  h.update_val<int32_t>(attn::kWin);
+  h.update_val<int32_t>(attn::kIH);
+  h.update_val<int32_t>(attn::kID);
+  h.update_val<int32_t>(attn::kTopk);
+  h.update_val<int32_t>(attn::kCandBlocks);
+  h.update_val<int32_t>(attn::kCandBS);
+  h.update_val<int32_t>(attn::kRowPad);
+  return h.h;
+}
+
+void pack_hasher_state(const EngramHasher::State& hs, uint8_t out[kHasherStateBytes]) {
+  static_assert(sizeof(hs.hist) == 12 && sizeof(hs.pos) == 8 && kHasherStateBytes == 20);
+  memcpy(out + 0, &hs.hist[0], 4);
+  memcpy(out + 4, &hs.hist[1], 4);
+  memcpy(out + 8, &hs.hist[2], 4);
+  memcpy(out + 12, &hs.pos, 8);
+}
+
+EngramHasher::State unpack_hasher_state(const uint8_t in[kHasherStateBytes]) {
+  EngramHasher::State hs{};
+  memcpy(&hs.hist[0], in + 0, 4);
+  memcpy(&hs.hist[1], in + 4, 4);
+  memcpy(&hs.hist[2], in + 8, 4);
+  memcpy(&hs.pos, in + 12, 8);
+  return hs;
+}
+
+bool save_state_file(const std::string& path, const Config& cfg, const attn::State& ast,
+                     const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return false;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return false;
+
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  if (!f) return false;
+
+  const uint64_t hdr[5] = {
+      kStateMagic,
+      kStateVersion,
+      state_config_fingerprint(cfg),
+      (uint64_t)pos,
+      (uint64_t)spans.size(),
+  };
+  if (!write_exact(f, hdr, sizeof(hdr))) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  if (!write_exact(f, hs_buf, sizeof(hs_buf))) return false;
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (const auto& s : spans) {
+    const uint64_t b = (uint64_t)s.bytes;
+    if (!write_exact(f, &b, sizeof(b))) return false;
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      const void* ptr = s.buf.cpu();
+      if (!ptr) return false;
+      if (!write_exact(f, ptr, s.bytes)) return false;
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  const uint64_t payload_cksum = cksum.h;
+  if (!write_exact(f, &payload_cksum, sizeof(payload_cksum))) return false;
   return (bool)f;
 }
 
-std::shared_ptr<MemState> Model::snapshot() const {
+bool load_state_file(const std::string& path, const Config& cfg, attn::State& ast,
+                     EngramHasher::State& hs, int& pos,
+                     const std::function<void()>& before_mutate,
+                     const std::function<void()>& on_mid_load_error) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return false;
+  const std::streampos end_pos = f.tellg();
+  if (end_pos < 0) return false;
+  const uint64_t file_size = (uint64_t)end_pos;
+  f.seekg(0, std::ios::beg);
+  if (!f) return false;
+
+  uint64_t hdr[5] = {};
+  if (!read_exact(f, hdr, sizeof(hdr))) return false;
+  if (hdr[0] != kStateMagic || hdr[1] != kStateVersion) return false;
+  if (hdr[2] != state_config_fingerprint(cfg)) return false;
+
+  const int max_pos = ast.opt.max_pos;
+  if (max_pos < 0 || hdr[3] > (uint64_t)max_pos) return false;
+  const int loaded_pos = (int)hdr[3];
+
+  auto spans = attn::persistent_state(ast, loaded_pos);
+  if (spans.empty() || hdr[4] != (uint64_t)spans.size()) return false;
+
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  uint64_t expected_size = sizeof(hdr) + kHasherStateBytes + sizeof(uint64_t);
+  for (const auto& s : spans) {
+    if (expected_size > kMaxU64 - sizeof(uint64_t)) return false;
+    expected_size += sizeof(uint64_t);
+    if (expected_size > kMaxU64 - (uint64_t)s.bytes) return false;
+    expected_size += (uint64_t)s.bytes;
+  }
+  if (file_size != expected_size) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  if (!read_exact(f, hs_buf, sizeof(hs_buf))) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state(hs_buf);
+  if (loaded_hs.pos != (int64_t)loaded_pos) return false;
+
+  // All header/size/hasher pre-checks passed; commit point for mutating live state.
+  auto fail_mid_load = [&]() -> bool {
+    if (on_mid_load_error) {
+      on_mid_load_error();
+    } else {
+      attn::reset(ast);
+      hs = EngramHasher::State{};
+      pos = 0;
+    }
+    return false;
+  };
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (auto& s : spans) {
+    uint64_t b = 0;
+    if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return fail_mid_load();
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      void* ptr = s.buf.cpu();
+      if (!ptr || !read_exact(f, ptr, s.bytes)) return fail_mid_load();
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  uint64_t stored_cksum = 0;
+  if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.h) {
+    return fail_mid_load();
+  }
+
+  hs = loaded_hs;
+  pos = loaded_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return nullptr;
+
   auto st = std::make_shared<MemState>();
-  st->pos = pos_;
-  EngramHasher::State hs = hasher_->state();
-  st->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
-  for (auto& sp : attn::persistent_state(p_->ast, pos_)) st->spans.emplace_back((const char*)sp.buf.cpu(), (const char*)sp.buf.cpu() + sp.bytes);
+  st->pos = pos;
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  st->hasher.assign((const char*)hs_buf, (const char*)hs_buf + kHasherStateBytes);
+  st->spans.reserve(spans.size());
+  for (const auto& sp : spans) {
+    if (sp.bytes > 0) {
+      const char* ptr = (const char*)sp.buf.cpu();
+      if (!ptr) return nullptr;
+      st->spans.emplace_back(ptr, ptr + sp.bytes);
+    } else {
+      st->spans.emplace_back();
+    }
+  }
   return st;
 }
 
-bool Model::restore(const MemState& st) {
-  p_->pre.clear();
-  auto spans = attn::persistent_state(p_->ast, st.pos);
-  if (spans.size() != st.spans.size() || st.hasher.size() != sizeof(EngramHasher::State)) return false;
-  for (size_t i = 0; i < spans.size(); i++) if (spans[i].bytes != st.spans[i].size()) return false;
-  attn::reset(p_->ast);
-  for (size_t i = 0; i < spans.size(); i++) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
-  EngramHasher::State hs;
-  memcpy(&hs, st.hasher.data(), sizeof hs);
+bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
+                   const std::function<void()>& before_mutate) {
+  if (st.pos < 0 || st.pos > ast.opt.max_pos) return false;
+  if (st.hasher.size() != kHasherStateBytes) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state((const uint8_t*)st.hasher.data());
+  if (loaded_hs.pos != (int64_t)st.pos) return false;
+
+  auto spans = attn::persistent_state(ast, st.pos);
+  if (spans.empty() || spans.size() != st.spans.size()) return false;
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes != st.spans[i].size()) return false;
+    if (spans[i].bytes > 0 && !spans[i].buf.cpu()) return false;
+  }
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
+  }
+  hs = loaded_hs;
+  pos = st.pos;
+  return true;
+}
+
+bool Model::save_state(const std::string& path) const {
+  return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::load_state(const std::string& path) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!load_state_file(
+          path, cfg_, p_->ast, hs, new_pos,
+          [&]() { p_->pre.clear(); },
+          [&]() { reset(); })) {
+    return false;
+  }
   hasher_->set_state(hs);
-  pos_ = st.pos;
+  pos_ = new_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> Model::snapshot() const {
+  return snapshot_state(p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::restore(const MemState& st) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!restore_state(st, p_->ast, hs, new_pos, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
+  hasher_->set_state(hs);
+  pos_ = new_pos;
   return true;
 }
 

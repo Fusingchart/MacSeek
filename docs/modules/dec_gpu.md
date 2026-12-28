@@ -79,8 +79,8 @@ of gap work), so FUSE uses 1. A/B on the model: `MACSEEK_DEC_FUSE=1` (greedy has
 Decode calls the fused hc step with `h_out == h_in`. Every simdgroup of a threadgroup reads all of h_in for its mix rows
 while simdgroup 0 writes h_out over the same addresses in the same loop: a slower simdgroup can read an already
 updated element. The bench showed run-to-run different h / logits (max rel ~1e-3, and up to 1e2 after 40 layers) in
-`--check` with 1 layer; `MACSEEK_ARCH_HC=rows` (separate kernels) was deterministic. Fix (default on,
-`MACSEEK_ARCH_HC_SAFE=0` = old behaviour): simdgroup 0 writes h_out after a threadgroup barrier, recomputing h_new with
+`--check` with 1 layer; `MACSEEK_ARCH_HC=rows` (separate kernels) was deterministic. Fix: when `h_out` aliases `h_in`,
+simdgroup 0 writes h_out after a threadgroup barrier, recomputing h_new with
 the same arithmetic. Outputs equal the race-free result of the old kernel; if the old path ever raced on the model, its
 greedy outputs could differ from the fixed path in those tokens. test_arch_hc passes.
 
