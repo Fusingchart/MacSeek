@@ -41,6 +41,7 @@ struct IoRequest {
   std::atomic<bool> cancelled{false};
   size_t next = 0;          // next chunk to hand out (pool mutex)
   bool queued = false;      // still in a pool queue (pool mutex)
+  uint64_t batch_id = 0;    // submission/promotion batch (pool mutex)
 };
 using IoRequestPtr = std::shared_ptr<IoRequest>;
 
@@ -65,6 +66,8 @@ class IoPool {
   std::deque<IoRequestPtr> q_[2];
   bool stop_ = false;
   int idle_ = 0;
+  uint64_t next_batch_ = 0;
+  bool batch_scope_ = false;
   size_t scratch_;
   std::vector<std::thread> workers_;
   std::atomic<uint64_t> reads_{0}, bytes_{0};

@@ -12,6 +12,8 @@ namespace ms {
 
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
+  const char* bs = getenv("MACSEEK_IOPOOL_BATCH_SCOPE");
+  batch_scope_ = bs && atoi(bs) != 0;
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 
@@ -31,7 +33,7 @@ void IoPool::submit(IoRequestPtr r) {
   size_t n = r->chunks.size();
   {
     std::lock_guard<std::mutex> g(mu_);
-    r->next = 0; r->queued = true;
+    r->next = 0; r->queued = true; r->batch_id = ++next_batch_;
     q_[p].push_back(std::move(r));
   }
   (void)n;
@@ -42,12 +44,13 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
   size_t chunks = 0;
   {
     std::lock_guard<std::mutex> g(mu_);
+    const uint64_t bid = rs.empty() ? 0 : ++next_batch_;
     for (auto& r : rs) {
       r->remaining.store(r->chunks.size());
       size_t gu_cnt = 0;
       for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
       r->gu_remaining.store(gu_cnt);
-      r->next = 0; r->queued = true;
+      r->next = 0; r->queued = true; r->batch_id = bid;
       chunks += r->chunks.size();
       q_[r->priority ? 1 : 0].push_back(r);
     }
@@ -66,7 +69,14 @@ void IoPool::promote(IoRequest* r) {
   std::lock_guard<std::mutex> g(mu_);
   if (!r->queued || r->priority == 0) return;
   for (auto it = q_[1].begin(); it != q_[1].end(); ++it)
-    if (it->get() == r) { IoRequestPtr p = *it; q_[1].erase(it); p->priority = 0; q_[0].push_back(std::move(p)); return; }
+    if (it->get() == r) {
+      IoRequestPtr p = *it;
+      q_[1].erase(it);
+      p->priority = 0;
+      p->batch_id = ++next_batch_;
+      q_[0].push_back(std::move(p));
+      return;
+    }
 }
 
 void IoPool::cancel(IoRequest* r) {
@@ -118,7 +128,9 @@ void IoPool::run(int id) {
       // (Keep FIFO on q_[1] prefetches so highest-ranked prefetch finishes completely before cancel.)
       static const bool pf_gu2 = getenv("MACSEEK_IO_PF_GU2") && atoi(getenv("MACSEEK_IO_PF_GU2")) != 0;
       if (!q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
+        const uint64_t head_batch = q[0]->batch_id;
         for (size_t i = 1; i < q.size(); i++) {
+          if (batch_scope_ && q[i]->batch_id != head_batch) break;
           if (q[i]->chunks[q[i]->next].tag == 0) { pick = i; break; }
         }
       } else if (pf_gu2 && q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
