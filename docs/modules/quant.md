@@ -90,7 +90,8 @@ Env overrides (all optional, for tuning; defaults = measured best):
 default 8, 0 = never), `MACSEEK_MM_TILE` (e.g. `128x64_b2`), `MACSEEK_MM_PREDEQ_N` (default 512, 0 = never),
 `MACSEEK_MOE_{GU,D}_{NR,KS,RSG}`.
 MoE prefill: `MACSEEK_MOEP_PATH` (1 = register-dequant kernels, default; 0 = previous threadgroup-tile kernels, with
-`MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
+`MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_LAYOUT_CHECK` (1 = run one-time `q_moe_layout_check` startup probe and fall
+back to `path = 0` on mismatch, default; 0 = skip probe), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
 grouped kernels), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
 `MACSEEK_MOEP_RD64/_RD48/_RD/_RD16` (down), format `TMxTNkTKsNSG` (instantiated set in quant_moe_prefill.metal; "0"
 turns a class off, except the 32-token one), `MACSEEK_MOEP_SKIP` (PROFILING ONLY, wrong output: bit mask 1 gather,
@@ -184,6 +185,7 @@ then `q_moe_dgu` (dense 64x64 x2 tiles from device memory + SwiGLU epilogue), th
 | `test_quant_moe` | MoE decode, all 4 type combos, 0/3/6 routed, with/without shared, clamp-heavy case, 4-byte-aligned slot offsets in one arena | h err <= 5e-9, y err <= 1.4e-7 |
 | `test_quant_moe_prefill` | grouped GEMM across all routed/shared types: multi-tile expert; explicit expert sizes 1, 2, 15-17, 31-33, 47-49, 63-65, 100..300 and 600 (> 512) tokens; Zipf(0.8) top-6 of 64; with/without shared, both kernel paths (including explicit `path = 1`) and both shared paths; every case run twice -> bit-identical | vs half-emulating ref <= 1.4e-5; vs F32 ref <= 1.9e-4 |
 | `test_model_types` | pure C++ unit tests for `ms::q::*supported`, `ms::arch::{embed,engram_row}_supported`, and fail-fast `ds41::validate_gguf_types()` (including external Engram GGUF and missing/mismatched/unsupported tensors) | all pass |
+| `test_spec_drafter_portability` | pure C++ CPU unit tests for `SpecDrafter` normalized cost-curve scaling across simulated M2–M5 step times (`MACSEEK_SPEC_NORM_CURVE`) and MoE prefill layout fallback selection (`MACSEEK_MOEP_LAYOUT_CHECK` / `MACSEEK_MOEP_PATH`) | all pass (CPU); M2–M5 GPU benchmarks untested |
 
 Errors are normalized: |gpu - ref| / sum_c |w_c x_c| (per output). The half staging of the tensor-API paths
 (activations, weights, MoE H) costs ~3e-5..2e-4 of that scale vs the F32 path; the decode paths (n=1, MoE decode) are

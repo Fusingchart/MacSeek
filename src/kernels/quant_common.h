@@ -31,6 +31,37 @@ static inline void q_scale_min_k4(int j, device const uchar* q, thread float& d,
   else { d = float((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)); m = float((q[j + 4] >> 4) | ((q[j] >> 6) << 4)); }
 }
 
+// Shared IQ2/IQ3/Q1_0 helpers: sign-bit XOR on half4, 32-element activation loads, and tree reductions.
+static inline half4 q_sign_half4(uint2 g, ushort s, ushort4 sh) {
+  return as_type<half4>(as_type<ushort4>(g) ^ ((ushort4(s) << sh) & ushort4(0x8000u)));
+}
+static inline void q_load_x32(device const float* xb, ushort sub, thread float4* xr) {
+  device const float4* p = (device const float4*)(xb + 32 * sub);
+  for (int k = 0; k < 8; k++) xr[k] = p[k];
+}
+static inline void q_load_x32_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
+  threadgroup const float4* p = (threadgroup const float4*)(xb + 32 * sub);
+  for (int k = 0; k < 8; k++) xr[k] = p[k];
+}
+static inline float q_dot4_tree(thread const half4* h, thread const float4* xr) {
+  const float d0 = metal::dot(float4(h[0]), xr[0]);
+  const float d1 = metal::dot(float4(h[1]), xr[1]);
+  const float d2 = metal::dot(float4(h[2]), xr[2]);
+  const float d3 = metal::dot(float4(h[3]), xr[3]);
+  {
+    #pragma clang fp reassociate(off)
+    return (d0 + d1) + (d2 + d3);
+  }
+}
+static inline float q_dot8_tree(thread const half4* h, thread const float4* xr) {
+  const float sum0 = q_dot4_tree(h, xr);
+  const float sum1 = q_dot4_tree(h + 4, xr + 4);
+  {
+    #pragma clang fp reassociate(off)
+    return sum0 + sum1;
+  }
+}
+
 // Arguments shared by the matvec family (decode n=1 and verify n<=16).
 struct QMvArgs {
   uint rows;            // total output rows

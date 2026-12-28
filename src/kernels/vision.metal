@@ -186,39 +186,42 @@ kernel void vis_flash_attn(device const float* Q [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 2) Online FlashAttention-2 row max / rescale / exp weights P in S[64, 64]
+    // Each query row qr is shared by paired SIMD lanes (half_c = 0: keys 0..31, half_c = 1: keys 32..63).
     const uint kend = min(64u, a.N - k0);
-    float p_half[32];
+    const uint j_base = half_c * 32;
     if (qi < a.N) {
-      float m_new = m;
-      for (uint j = 0; j < kend; j++) {
-        m_new = max(m_new, S[qr * 64 + j] * a.scale);
+      float s_half[32];
+      float m_local = m;
+      #pragma unroll
+      for (uint j = 0; j < 32; j++) {
+        const uint kj = j_base + j;
+        const float sv = (kj < kend) ? S[qr * 64 + kj] * a.scale : -INFINITY;
+        s_half[j] = sv;
+        m_local = max(m_local, sv);
       }
+      const float m_new = max(m_local, simd_shuffle_xor(m_local, 1));
       const float alpha = (m == -INFINITY) ? 0.0f : metal::exp(m - m_new);
       l *= alpha;
       #pragma unroll
       for (int c = 0; c < 8; c++) o[c] *= alpha;
       m = m_new;
 
-      float row_sum = 0.0f;
-      for (uint j = 0; j < kend; j++) {
-        row_sum += metal::exp(S[qr * 64 + j] * a.scale - m);
-      }
-      l += row_sum;
-
-      const uint j_base = half_c * 32;
+      float half_sum = 0.0f;
       #pragma unroll
       for (uint j = 0; j < 32; j++) {
         const uint kj = j_base + j;
-        p_half[j] = (kj < kend) ? metal::exp(S[qr * 64 + kj] * a.scale - m) : 0.0f;
+        const float p = (kj < kend) ? metal::exp(s_half[j] - m) : 0.0f;
+        half_sum += p;
+        S[qr * 64 + kj] = p;
       }
+      const float row_sum = half_sum + simd_shuffle_xor(half_sum, 1);
+      l += row_sum;
     } else {
       #pragma unroll
-      for (uint j = 0; j < 32; j++) p_half[j] = 0.0f;
+      for (uint j = 0; j < 32; j++) {
+        S[qr * 64 + j_base + j] = 0.0f;
+      }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint j_base = half_c * 32;
-    #pragma unroll
-    for (uint j = 0; j < 32; j++) S[qr * 64 + j_base + j] = p_half[j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 3) PV[64, 64] = P_tile[64, 64] @ V_tile[64, 64] on MPP tensor cores
@@ -234,7 +237,9 @@ kernel void vis_flash_attn(device const float* Q [[buffer(0)]],
       #pragma unroll
       for (int c = 0; c < 8; c++) o[c] += pv4[c];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + 64 < a.N) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
 
   if (qi < a.N) {

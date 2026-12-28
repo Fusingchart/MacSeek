@@ -941,38 +941,17 @@ struct QB_IQ2S {
   static constexpr constant bool HAS_RAW_HDR = true;
   static constexpr constant bool EXACT_DOT_B = false;
   static inline ushort pos(ushort sub, ushort i) { return 32 * sub + i; }
-  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
-    device const float4* p = (device const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
-    threadgroup const float4* p = (threadgroup const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline half4 sh4_lo(uint2 g, ushort s, ushort4 sh) {
-    return as_type<half4>(as_type<ushort4>(g) ^ ((ushort4(s) << sh) & ushort4(0x8000u)));
-  }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) { q_load_x32(xb, sub, xr); }
+  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) { q_load_x32_tg(xb, sub, xr); }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const float d = q_ldh(b);
     const uint sc = b[74 + sub];
     const float db0 = d * (0.5f + float(sc & 0xFu)) * 0.25f;
     const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
-    const uint qs = q_ld32(b + 2 + 4 * sub);
-    const uint sg = q_ld32(b + 34 + 4 * sub);
-    const uint qh = b[66 + sub];
-    const ushort s0 = ushort(sg), s1 = ushort(sg >> 16);
-    const uint4 g0 = q_tbl4(q_iq2s_gridh, (qs & 0xFFu) | ((qh & 3u) << 8));
-    const uint4 g1 = q_tbl4(q_iq2s_gridh, ((qs >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8));
-    const uint4 g2 = q_tbl4(q_iq2s_gridh, ((qs >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8));
-    const uint4 g3 = q_tbl4(q_iq2s_gridh, (qs >> 24) | (((qh >> 6) & 3u) << 8));
-    w[0] = db0 * float4(sh4_lo(g0.xy, s0, ushort4(15, 14, 13, 12)));
-    w[1] = db0 * float4(sh4_lo(g0.zw, s0, ushort4(11, 10,  9,  8)));
-    w[2] = db0 * float4(sh4_lo(g1.xy, s0, ushort4( 7,  6,  5,  4)));
-    w[3] = db0 * float4(sh4_lo(g1.zw, s0, ushort4( 3,  2,  1,  0)));
-    w[4] = db1 * float4(sh4_lo(g2.xy, s1, ushort4(15, 14, 13, 12)));
-    w[5] = db1 * float4(sh4_lo(g2.zw, s1, ushort4(11, 10,  9,  8)));
-    w[6] = db1 * float4(sh4_lo(g3.xy, s1, ushort4( 7,  6,  5,  4)));
-    w[7] = db1 * float4(sh4_lo(g3.zw, s1, ushort4( 3,  2,  1,  0)));
+    half4 h[8];
+    decode_h8(q_ld32(b + 2 + 4 * sub), q_ld32(b + 34 + 4 * sub), b[66 + sub], h);
+    for (int k = 0; k < 4; k++) w[k] = db0 * float4(h[k]);
+    for (int k = 4; k < 8; k++) w[k] = db1 * float4(h[k]);
   }
   struct RawHdr { half d; uint qs, sg; uchar qh, sc; };
   static inline RawHdr load_raw(device const uchar* b, ushort sub) {
@@ -981,26 +960,14 @@ struct QB_IQ2S {
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
     (void)sub;
-    const uint qh = uint(h.qh);
-    const ushort s0 = ushort(h.sg), s1 = ushort(h.sg >> 16);
-    const uint4 g0 = q_tbl4(q_iq2s_gridh, (h.qs & 0xFFu) | ((qh & 3u) << 8));
-    const uint4 g1 = q_tbl4(q_iq2s_gridh, ((h.qs >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8));
-    const uint4 g2 = q_tbl4(q_iq2s_gridh, ((h.qs >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8));
-    const uint4 g3 = q_tbl4(q_iq2s_gridh, (h.qs >> 24) | (((qh >> 6) & 3u) << 8));
-    const float d0 = metal::dot(float4(sh4_lo(g0.xy, s0, ushort4(15, 14, 13, 12))), xr[0]);
-    const float d1 = metal::dot(float4(sh4_lo(g0.zw, s0, ushort4(11, 10,  9,  8))), xr[1]);
-    const float d2 = metal::dot(float4(sh4_lo(g1.xy, s0, ushort4( 7,  6,  5,  4))), xr[2]);
-    const float d3 = metal::dot(float4(sh4_lo(g1.zw, s0, ushort4( 3,  2,  1,  0))), xr[3]);
-    const float d4_ = metal::dot(float4(sh4_lo(g2.xy, s1, ushort4(15, 14, 13, 12))), xr[4]);
-    const float d5 = metal::dot(float4(sh4_lo(g2.zw, s1, ushort4(11, 10,  9,  8))), xr[5]);
-    const float d6 = metal::dot(float4(sh4_lo(g3.xy, s1, ushort4( 7,  6,  5,  4))), xr[6]);
-    const float d7 = metal::dot(float4(sh4_lo(g3.zw, s1, ushort4( 3,  2,  1,  0))), xr[7]);
+    half4 hv[8];
+    decode_h8(h.qs, h.sg, uint(h.qh), hv);
+    const float sum0 = q_dot4_tree(hv, xr);
+    const float sum1 = q_dot4_tree(hv + 4, xr + 4);
     const float sc0 = 0.5f + float(uint(h.sc) & 0xFu), sc1 = 0.5f + float(uint(h.sc) >> 4);
     const float dscale = float(h.d) * 0.25f;
     {
       #pragma clang fp reassociate(off)
-      const float sum0 = (d0 + d1) + (d2 + d3);
-      const float sum1 = (d4_ + d5) + (d6 + d7);
       return dscale * (sc0 * sum0 + sc1 * sum1);
     }
   }
@@ -1013,40 +980,41 @@ struct QB_IQ2S {
     const ushort sb = ushort(b[34 + 4 * ib + gq] >> (4 * hf));
     const uint2 g = ((constant uint2*)q_iq2s_gridh)[2 * idx + hf];
     const float db = q_ldh(b) * (0.5f + float((b[74 + ib] >> (4 * (gq >> 1))) & 0xFu)) * 0.25f;
-    return db * float4(sh4_lo(g, sb, ushort4(15, 14, 13, 12)));
+    return db * float4(q_sign_half4(g, sb, ushort4(15, 14, 13, 12)));
   }
   struct Block { half4 h[8]; float dscale; half sc0, sc1; };
   static inline Block unpack(device const uchar* b, ushort sub) {
-    const uint qs = q_ld32(b + 2 + 4 * sub);
-    const uint sg = q_ld32(b + 34 + 4 * sub);
-    const uint qh = b[66 + sub];
+    Block u;
+    decode_h8(q_ld32(b + 2 + 4 * sub), q_ld32(b + 34 + 4 * sub), b[66 + sub], u.h);
+    const uint sc = b[74 + sub];
+    u.dscale = q_ldh(b) * 0.25f;
+    u.sc0 = half(0.5f + float(sc & 0xFu));
+    u.sc1 = half(0.5f + float(sc >> 4));
+    return u;
+  }
+  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
+    const float sum0 = q_dot4_tree(u.h, xr);
+    const float sum1 = q_dot4_tree(u.h + 4, xr + 4);
+    {
+      #pragma clang fp reassociate(off)
+      return acc + u.dscale * (float(u.sc0) * sum0 + float(u.sc1) * sum1);
+    }
+  }
+ private:
+  static inline void decode_h8(uint qs, uint sg, uint qh, thread half4* out) {
     const ushort s0 = ushort(sg), s1 = ushort(sg >> 16);
     const uint4 g0 = q_tbl4(q_iq2s_gridh, (qs & 0xFFu) | ((qh & 3u) << 8));
     const uint4 g1 = q_tbl4(q_iq2s_gridh, ((qs >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8));
     const uint4 g2 = q_tbl4(q_iq2s_gridh, ((qs >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8));
     const uint4 g3 = q_tbl4(q_iq2s_gridh, (qs >> 24) | (((qh >> 6) & 3u) << 8));
-    const uint sc = b[74 + sub];
-    return {{sh4_lo(g0.xy, s0, ushort4(15, 14, 13, 12)), sh4_lo(g0.zw, s0, ushort4(11, 10, 9, 8)),
-             sh4_lo(g1.xy, s0, ushort4( 7,  6,  5,  4)), sh4_lo(g1.zw, s0, ushort4( 3,  2, 1, 0)),
-             sh4_lo(g2.xy, s1, ushort4(15, 14, 13, 12)), sh4_lo(g2.zw, s1, ushort4(11, 10, 9, 8)),
-             sh4_lo(g3.xy, s1, ushort4( 7,  6,  5,  4)), sh4_lo(g3.zw, s1, ushort4( 3,  2, 1, 0))},
-            q_ldh(b) * 0.25f, half(0.5f + float(sc & 0xFu)), half(0.5f + float(sc >> 4))};
-  }
-  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float d0 = metal::dot(float4(u.h[0]), xr[0]);
-    const float d1 = metal::dot(float4(u.h[1]), xr[1]);
-    const float d2 = metal::dot(float4(u.h[2]), xr[2]);
-    const float d3 = metal::dot(float4(u.h[3]), xr[3]);
-    const float d4_ = metal::dot(float4(u.h[4]), xr[4]);
-    const float d5 = metal::dot(float4(u.h[5]), xr[5]);
-    const float d6 = metal::dot(float4(u.h[6]), xr[6]);
-    const float d7 = metal::dot(float4(u.h[7]), xr[7]);
-    {
-      #pragma clang fp reassociate(off)
-      const float sum0 = (d0 + d1) + (d2 + d3);
-      const float sum1 = (d4_ + d5) + (d6 + d7);
-      return acc + u.dscale * (float(u.sc0) * sum0 + float(u.sc1) * sum1);
-    }
+    out[0] = q_sign_half4(g0.xy, s0, ushort4(15, 14, 13, 12));
+    out[1] = q_sign_half4(g0.zw, s0, ushort4(11, 10,  9,  8));
+    out[2] = q_sign_half4(g1.xy, s0, ushort4( 7,  6,  5,  4));
+    out[3] = q_sign_half4(g1.zw, s0, ushort4( 3,  2,  1,  0));
+    out[4] = q_sign_half4(g2.xy, s1, ushort4(15, 14, 13, 12));
+    out[5] = q_sign_half4(g2.zw, s1, ushort4(11, 10,  9,  8));
+    out[6] = q_sign_half4(g3.xy, s1, ushort4( 7,  6,  5,  4));
+    out[7] = q_sign_half4(g3.zw, s1, ushort4( 3,  2,  1,  0));
   }
 };
 
@@ -1057,31 +1025,15 @@ struct QB_IQ3XXS {
   static constexpr constant bool HAS_RAW_HDR = true;
   static constexpr constant bool EXACT_DOT_B = false;
   static inline ushort pos(ushort sub, ushort i) { return 32 * sub + i; }
-  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
-    device const float4* p = (device const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
-    threadgroup const float4* p = (threadgroup const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) { q_load_x32(xb, sub, xr); }
+  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) { q_load_x32_tg(xb, sub, xr); }
   static inline ushort parity8(uint s7) { return ushort(s7 | ((popcount(s7) & 1u) << 7)); }
-  static inline half4 sh4(uint2 g, ushort s, ushort4 sh) {
-    return as_type<half4>(as_type<ushort4>(g) ^ ((ushort4(s) << sh) & ushort4(0x8000u)));
-  }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const uint q0 = q_ld32(b + 2 + 8 * sub), q1 = q_ld32(b + 6 + 8 * sub), aux = q_ld32(b + 66 + 4 * sub);
     const float db = q_ldh(b) * (0.5f + float(aux >> 28)) * 0.5f;
-    const ushort s0 = parity8(aux & 127u), s1 = parity8((aux >> 7) & 127u);
-    const ushort s2 = parity8((aux >> 14) & 127u), s3 = parity8((aux >> 21) & 127u);
-    w[0] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, q0 & 0xFFu), s0, ushort4(15, 14, 13, 12)));
-    w[1] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, (q0 >> 8) & 0xFFu), s0, ushort4(11, 10, 9, 8)));
-    w[2] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, (q0 >> 16) & 0xFFu), s1, ushort4(15, 14, 13, 12)));
-    w[3] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, q0 >> 24), s1, ushort4(11, 10, 9, 8)));
-    w[4] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, q1 & 0xFFu), s2, ushort4(15, 14, 13, 12)));
-    w[5] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, (q1 >> 8) & 0xFFu), s2, ushort4(11, 10, 9, 8)));
-    w[6] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, (q1 >> 16) & 0xFFu), s3, ushort4(15, 14, 13, 12)));
-    w[7] = db * float4(sh4(q_tbl2(q_iq3xxs_gridh, q1 >> 24), s3, ushort4(11, 10, 9, 8)));
+    half4 h[8];
+    decode_h8(q0, q1, aux, h);
+    for (int k = 0; k < 8; k++) w[k] = db * float4(h[k]);
   }
   struct RawHdr { half d; uint q0, q1, aux; };
   static inline RawHdr load_raw(device const uchar* b, ushort sub) {
@@ -1090,30 +1042,12 @@ struct QB_IQ3XXS {
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
     (void)sub;
-    const uint2 g0 = q_tbl2(q_iq3xxs_gridh, h.q0 & 0xFFu);
-    const uint2 g1 = q_tbl2(q_iq3xxs_gridh, (h.q0 >> 8) & 0xFFu);
-    const uint2 g2 = q_tbl2(q_iq3xxs_gridh, (h.q0 >> 16) & 0xFFu);
-    const uint2 g3 = q_tbl2(q_iq3xxs_gridh, h.q0 >> 24);
-    const uint2 g4 = q_tbl2(q_iq3xxs_gridh, h.q1 & 0xFFu);
-    const uint2 g5 = q_tbl2(q_iq3xxs_gridh, (h.q1 >> 8) & 0xFFu);
-    const uint2 g6 = q_tbl2(q_iq3xxs_gridh, (h.q1 >> 16) & 0xFFu);
-    const uint2 g7 = q_tbl2(q_iq3xxs_gridh, h.q1 >> 24);
-    const ushort s0 = parity8(h.aux & 127u);
-    const float d0 = metal::dot(float4(sh4(g0, s0, ushort4(15, 14, 13, 12))), xr[0]);
-    const float d1 = metal::dot(float4(sh4(g1, s0, ushort4(11, 10,  9,  8))), xr[1]);
-    const ushort s1 = parity8((h.aux >> 7) & 127u);
-    const float d2 = metal::dot(float4(sh4(g2, s1, ushort4(15, 14, 13, 12))), xr[2]);
-    const float d3 = metal::dot(float4(sh4(g3, s1, ushort4(11, 10,  9,  8))), xr[3]);
-    const ushort s2 = parity8((h.aux >> 14) & 127u);
-    const float d4_ = metal::dot(float4(sh4(g4, s2, ushort4(15, 14, 13, 12))), xr[4]);
-    const float d5 = metal::dot(float4(sh4(g5, s2, ushort4(11, 10,  9,  8))), xr[5]);
-    const ushort s3 = parity8((h.aux >> 21) & 127u);
-    const float d6 = metal::dot(float4(sh4(g6, s3, ushort4(15, 14, 13, 12))), xr[6]);
-    const float d7 = metal::dot(float4(sh4(g7, s3, ushort4(11, 10,  9,  8))), xr[7]);
+    half4 hv[8];
+    decode_h8(h.q0, h.q1, h.aux, hv);
+    const float sum = q_dot8_tree(hv, xr);
     const float db = float(h.d) * (0.5f + float(h.aux >> 28)) * 0.5f;
     {
       #pragma clang fp reassociate(off)
-      const float sum = ((d0 + d1) + (d2 + d3)) + ((d4_ + d5) + (d6 + d7));
       return db * sum;
     }
   }
@@ -1125,12 +1059,26 @@ struct QB_IQ3XXS {
     const uint aux = q_ld32(b + 66 + 4 * ib);
     const uint gidx = b[2 + 8 * ib + 2 * l + hf];
     const ushort s8 = parity8((aux >> (7 * l)) & 127u);
-    const half4 hv = sh4(q_tbl2(q_iq3xxs_gridh, gidx), ushort(s8 >> (4 * hf)), ushort4(15, 14, 13, 12));
+    const half4 hv = q_sign_half4(q_tbl2(q_iq3xxs_gridh, gidx), ushort(s8 >> (4 * hf)), ushort4(15, 14, 13, 12));
     return (q_ldh(b) * (0.5f + float(aux >> 28)) * 0.5f) * float4(hv);
   }
   struct Block { half4 h[8]; float db; };
   static inline Block unpack(device const uchar* b, ushort sub) {
     const uint q0 = q_ld32(b + 2 + 8 * sub), q1 = q_ld32(b + 6 + 8 * sub), aux = q_ld32(b + 66 + 4 * sub);
+    Block u;
+    decode_h8(q0, q1, aux, u.h);
+    u.db = q_ldh(b) * (0.5f + float(aux >> 28)) * 0.5f;
+    return u;
+  }
+  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
+    const float sum = q_dot8_tree(u.h, xr);
+    {
+      #pragma clang fp reassociate(off)
+      return acc + u.db * sum;
+    }
+  }
+ private:
+  static inline void decode_h8(uint q0, uint q1, uint aux, thread half4* out) {
     const uint2 g0 = q_tbl2(q_iq3xxs_gridh, q0 & 0xFFu);
     const uint2 g1 = q_tbl2(q_iq3xxs_gridh, (q0 >> 8) & 0xFFu);
     const uint2 g2 = q_tbl2(q_iq3xxs_gridh, (q0 >> 16) & 0xFFu);
@@ -1141,26 +1089,14 @@ struct QB_IQ3XXS {
     const uint2 g7 = q_tbl2(q_iq3xxs_gridh, q1 >> 24);
     const ushort s0 = parity8(aux & 127u), s1 = parity8((aux >> 7) & 127u);
     const ushort s2 = parity8((aux >> 14) & 127u), s3 = parity8((aux >> 21) & 127u);
-    return {{sh4(g0, s0, ushort4(15, 14, 13, 12)), sh4(g1, s0, ushort4(11, 10, 9, 8)),
-             sh4(g2, s1, ushort4(15, 14, 13, 12)), sh4(g3, s1, ushort4(11, 10, 9, 8)),
-             sh4(g4, s2, ushort4(15, 14, 13, 12)), sh4(g5, s2, ushort4(11, 10, 9, 8)),
-             sh4(g6, s3, ushort4(15, 14, 13, 12)), sh4(g7, s3, ushort4(11, 10, 9, 8))},
-            q_ldh(b) * (0.5f + float(aux >> 28)) * 0.5f};
-  }
-  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float d0 = metal::dot(float4(u.h[0]), xr[0]);
-    const float d1 = metal::dot(float4(u.h[1]), xr[1]);
-    const float d2 = metal::dot(float4(u.h[2]), xr[2]);
-    const float d3 = metal::dot(float4(u.h[3]), xr[3]);
-    const float d4_ = metal::dot(float4(u.h[4]), xr[4]);
-    const float d5 = metal::dot(float4(u.h[5]), xr[5]);
-    const float d6 = metal::dot(float4(u.h[6]), xr[6]);
-    const float d7 = metal::dot(float4(u.h[7]), xr[7]);
-    {
-      #pragma clang fp reassociate(off)
-      const float sum = ((d0 + d1) + (d2 + d3)) + ((d4_ + d5) + (d6 + d7));
-      return acc + u.db * sum;
-    }
+    out[0] = q_sign_half4(g0, s0, ushort4(15, 14, 13, 12));
+    out[1] = q_sign_half4(g1, s0, ushort4(11, 10,  9,  8));
+    out[2] = q_sign_half4(g2, s1, ushort4(15, 14, 13, 12));
+    out[3] = q_sign_half4(g3, s1, ushort4(11, 10,  9,  8));
+    out[4] = q_sign_half4(g4, s2, ushort4(15, 14, 13, 12));
+    out[5] = q_sign_half4(g5, s2, ushort4(11, 10,  9,  8));
+    out[6] = q_sign_half4(g6, s3, ushort4(15, 14, 13, 12));
+    out[7] = q_sign_half4(g7, s3, ushort4(11, 10,  9,  8));
   }
 };
 
@@ -1171,31 +1107,14 @@ struct QB_IQ3S {
   static constexpr constant bool HAS_RAW_HDR = true;
   static constexpr constant bool EXACT_DOT_B = false;
   static inline ushort pos(ushort sub, ushort i) { return 32 * sub + i; }
-  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
-    device const float4* p = (device const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
-    threadgroup const float4* p = (threadgroup const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline half4 sh4_lo(uint2 g, ushort s, ushort4 sh) {
-    return as_type<half4>(as_type<ushort4>(g) ^ ((ushort4(s) << sh) & ushort4(0x8000u)));
-  }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) { q_load_x32(xb, sub, xr); }
+  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) { q_load_x32_tg(xb, sub, xr); }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
-    const uint q0 = q_ld32(b + 2 + 8 * sub), q1 = q_ld32(b + 6 + 8 * sub);
-    const uint qh = b[66 + sub], sg = q_ld32(b + 74 + 4 * sub);
     const uint sc4 = (uint(b[106 + (sub >> 1)]) >> (4 * (sub & 1))) & 0xFu;
     const float db = q_ldh(b) * float(1u + 2u * sc4) * 0.25f;
-    const ushort s0 = ushort(sg), s1 = ushort(sg >> 16);
-    w[0] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, (q0 & 0xFFu) | ((qh & 1u) << 8)), s0, ushort4(15, 14, 13, 12)));
-    w[1] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, ((q0 >> 8) & 0xFFu) | (((qh >> 1) & 1u) << 8)), s0, ushort4(11, 10, 9, 8)));
-    w[2] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, ((q0 >> 16) & 0xFFu) | (((qh >> 2) & 1u) << 8)), s0, ushort4(7, 6, 5, 4)));
-    w[3] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, (q0 >> 24) | (((qh >> 3) & 1u) << 8)), s0, ushort4(3, 2, 1, 0)));
-    w[4] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, (q1 & 0xFFu) | (((qh >> 4) & 1u) << 8)), s1, ushort4(15, 14, 13, 12)));
-    w[5] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, ((q1 >> 8) & 0xFFu) | (((qh >> 5) & 1u) << 8)), s1, ushort4(11, 10, 9, 8)));
-    w[6] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, ((q1 >> 16) & 0xFFu) | (((qh >> 6) & 1u) << 8)), s1, ushort4(7, 6, 5, 4)));
-    w[7] = db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, (q1 >> 24) | (((qh >> 7) & 1u) << 8)), s1, ushort4(3, 2, 1, 0)));
+    half4 h[8];
+    decode_h8(q_ld32(b + 2 + 8 * sub), q_ld32(b + 6 + 8 * sub), b[66 + sub], q_ld32(b + 74 + 4 * sub), h);
+    for (int k = 0; k < 8; k++) w[k] = db * float4(h[k]);
   }
   struct RawHdr { half d; uint q0, q1, sg; uchar qh, sc; };
   static inline RawHdr load_raw(device const uchar* b, ushort sub) {
@@ -1203,29 +1122,13 @@ struct QB_IQ3S {
                   q_ld32(b + 74 + 4 * sub), b[66 + sub], b[106 + (sub >> 1)]};
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
-    const uint qh = uint(h.qh);
-    const ushort s0 = ushort(h.sg), s1 = ushort(h.sg >> 16);
-    const uint2 g0 = q_tbl2(q_iq3s_gridh, (h.q0 & 0xFFu) | ((qh & 1u) << 8));
-    const uint2 g1 = q_tbl2(q_iq3s_gridh, ((h.q0 >> 8) & 0xFFu) | (((qh >> 1) & 1u) << 8));
-    const uint2 g2 = q_tbl2(q_iq3s_gridh, ((h.q0 >> 16) & 0xFFu) | (((qh >> 2) & 1u) << 8));
-    const uint2 g3 = q_tbl2(q_iq3s_gridh, (h.q0 >> 24) | (((qh >> 3) & 1u) << 8));
-    const uint2 g4 = q_tbl2(q_iq3s_gridh, (h.q1 & 0xFFu) | (((qh >> 4) & 1u) << 8));
-    const uint2 g5 = q_tbl2(q_iq3s_gridh, ((h.q1 >> 8) & 0xFFu) | (((qh >> 5) & 1u) << 8));
-    const uint2 g6 = q_tbl2(q_iq3s_gridh, ((h.q1 >> 16) & 0xFFu) | (((qh >> 6) & 1u) << 8));
-    const uint2 g7 = q_tbl2(q_iq3s_gridh, (h.q1 >> 24) | (((qh >> 7) & 1u) << 8));
-    const float d0 = metal::dot(float4(sh4_lo(g0, s0, ushort4(15, 14, 13, 12))), xr[0]);
-    const float d1 = metal::dot(float4(sh4_lo(g1, s0, ushort4(11, 10,  9,  8))), xr[1]);
-    const float d2 = metal::dot(float4(sh4_lo(g2, s0, ushort4( 7,  6,  5,  4))), xr[2]);
-    const float d3 = metal::dot(float4(sh4_lo(g3, s0, ushort4( 3,  2,  1,  0))), xr[3]);
-    const float d4_ = metal::dot(float4(sh4_lo(g4, s1, ushort4(15, 14, 13, 12))), xr[4]);
-    const float d5 = metal::dot(float4(sh4_lo(g5, s1, ushort4(11, 10,  9,  8))), xr[5]);
-    const float d6 = metal::dot(float4(sh4_lo(g6, s1, ushort4( 7,  6,  5,  4))), xr[6]);
-    const float d7 = metal::dot(float4(sh4_lo(g7, s1, ushort4( 3,  2,  1,  0))), xr[7]);
+    half4 hv[8];
+    decode_h8(h.q0, h.q1, uint(h.qh), h.sg, hv);
+    const float sum = q_dot8_tree(hv, xr);
     const uint sc4 = (uint(h.sc) >> (4 * (sub & 1))) & 0xFu;
     const float db = float(h.d) * float(1u + 2u * sc4) * 0.25f;
     {
       #pragma clang fp reassociate(off)
-      const float sum = ((d0 + d1) + (d2 + d3)) + ((d4_ + d5) + (d6 + d7));
       return db * sum;
     }
   }
@@ -1238,13 +1141,25 @@ struct QB_IQ3S {
     const ushort sb = ushort((uint(b[74 + 4 * ib + (q4 >> 1)]) >> (4 * (q4 & 1))) & 15u);
     const uint sc4 = (uint(b[106 + (ib >> 1)]) >> (4 * (ib & 1))) & 0xFu;
     const float db = q_ldh(b) * float(1u + 2u * sc4) * 0.25f;
-    return db * float4(sh4_lo(q_tbl2(q_iq3s_gridh, idx), sb, ushort4(15, 14, 13, 12)));
+    return db * float4(q_sign_half4(q_tbl2(q_iq3s_gridh, idx), sb, ushort4(15, 14, 13, 12)));
   }
   struct Block { half4 h[8]; float db; };
   static inline Block unpack(device const uchar* b, ushort sub) {
-    const uint q0 = q_ld32(b + 2 + 8 * sub), q1 = q_ld32(b + 6 + 8 * sub);
-    const uint qh = b[66 + sub], sg = q_ld32(b + 74 + 4 * sub);
     const uint sc4 = (uint(b[106 + (sub >> 1)]) >> (4 * (sub & 1))) & 0xFu;
+    Block u;
+    decode_h8(q_ld32(b + 2 + 8 * sub), q_ld32(b + 6 + 8 * sub), b[66 + sub], q_ld32(b + 74 + 4 * sub), u.h);
+    u.db = q_ldh(b) * float(1u + 2u * sc4) * 0.25f;
+    return u;
+  }
+  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
+    const float sum = q_dot8_tree(u.h, xr);
+    {
+      #pragma clang fp reassociate(off)
+      return acc + u.db * sum;
+    }
+  }
+ private:
+  static inline void decode_h8(uint q0, uint q1, uint qh, uint sg, thread half4* out) {
     const ushort s0 = ushort(sg), s1 = ushort(sg >> 16);
     const uint2 g0 = q_tbl2(q_iq3s_gridh, (q0 & 0xFFu) | ((qh & 1u) << 8));
     const uint2 g1 = q_tbl2(q_iq3s_gridh, ((q0 >> 8) & 0xFFu) | (((qh >> 1) & 1u) << 8));
@@ -1254,26 +1169,14 @@ struct QB_IQ3S {
     const uint2 g5 = q_tbl2(q_iq3s_gridh, ((q1 >> 8) & 0xFFu) | (((qh >> 5) & 1u) << 8));
     const uint2 g6 = q_tbl2(q_iq3s_gridh, ((q1 >> 16) & 0xFFu) | (((qh >> 6) & 1u) << 8));
     const uint2 g7 = q_tbl2(q_iq3s_gridh, (q1 >> 24) | (((qh >> 7) & 1u) << 8));
-    return {{sh4_lo(g0, s0, ushort4(15, 14, 13, 12)), sh4_lo(g1, s0, ushort4(11, 10, 9, 8)),
-             sh4_lo(g2, s0, ushort4( 7,  6,  5,  4)), sh4_lo(g3, s0, ushort4( 3,  2, 1, 0)),
-             sh4_lo(g4, s1, ushort4(15, 14, 13, 12)), sh4_lo(g5, s1, ushort4(11, 10, 9, 8)),
-             sh4_lo(g6, s1, ushort4( 7,  6,  5,  4)), sh4_lo(g7, s1, ushort4( 3,  2, 1, 0))},
-            q_ldh(b) * float(1u + 2u * sc4) * 0.25f};
-  }
-  static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float d0 = metal::dot(float4(u.h[0]), xr[0]);
-    const float d1 = metal::dot(float4(u.h[1]), xr[1]);
-    const float d2 = metal::dot(float4(u.h[2]), xr[2]);
-    const float d3 = metal::dot(float4(u.h[3]), xr[3]);
-    const float d4_ = metal::dot(float4(u.h[4]), xr[4]);
-    const float d5 = metal::dot(float4(u.h[5]), xr[5]);
-    const float d6 = metal::dot(float4(u.h[6]), xr[6]);
-    const float d7 = metal::dot(float4(u.h[7]), xr[7]);
-    {
-      #pragma clang fp reassociate(off)
-      const float sum = ((d0 + d1) + (d2 + d3)) + ((d4_ + d5) + (d6 + d7));
-      return acc + u.db * sum;
-    }
+    out[0] = q_sign_half4(g0, s0, ushort4(15, 14, 13, 12));
+    out[1] = q_sign_half4(g1, s0, ushort4(11, 10,  9,  8));
+    out[2] = q_sign_half4(g2, s0, ushort4( 7,  6,  5,  4));
+    out[3] = q_sign_half4(g3, s0, ushort4( 3,  2,  1,  0));
+    out[4] = q_sign_half4(g4, s1, ushort4(15, 14, 13, 12));
+    out[5] = q_sign_half4(g5, s1, ushort4(11, 10,  9,  8));
+    out[6] = q_sign_half4(g6, s1, ushort4( 7,  6,  5,  4));
+    out[7] = q_sign_half4(g7, s1, ushort4( 3,  2,  1,  0));
   }
 };
 
@@ -1284,14 +1187,8 @@ struct QB_Q1_0 {
   static constexpr constant bool HAS_RAW_HDR = true;
   static constexpr constant bool EXACT_DOT_B = true;
   static inline ushort pos(ushort sub, ushort i) { return 32 * sub + i; }
-  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
-    device const float4* p = (device const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
-  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
-    threadgroup const float4* p = (threadgroup const float4*)(xb + 32 * sub);
-    for (int k = 0; k < 8; k++) xr[k] = p[k];
-  }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) { q_load_x32(xb, sub, xr); }
+  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) { q_load_x32_tg(xb, sub, xr); }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const float d = q_ldh(b);
     const uint qs = q_ld32(b + 2 + 4 * sub);
