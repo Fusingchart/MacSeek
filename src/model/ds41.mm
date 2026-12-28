@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <type_traits>
 #include <unistd.h>
 
 #include "core/env.hpp"
@@ -2576,62 +2578,339 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 }
 
 // ---------------------------------------------------------------- snapshot ----
-static constexpr uint64_t kMagic = 0x3134534b5345534dull;  // "MSESKS41"
+namespace {
 
-bool Model::save_state(const std::string& path) const {
-  std::ofstream f(path, std::ios::binary);
-  if (!f) return false;
-  auto spans = attn::persistent_state(p_->ast, pos_);
-  uint64_t hdr[3] = {kMagic, (uint64_t)pos_, spans.size()};
-  f.write((const char*)hdr, sizeof hdr);
-  EngramHasher::State hs = hasher_->state();
-  f.write((const char*)&hs, sizeof hs);
-  for (auto& s : spans) { uint64_t b = s.bytes; f.write((const char*)&b, 8); f.write((const char*)s.buf.cpu(), s.bytes); }
-  return (bool)f;
-}
-
-bool Model::load_state(const std::string& path) {
-  p_->pre.clear();
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  uint64_t hdr[3];
-  f.read((char*)hdr, sizeof hdr);
-  if (hdr[0] != kMagic) return false;
-  EngramHasher::State hs;
-  f.read((char*)&hs, sizeof hs);
-  auto spans = attn::persistent_state(p_->ast, (int)hdr[1]);
-  if (spans.size() != hdr[2]) return false;
-  attn::reset(p_->ast);
-  for (auto& s : spans) {
-    uint64_t b; f.read((char*)&b, 8);
-    if (b != s.bytes) return false;
-    f.read((char*)s.buf.cpu(), b);
+struct Fnv1a64 {
+  uint64_t h = 14695981039346656037ull;
+  void update(const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
   }
-  hasher_->set_state(hs);
-  pos_ = (int)hdr[1];
+  template <typename T>
+  void update_val(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&v, sizeof(T));
+  }
+  void update_f32(float v) {
+    const float norm = (v == 0.f) ? 0.f : v;
+    uint32_t bits = 0;
+    memcpy(&bits, &norm, sizeof(bits));
+    update_val(bits);
+  }
+  void update_vec(const std::vector<int>& v) {
+    const uint64_t n = v.size();
+    update_val(n);
+    for (int x : v) {
+      const int32_t x32 = x;
+      update_val(x32);
+    }
+  }
+};
+
+bool write_exact(std::ofstream& f, const void* src, size_t n) {
+  const auto* p = (const char*)src;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.write(p, chunk);
+    if (!f) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+bool read_exact(std::ifstream& f, void* dst, size_t n) {
+  auto* p = (char*)dst;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.read(p, chunk);
+    if (!f || f.gcount() != chunk) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+}  // namespace
+
+uint64_t state_config_fingerprint(const Config& cfg) {
+  Fnv1a64 h;
+  // Config fields (src/model/config.hpp:L11-L27)
+  h.update_val<int32_t>(cfg.n_layers);
+  h.update_val<int32_t>(cfg.dim);
+  h.update_val<int32_t>(cfg.vocab);
+  h.update_val<int32_t>(cfg.n_heads);
+  h.update_val<int32_t>(cfg.head_dim);
+  h.update_val<int32_t>(cfg.rope_dim);
+  h.update_val<int32_t>(cfg.q_lora);
+  h.update_val<int32_t>(cfg.o_groups);
+  h.update_val<int32_t>(cfg.o_lora);
+  h.update_val<int32_t>(cfg.window);
+  h.update_val<int32_t>(cfg.n_experts);
+  h.update_val<int32_t>(cfg.n_active);
+  h.update_val<int32_t>(cfg.inter);
+  h.update_f32(cfg.route_scale);
+  h.update_f32(cfg.swiglu_limit);
+  h.update_val<int32_t>(cfg.hc);
+  h.update_val<int32_t>(cfg.sinkhorn_iters);
+  h.update_f32(cfg.hc_eps);
+  h.update_f32(cfg.norm_eps);
+  h.update_val<int32_t>(cfg.idx_heads);
+  h.update_val<int32_t>(cfg.idx_dim);
+  h.update_val<int32_t>(cfg.idx_topk);
+  h.update_val<int32_t>(cfg.cand_source);
+  h.update_val<int32_t>(cfg.cand_topk_blocks);
+  h.update_val<int32_t>(cfg.cand_block);
+  h.update_f32(cfg.rope_theta);
+  h.update_f32(cfg.compress_rope_theta);
+  h.update_f32(cfg.rope_factor);
+  h.update_val<int32_t>(cfg.original_ctx);
+  h.update_f32(cfg.beta_fast);
+  h.update_f32(cfg.beta_slow);
+  h.update_vec(cfg.compress_ratio);
+  h.update_vec(cfg.kv_sources);
+  h.update_vec(cfg.index_sources);
+  h.update_vec(cfg.engram_layers);
+  h.update_vec(cfg.dspark_targets);
+  h.update_val<int32_t>(cfg.engram_heads);
+  h.update_val<int32_t>(cfg.engram_head_dim);
+  h.update_val<int32_t>(cfg.engram_max_ngram);
+  // Attention layout constants (src/kernels/attn.hpp:L12-L14)
+  h.update_val<int32_t>(attn::kLayers);
+  h.update_val<int32_t>(attn::kD);
+  h.update_val<int32_t>(attn::kRD);
+  h.update_val<int32_t>(attn::kH);
+  h.update_val<int32_t>(attn::kWin);
+  h.update_val<int32_t>(attn::kIH);
+  h.update_val<int32_t>(attn::kID);
+  h.update_val<int32_t>(attn::kTopk);
+  h.update_val<int32_t>(attn::kCandBlocks);
+  h.update_val<int32_t>(attn::kCandBS);
+  h.update_val<int32_t>(attn::kRowPad);
+  return h.h;
+}
+
+void pack_hasher_state(const EngramHasher::State& hs, uint8_t out[kHasherStateBytes]) {
+  static_assert(sizeof(hs.hist) == 12 && sizeof(hs.pos) == 8 && kHasherStateBytes == 20);
+  memcpy(out + 0, &hs.hist[0], 4);
+  memcpy(out + 4, &hs.hist[1], 4);
+  memcpy(out + 8, &hs.hist[2], 4);
+  memcpy(out + 12, &hs.pos, 8);
+}
+
+EngramHasher::State unpack_hasher_state(const uint8_t in[kHasherStateBytes]) {
+  EngramHasher::State hs{};
+  memcpy(&hs.hist[0], in + 0, 4);
+  memcpy(&hs.hist[1], in + 4, 4);
+  memcpy(&hs.hist[2], in + 8, 4);
+  memcpy(&hs.pos, in + 12, 8);
+  return hs;
+}
+
+bool save_state_file(const std::string& path, const Config& cfg, const attn::State& ast,
+                     const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return false;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return false;
+
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  if (!f) return false;
+
+  const uint64_t hdr[5] = {
+      kStateMagic,
+      kStateVersion,
+      state_config_fingerprint(cfg),
+      (uint64_t)pos,
+      (uint64_t)spans.size(),
+  };
+  if (!write_exact(f, hdr, sizeof(hdr))) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  if (!write_exact(f, hs_buf, sizeof(hs_buf))) return false;
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (const auto& s : spans) {
+    const uint64_t b = (uint64_t)s.bytes;
+    if (!write_exact(f, &b, sizeof(b))) return false;
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      const void* ptr = s.buf.cpu();
+      if (!ptr) return false;
+      if (!write_exact(f, ptr, s.bytes)) return false;
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  const uint64_t payload_cksum = cksum.h;
+  if (!write_exact(f, &payload_cksum, sizeof(payload_cksum))) return false;
   return (bool)f;
 }
 
-std::shared_ptr<MemState> Model::snapshot() const {
+bool load_state_file(const std::string& path, const Config& cfg, attn::State& ast,
+                     EngramHasher::State& hs, int& pos,
+                     const std::function<void()>& before_mutate,
+                     const std::function<void()>& on_mid_load_error) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return false;
+  const std::streampos end_pos = f.tellg();
+  if (end_pos < 0) return false;
+  const uint64_t file_size = (uint64_t)end_pos;
+  f.seekg(0, std::ios::beg);
+  if (!f) return false;
+
+  uint64_t hdr[5] = {};
+  if (!read_exact(f, hdr, sizeof(hdr))) return false;
+  if (hdr[0] != kStateMagic || hdr[1] != kStateVersion) return false;
+  if (hdr[2] != state_config_fingerprint(cfg)) return false;
+
+  const int max_pos = ast.opt.max_pos;
+  if (max_pos < 0 || hdr[3] > (uint64_t)max_pos) return false;
+  const int loaded_pos = (int)hdr[3];
+
+  auto spans = attn::persistent_state(ast, loaded_pos);
+  if (spans.empty() || hdr[4] != (uint64_t)spans.size()) return false;
+
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  uint64_t expected_size = sizeof(hdr) + kHasherStateBytes + sizeof(uint64_t);
+  for (const auto& s : spans) {
+    if (expected_size > kMaxU64 - sizeof(uint64_t)) return false;
+    expected_size += sizeof(uint64_t);
+    if (expected_size > kMaxU64 - (uint64_t)s.bytes) return false;
+    expected_size += (uint64_t)s.bytes;
+  }
+  if (file_size != expected_size) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  if (!read_exact(f, hs_buf, sizeof(hs_buf))) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state(hs_buf);
+  if (loaded_hs.pos != (int64_t)loaded_pos) return false;
+
+  // All header/size/hasher pre-checks passed; commit point for mutating live state.
+  auto fail_mid_load = [&]() -> bool {
+    if (on_mid_load_error) {
+      on_mid_load_error();
+    } else {
+      attn::reset(ast);
+      hs = EngramHasher::State{};
+      pos = 0;
+    }
+    return false;
+  };
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (auto& s : spans) {
+    uint64_t b = 0;
+    if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return fail_mid_load();
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      void* ptr = s.buf.cpu();
+      if (!ptr || !read_exact(f, ptr, s.bytes)) return fail_mid_load();
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  uint64_t stored_cksum = 0;
+  if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.h) {
+    return fail_mid_load();
+  }
+
+  hs = loaded_hs;
+  pos = loaded_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return nullptr;
+
   auto st = std::make_shared<MemState>();
-  st->pos = pos_;
-  EngramHasher::State hs = hasher_->state();
-  st->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
-  for (auto& sp : attn::persistent_state(p_->ast, pos_)) st->spans.emplace_back((const char*)sp.buf.cpu(), (const char*)sp.buf.cpu() + sp.bytes);
+  st->pos = pos;
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  st->hasher.assign((const char*)hs_buf, (const char*)hs_buf + kHasherStateBytes);
+  st->spans.reserve(spans.size());
+  for (const auto& sp : spans) {
+    if (sp.bytes > 0) {
+      const char* ptr = (const char*)sp.buf.cpu();
+      if (!ptr) return nullptr;
+      st->spans.emplace_back(ptr, ptr + sp.bytes);
+    } else {
+      st->spans.emplace_back();
+    }
+  }
   return st;
 }
 
-bool Model::restore(const MemState& st) {
-  p_->pre.clear();
-  auto spans = attn::persistent_state(p_->ast, st.pos);
-  if (spans.size() != st.spans.size() || st.hasher.size() != sizeof(EngramHasher::State)) return false;
-  for (size_t i = 0; i < spans.size(); i++) if (spans[i].bytes != st.spans[i].size()) return false;
-  attn::reset(p_->ast);
-  for (size_t i = 0; i < spans.size(); i++) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
-  EngramHasher::State hs;
-  memcpy(&hs, st.hasher.data(), sizeof hs);
+bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
+                   const std::function<void()>& before_mutate) {
+  if (st.pos < 0 || st.pos > ast.opt.max_pos) return false;
+  if (st.hasher.size() != kHasherStateBytes) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state((const uint8_t*)st.hasher.data());
+  if (loaded_hs.pos != (int64_t)st.pos) return false;
+
+  auto spans = attn::persistent_state(ast, st.pos);
+  if (spans.empty() || spans.size() != st.spans.size()) return false;
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes != st.spans[i].size()) return false;
+    if (spans[i].bytes > 0 && !spans[i].buf.cpu()) return false;
+  }
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
+  }
+  hs = loaded_hs;
+  pos = st.pos;
+  return true;
+}
+
+bool Model::save_state(const std::string& path) const {
+  return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::load_state(const std::string& path) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!load_state_file(
+          path, cfg_, p_->ast, hs, new_pos,
+          [&]() { p_->pre.clear(); },
+          [&]() { reset(); })) {
+    return false;
+  }
   hasher_->set_state(hs);
-  pos_ = st.pos;
+  pos_ = new_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> Model::snapshot() const {
+  return snapshot_state(p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::restore(const MemState& st) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!restore_state(st, p_->ast, hs, new_pos, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
+  hasher_->set_state(hs);
+  pos_ = new_pos;
   return true;
 }
 
