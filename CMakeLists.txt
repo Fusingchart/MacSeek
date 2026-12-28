@@ -16,19 +16,42 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -mcpu=native -DNDEBUG")
 set(CMAKE_OBJCXX_FLAGS_RELEASE "-O3 -mcpu=native -DNDEBUG")
 set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -fobjc-arc")
 
-# ---- Metal kernels: no offline Metal toolchain needed: all src/kernels/*.metal are bundled (local
-# #include "x.h" inlined once) into build/macseek.metal, compile-checked at build time by `metalc` (newLibraryWithSource,
-# Metal 4), and compiled at runtime by Device (cached per process; MTLBinaryArchive later). ----
+# ---- Metal kernels: bundle src/kernels/*.metal into build/macseek.metal, compile-check with `metalc`
+# (newLibraryWithSource, Metal 4), and precompile build/macseek.metallib when `xcrun metal` + `xcrun metallib`
+# are available (falling back cleanly to build/macseek.metal when offline Metal CLI tools are absent). ----
 add_executable(metalc ${CMAKE_SOURCE_DIR}/tools/metalc/metalc.mm)
 target_compile_options(metalc PRIVATE -fobjc-arc)
 target_link_libraries(metalc PRIVATE "-framework Metal" "-framework Foundation")
 file(GLOB METAL_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/kernels/*.metal)
 file(GLOB METAL_HDRS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/kernels/*.h)
-set(METALLIB ${CMAKE_BINARY_DIR}/macseek.metal)
-add_custom_command(OUTPUT ${METALLIB}
-  COMMAND metalc ${METALLIB} ${METAL_SRCS}
-  DEPENDS metalc ${METAL_SRCS} ${METAL_HDRS} VERBATIM)
-add_custom_target(metallib ALL DEPENDS ${METALLIB})
+set(METALLIB_SRC ${CMAKE_BINARY_DIR}/macseek.metal)
+set(METALLIB_BIN ${CMAKE_BINARY_DIR}/macseek.metallib)
+find_program(XCRUN_EXECUTABLE xcrun)
+set(HAVE_OFFLINE_METAL FALSE)
+if(XCRUN_EXECUTABLE)
+  execute_process(COMMAND ${XCRUN_EXECUTABLE} -sdk macosx -f metal
+                  RESULT_VARIABLE _metal_rc OUTPUT_QUIET ERROR_QUIET)
+  execute_process(COMMAND ${XCRUN_EXECUTABLE} -sdk macosx -f metallib
+                  RESULT_VARIABLE _metallib_rc OUTPUT_QUIET ERROR_QUIET)
+  if(_metal_rc EQUAL 0 AND _metallib_rc EQUAL 0)
+    set(HAVE_OFFLINE_METAL TRUE)
+  endif()
+endif()
+if(HAVE_OFFLINE_METAL)
+  message(STATUS "MacSeek: offline Metal CLI found; precompiling ${METALLIB_BIN} (fallback: ${METALLIB_SRC})")
+  set(METALLIB ${METALLIB_BIN})
+  add_custom_command(OUTPUT ${METALLIB_SRC} ${METALLIB_BIN}
+    COMMAND metalc --metallib ${METALLIB_BIN} ${METALLIB_SRC} ${METAL_SRCS}
+    DEPENDS metalc ${METAL_SRCS} ${METAL_HDRS} VERBATIM)
+  add_custom_target(metallib ALL DEPENDS ${METALLIB_SRC} ${METALLIB_BIN})
+else()
+  message(STATUS "MacSeek: offline Metal CLI unavailable; using bundled source ${METALLIB_SRC}")
+  set(METALLIB ${METALLIB_SRC})
+  add_custom_command(OUTPUT ${METALLIB_SRC}
+    COMMAND metalc ${METALLIB_SRC} ${METAL_SRCS}
+    DEPENDS metalc ${METAL_SRCS} ${METAL_HDRS} VERBATIM)
+  add_custom_target(metallib ALL DEPENDS ${METALLIB_SRC})
+endif()
 
 # ---- engine library: every module dir under src/ except app ----
 file(GLOB_RECURSE LIB_SRCS CONFIGURE_DEPENDS
@@ -40,7 +63,9 @@ file(GLOB_RECURSE LIB_SRCS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/server/*.cpp)
 add_library(macseek_lib STATIC ${LIB_SRCS})
 target_include_directories(macseek_lib PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(macseek_lib PUBLIC MACSEEK_METALLIB="${METALLIB}")
+target_compile_definitions(macseek_lib PUBLIC
+  MACSEEK_METALLIB="${METALLIB}"
+  MACSEEK_METAL_SOURCE="${METALLIB_SRC}")
 target_link_libraries(macseek_lib PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics")
 add_dependencies(macseek_lib metallib)
 

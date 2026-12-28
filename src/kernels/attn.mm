@@ -90,8 +90,8 @@ void make_rope_table(float* dst, int max_pos, bool yarn) {
 void init(State& s, const Options& o) {
   auto& d = Device::get();
   s.opt = o;
-  s.rope_plain = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_plain");
-  s.rope_yarn = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_yarn");
+  s.rope_plain = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_plain", false);
+  s.rope_yarn = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_yarn", false);
   make_rope_table((float*)s.rope_plain.cpu(), o.max_pos, false);
   make_rope_table((float*)s.rope_yarn.cpu(), o.max_pos, true);
   for (int L = 0; L < kLayers; L++) s.win[L] = d.alloc((size_t)kWin * kD * 2, "attn.win");
