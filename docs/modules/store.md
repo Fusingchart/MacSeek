@@ -156,13 +156,15 @@ scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the
 (`ExpertLayout::coalesced_working_set_bytes()`). `recommend_arena_bytes(planned_other, headroom = 8 GiB, cap)` remains
 available for simple callers. `swap_grew(before, after)` is for run hygiene.
 
-**Portable startup sizing (`MACSEEK_AUTO_ARENA=1`, default):**
-`ds41.mm` queries `Device::get().recommended_working_set()`, subtracts `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) for
-Metal runtime buffers, clamps to both `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB)
-and `gpu_budget - self_footprint - planned` (clamping cleanly to `0` on underflow), and caps at the model's 100% coalesced
-working set so high-memory Macs do not over-allocate unused slots. Unset or `0` `MACSEEK_ARENA_CAP_GB` /
-`MACSEEK_GPU_BUDGET_GB` are automatic; positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing.
-Setting `MACSEEK_AUTO_ARENA=0` restores the legacy `45.5 GiB` cap and `60.0 GiB` GPU budget. Multi-Mac (stock 64 GB,
+**Portable startup sizing (`MACSEEK_AUTO_ARENA=1`, opt-in; default `0`):**
+By default (`MACSEEK_AUTO_ARENA=0`), `ds41.mm` preserves the validated `45.5 GiB` arena cap and `60.0 GiB` GPU budget
+while still routing through `compute_arena_budget()` so `gpu_budget - self_footprint - planned` clamps cleanly to `0` on
+underflow. Opting in with `MACSEEK_AUTO_ARENA=1` queries `Device::get().recommended_working_set()`, subtracts
+`MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) for Metal runtime buffers, clamps to both
+`available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB) and
+`gpu_budget - self_footprint - planned`, and caps at the model's 100% coalesced working set so high-memory Macs do not
+over-allocate unused slots. In auto mode, unset or `0` `MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic;
+positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-Mac (stock 64 GB,
 96 GB–192 GB) hardware runs are untested until verified locally on Apple Silicon.
 
 **Measured baseline (64 GiB M5 Pro with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**

@@ -611,7 +611,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
-  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 1) != 0;
+  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
   const uint64_t planned = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));  // lazy prefill scratch + transients
   const uint64_t headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
   const uint64_t gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));

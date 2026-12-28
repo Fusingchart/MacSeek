@@ -46,7 +46,7 @@ struct ArenaBudgetRequest {
   uint64_t explicit_gpu_budget = 0;           // 0 = automatic in portable mode; >0 = explicit GPU budget ceiling
   uint64_t explicit_arena = 0;                // 0 = automatic; >0 = explicit arena override (MACSEEK_ARENA_GB)
   uint64_t model_working_set = 0;             // 0 = uncapped; >0 = 100% coalesced expert working set ceiling
-  bool auto_arena = true;                     // false = legacy 45.5 GiB cap + 60.0 GiB GPU budget
+  bool auto_arena = false;                    // false (default) = legacy 45.5 GiB cap + 60.0 GiB GPU budget; true = opt-in auto-sizing
 };
 
 struct ArenaBudgetResult {

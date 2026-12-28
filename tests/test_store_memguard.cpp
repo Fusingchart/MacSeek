@@ -72,6 +72,7 @@ void test_stock_profiles() {
       auto res = compute_arena_budget(req);
       CHECK(approx_gib(res.arena_bytes, c.expected_iq1_gb));
       CHECK(res.model_clamped == c.expect_iq1_model_clamped);
+      CHECK(res.gpu_clamped == !c.expect_iq1_model_clamped);
       CHECK(res.has_gpu_budget);
       CHECK(!res.explicit_override);
       // Peak footprint (self + planned + arena) must never exceed Metal recommended working set
@@ -98,6 +99,8 @@ void test_stock_profiles() {
     CHECK(r96_iq1.arena_bytes < r128_iq1.arena_bytes);
     CHECK(r128_iq1.arena_bytes < r192_iq1.arena_bytes);
     CHECK(r192_iq1.arena_bytes == kUdIq1SWorkingSet);  // 100.0% residency cap
+    CHECK(r192_iq1.model_clamped);
+    CHECK(!r192_iq1.gpu_clamped);  // model_working_set (108.28 GiB) is tighter than gpu_allowed (132 GiB)
 
     auto r192_mx = compute_arena_budget(make_profile(192.0, 172.0, 9.0, 144.0, kMxfp4T4WorkingSet));
     CHECK(r192_mx.arena_bytes == gib(132.0));
@@ -144,8 +147,13 @@ void test_tuned_profiles() {
   for (const auto& c : cases) {
     auto r_iq1 = compute_arena_budget(make_profile(c.total_gb, c.avail_gb, 9.0, c.metal_ws_gb, kUdIq1SWorkingSet));
     CHECK(approx_gib(r_iq1.arena_bytes, c.expected_iq1_gb));
+    const bool expect_model = (c.total_gb >= 192.0);
+    CHECK(r_iq1.model_clamped == expect_model);
+    CHECK(r_iq1.gpu_clamped == !expect_model);
     auto r_mx = compute_arena_budget(make_profile(c.total_gb, c.avail_gb, 9.0, c.metal_ws_gb, kMxfp4T4WorkingSet));
     CHECK(approx_gib(r_mx.arena_bytes, c.expected_mxfp4_gb));
+    CHECK(r_mx.gpu_clamped);
+    CHECK(!r_mx.model_clamped);
   }
 }
 
@@ -211,6 +219,21 @@ void test_underflow_clamping() {
 }
 
 void test_legacy_mode() {
+  // Default ArenaBudgetRequest keeps auto_arena disabled (MACSEEK_AUTO_ARENA=0 default)
+  {
+    ArenaBudgetRequest def;
+    CHECK(!def.auto_arena);
+    def.mem.total = gib(64.0);
+    def.mem.available = gib(52.0);
+    def.mem.self_footprint = gib(9.0);
+    def.recommended_working_set = gib(48.0);
+    def.model_working_set = kUdIq1SWorkingSet;
+    auto res = compute_arena_budget(def);
+    CHECK(res.gpu_budget == kLegacyGpuBudgetBytes);
+    CHECK(res.arena_bytes == kLegacyArenaCapBytes);
+    CHECK(!res.gpu_clamped);
+    CHECK(!res.model_clamped);
+  }
   // MACSEEK_AUTO_ARENA=0 restores legacy 45.5 GiB cap and 60.0 GiB GPU budget verbatim
   for (double total_gb : {64.0, 96.0, 128.0, 192.0}) {
     auto req = make_profile(total_gb, total_gb - 10.0, 9.0, total_gb * 0.75, kUdIq1SWorkingSet);

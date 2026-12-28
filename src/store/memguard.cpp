@@ -116,6 +116,7 @@ ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req) {
   }
   if (req.auto_arena && req.model_working_set > 0 && req.model_working_set < arena) {
     arena = req.model_working_set;
+    res.gpu_clamped = false;
     res.model_clamped = true;
   }
   res.arena_bytes = arena;
