@@ -62,6 +62,9 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 - `encode_router_fused_n(x, W, bias, ids, w, n, scratch, bf16)`: bit-exact multi-token verify router
   (`arch_router_fused_{bf16,f32}_n` with unrolled `acc[8]`, matching `encode_router_fused` at 0-ULP per token).
 - `encode_router_topk(logits [n][384], bias, ids, w, n)`: any n (verify blocks and prefill, logits from a matmul).
+- `encode_router_topk_vl(logits [n][384], bias, bias_vl, vl_mask, ids, w, n)`: multimodal variant for prefill chunks
+  containing image spans; uses `bias_vl` (`exp_probs_b_vl.bias`) when `vl_mask[t] != 0` and `bias` (`exp_probs_b.bias`)
+  otherwise.
 - `encode_route_lists(ids, w, n, RouteLists)`: prefill grouped-GEMM tables. It is deterministic (ballot + prefix
   popcount, no atomics, so no zeroing is needed). It produces `counts[384]`, `offsets[385]`, and per sorted slot
   `entry` (= t*6+k), `tok`, `w`, plus `slot_of[t*6+k]` for the scatter back. The order is by expert, then by entry index.
@@ -77,9 +80,9 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
   and it carries across prefill chunks and decode steps. `state()/set_state()` serve snapshots and speculative
   rollback; `hash_from(state, …)` hashes draft tokens without mutating anything; `set_history(last tokens, n, len)`
   rebuilds the state from token ids. `mask` false = dead token (image span): it blocks n-grams, as in engram.py.
-- `encode_engram_gate(h [n][4][5120] in/out, kv [n][25600], w = engram_gate [4][5120], n, scratch, gate_out)`. kv is
-  the engram_kv matvec output (quant module, Q6_K 6144→25600): key [4][5120], then value [5120]. One group of 1024
-  threads per token.
+- `encode_engram_gate(h [n][4][5120] in/out, kv [n][25600], w = engram_gate [4][5120], n, scratch, gate_out = {}, vl_mask = {})`.
+  kv is the engram_kv matvec output (quant module, Q6_K 6144→25600): key [4][5120], then value [5120]. One group of 1024
+  threads per token. Optional `vl_mask [n]` (uchar): non-zero entries shut the gate on image-span tokens.
 - `encode_engram_rows(gtype, src, row_stride, dst, n_rows)` (predicate `engram_row_supported(gtype)`): dequantizes 256-value
   Engram rows into F32 `[n_rows][256]` across all 9 supported formats: `IQ4_NL` (144 B), `Q2_K` (84 B), `Q3_K` (110 B),
   `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (272 B), `BF16` (512 B), and `F8_E4M3` (256 B). `encode_iq4nl_rows`
@@ -87,10 +90,12 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
   order and the output is the 6144-vector `embed(hash_ids).flatten(-2)`.
 
 ### Embedding
-`encode_embed(gtype, rows, row_stride, h, n, copies=4)` (predicate `embed_supported(gtype)`): raw `token_embd` rows
-(from pread/mmap into any shared buffer) → `h [n][copies][5120]` (`copies = 4` does the hc expand) across all 5 supported
-formats: `Q6_K` (4200 B), `Q5_K` (3520 B), `Q8_0` (5440 B), `BF16` (10240 B), and `F16` (10240 B). `encode_embed_q6k` is
-a convenience wrapper for `Q6_K`.
+- `encode_embed(gtype, rows, row_stride, h, n, copies=4)` (predicate `embed_supported(gtype)`): raw `token_embd` rows
+  (from pread/mmap into any shared buffer) → `h [n][copies][5120]` (`copies = 4` does the hc expand) across all 5 supported
+  formats: `Q6_K` (4200 B), `Q5_K` (3520 B), `Q8_0` (5440 B), `BF16` (10240 B), and `F16` (10240 B). `encode_embed_q6k` is
+  a convenience wrapper for `Q6_K`.
+- `encode_vl_embed(h, vl_emb, vl_pos, n_vl, copies=4)`: overwrites image-span token positions `vl_pos[0..n_vl)` in
+  `h [n][copies][5120]` with projector embeddings `vl_emb [n_vl][5120]` (broadcast across `copies`).
 
 ### Sampling / logits
 - `encode_argmax(logits [rows][V], rows, V, out_idx, out_val, scratch, temperature=0, seed=0)`: one dispatch (64
@@ -179,8 +184,8 @@ Prefill (per token, chunk 256 / 2048): hc_step (post_pre + mma32) 1.16 / 1.34 µ
   should use Gumbel `encode_argmax` (5 µs).
 - `encode_router_fused` handles 1 token; multi-token verify blocks (`n <= 8`) use `encode_router_fused_n` (0-ULP bit-exact),
   while larger batches / prefill use matmul + `encode_router_topk`.
-- The GPU engram gate has no token mask: image-span tokens must skip `encode_engram_gate` (text-only engine). The
-  hasher supports masks.
+- Image-span tokens are masked in both CPU hashing (`EngramHasher::hash` `mask` = false blocks n-grams) and GPU gating
+  (`encode_engram_gate` optional `vl_mask` [n] uchar shuts the gate wherever `vl_mask[t] != 0`).
 - The reference casts dequantized engram rows to bf16 before `wkv`. That is not simulated: IQ4_NL values are passed
   as exact F32. Same for the reference's fp8 activation simulation inside the engram `Linear`.
 - `rows` decode hc mode is a slow fallback (one threadgroup reads 2 MB; 138 µs). Use `fused` or `split`.
