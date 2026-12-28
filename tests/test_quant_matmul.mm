@@ -3,6 +3,8 @@
 //  (b) full F32 dequant reference: documents the error the half staging adds vs the F32 decode path.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include "quant_test_util.hpp"
 
@@ -12,6 +14,131 @@ using ms::q::QType;
 static float r16(float v) { return (float)(_Float16)v; }
 
 struct Case { QType t; int rows, cols, n; bool acc; const char* what; };
+
+static int test_matmul_h_batch(ms::Device& dev) {
+  int fails = 0;
+  const bool check_barriers = getenv("MACSEEK_MM_PREDEQ_N") == nullptr;
+
+  struct BatchSpec { QType t; int rows, cols; bool acc; };
+  auto run_shared_x = [&](const char* label, int n, int cols, const std::vector<BatchSpec>& specs,
+                          uint64_t exp_seq_b, uint64_t exp_bat_b) {
+    auto X = randvec((size_t)n * cols, 101 + n);
+    Buffer bx = upload(X.data(), X.size() * 4);
+    Buffer bx16 = dev.alloc((size_t)n * cols * 2);
+    { ms::Enc e; ms::q::encode_f32_to_f16(e, bx, bx16, (size_t)n * cols); e.wait(); }
+    const int k = (int)specs.size();
+    std::vector<Buffer> bw(k), by_seq(k), by_bat(k);
+    std::vector<ms::q::MatmulHItem> items(k);
+    for (int i = 0; i < k; i++) {
+      const auto& s = specs[i];
+      auto W = ref::random_blocks(s.t, (int64_t)s.rows * s.cols, 200 + i * 17 + s.rows);
+      auto Y0 = randvec((size_t)n * s.rows, 300 + i * 13);
+      bw[i] = upload(W.data(), W.size());
+      by_seq[i] = upload(Y0.data(), Y0.size() * 4);
+      by_bat[i] = upload(Y0.data(), Y0.size() * 4);
+      items[i] = {s.t, bw[i], s.rows, s.cols, bx16, by_bat[i], s.acc, 0};
+    }
+    ms::enc_stats() = {};
+    {
+      ms::Enc e;
+      for (int i = 0; i < k; i++)
+        ms::q::encode_matmul_h(e, specs[i].t, bw[i], specs[i].rows, specs[i].cols, bx16, by_seq[i], n, specs[i].acc);
+      e.wait();
+    }
+    const uint64_t seq_b = ms::enc_stats().barriers;
+    ms::enc_stats() = {};
+    {
+      ms::Enc e;
+      ms::q::encode_matmul_h_batch(e, items.data(), k, n);
+      e.wait();
+    }
+    const uint64_t bat_b = ms::enc_stats().barriers;
+    bool bit_ok = true;
+    for (int i = 0; i < k; i++)
+      if (memcmp(by_seq[i].cpu(), by_bat[i].cpu(), (size_t)n * specs[i].rows * 4) != 0) bit_ok = false;
+    bool bar_ok = !check_barriers || (seq_b == exp_seq_b && bat_b == exp_bat_b);
+    bool ok = bit_ok && bar_ok;
+    printf("  batch %-24s n=%-4d bit-exact=%s  barriers %llu->%llu (exp %llu->%llu)  %s\n",
+           label, n, bit_ok ? "yes" : "NO", (unsigned long long)seq_b, (unsigned long long)bat_b,
+           (unsigned long long)exp_seq_b, (unsigned long long)exp_bat_b, ok ? "ok" : "FAIL");
+    fails += !ok;
+    for (int i = 0; i < k; i++) { dev.release(bw[i]); dev.release(by_seq[i]); dev.release(by_bat[i]); }
+    dev.release(bx); dev.release(bx16);
+  };
+
+  // Group A (Q6_K): 2 quantized projections -> 4 seq barriers vs 2 batched
+  run_shared_x("groupA Q6_K", 512, 5120,
+               {{QType::Q6_K, 1280, 5120, false}, {QType::Q6_K, 512, 5120, true}}, 4, 2);
+  // Q5_K batch
+  run_shared_x("Q5_K pair", 512, 2048,
+               {{QType::Q5_K, 1024, 2048, false}, {QType::Q5_K, 512, 2048, true}}, 4, 2);
+  // Q8_0 batch
+  run_shared_x("Q8_0 pair", 512, 2048,
+               {{QType::Q8_0, 1024, 2048, false}, {QType::Q8_0, 512, 2048, true}}, 4, 2);
+  // Mixed quantized + BF16 (Group A with compressor/indexer weights): BF16 adds 0 barriers
+  run_shared_x("mixed Q6_K/Q5_K/BF16", 512, 5120,
+               {{QType::Q6_K, 1280, 5120, false}, {QType::Q5_K, 512, 5120, false},
+                {QType::BF16, 512, 5120, false}, {QType::BF16, 32, 5120, true}}, 4, 2);
+  // Dense-only BF16 batch: 0 barriers
+  run_shared_x("dense BF16", 512, 2048,
+               {{QType::BF16, 512, 2048, false}, {QType::BF16, 256, 2048, true}}, 0, 0);
+  // Below predeq_min_n (n=64): 0 barriers, bit-identical fused tiles
+  run_shared_x("non-predeq n=64", 64, 2048,
+               {{QType::Q6_K, 512, 2048, false}, {QType::BF16, 256, 2048, false}}, 0, 0);
+
+  // Group C: 8-group 1024x4096 Q6_K L.o_a with x_stride=32768 -> 16 seq barriers vs 2 batched
+  {
+    const int n = 512, groups = 8, rows = 1024, cols = 4096, x_stride = groups * cols;
+    auto X = randvec((size_t)n * x_stride, 401);
+    Buffer bx = upload(X.data(), X.size() * 4);
+    Buffer bx16 = dev.alloc((size_t)n * x_stride * 2);
+    { ms::Enc e; ms::q::encode_f32_to_f16(e, bx, bx16, (size_t)n * x_stride); e.wait(); }
+    const size_t rb = ms::q::row_bytes(QType::Q6_K, cols);
+    auto W = ref::random_blocks(QType::Q6_K, (int64_t)groups * rows * cols, 402);
+    Buffer bw = upload(W.data(), W.size());
+    auto Y0 = randvec((size_t)groups * n * rows, 403);
+    Buffer by_seq = upload(Y0.data(), Y0.size() * 4);
+    Buffer by_bat = upload(Y0.data(), Y0.size() * 4);
+    ms::q::MatmulHItem items[groups];
+    for (int g = 0; g < groups; g++) {
+      items[g] = {QType::Q6_K,
+                  bw.sub((size_t)g * rows * rb, (size_t)rows * rb),
+                  rows, cols,
+                  bx16.sub((size_t)g * cols * 2, (size_t)n * x_stride * 2 - (size_t)g * cols * 2),
+                  by_bat.sub((size_t)g * n * rows * 4, (size_t)n * rows * 4),
+                  false, x_stride};
+    }
+    ms::enc_stats() = {};
+    {
+      ms::Enc e;
+      for (int g = 0; g < groups; g++)
+        ms::q::encode_matmul_h(e, QType::Q6_K,
+                               bw.sub((size_t)g * rows * rb, (size_t)rows * rb),
+                               rows, cols,
+                               bx16.sub((size_t)g * cols * 2, (size_t)n * x_stride * 2 - (size_t)g * cols * 2),
+                               by_seq.sub((size_t)g * n * rows * 4, (size_t)n * rows * 4),
+                               n, false, x_stride);
+      e.wait();
+    }
+    const uint64_t seq_b = ms::enc_stats().barriers;
+    ms::enc_stats() = {};
+    {
+      ms::Enc e;
+      ms::q::encode_matmul_h_batch(e, items, groups, n);
+      e.wait();
+    }
+    const uint64_t bat_b = ms::enc_stats().barriers;
+    const bool bit_ok = memcmp(by_seq.cpu(), by_bat.cpu(), Y0.size() * 4) == 0;
+    const bool bar_ok = !check_barriers || (seq_b == 16 && bat_b == 2);
+    const bool ok = bit_ok && bar_ok;
+    printf("  batch %-24s n=%-4d bit-exact=%s  barriers %llu->%llu (exp 16->2)  %s\n",
+           "groupC 8x L.o_a Q6_K", n, bit_ok ? "yes" : "NO",
+           (unsigned long long)seq_b, (unsigned long long)bat_b, ok ? "ok" : "FAIL");
+    fails += !ok;
+    dev.release(bw); dev.release(bx); dev.release(bx16); dev.release(by_seq); dev.release(by_bat);
+  }
+  return fails;
+}
 
 int main() {
   const Case cases[] = {
@@ -65,6 +192,7 @@ int main() {
     fails += !ok;
     dev.release(bw); dev.release(bx); dev.release(by);
   }
+  fails += test_matmul_h_batch(dev);
   printf(fails ? "FAILED (%d)\n" : "all OK\n", fails);
   return fails ? 1 : 0;
 }

@@ -40,6 +40,7 @@ void encode_matvec_exact_n(Enc&, QType, W, rows, cols, X, Y, int n, bool accumul
 void encode_matmul(Enc&, QType, W, rows, cols, X, Y, int n, bool accumulate=false);
 void encode_f32_to_f16(Enc&, X, X16, size_t count);              // convert once ...
 void encode_matmul_h(Enc&, QType, W, rows, cols, X16, Y, int n, bool accumulate=false, int x_stride=0);  // ... reuse
+void encode_matmul_h_batch(Enc&, const MatmulHItem* items, int count, int n);  // batch predeq over disjoint W16 slices
 // MoE decode: MoeDecodeArgs{t_gate_up, t_down, n_routed<=6, slot[6]{gate,up,down}, weights (device F32[6]),
 //   has_shared, t_shared, shared{gate,up,down}, x, y (accumulated), scratch >= moe_decode_scratch_bytes()}
 void encode_moe_decode(Enc&, const MoeDecodeArgs&);
@@ -83,7 +84,7 @@ Supported types:
 
 Barriers: the encoder is concurrent (`MTLDispatchTypeConcurrent`). Functions insert the barriers they need internally
 (MoE between phases; `encode_matmul` around its shared X16 scratch; the n >= 512 pre-dequant path around its shared W16
-scratch). Callers must still `e.barrier()` between dependent ops of their own (e.g. matvec output -> next matvec input).
+scratch, with `encode_matmul_h_batch` sharing one barrier pair across disjoint 256-byte aligned W16 slices). Callers must still `e.barrier()` between dependent ops of their own (e.g. matvec output -> next matvec input).
 
 Env overrides (all optional, for tuning; defaults = measured best):
 `MACSEEK_MV_NR/RSG/KS` (matvec launch), `MACSEEK_MVN_NR/SG`, `MACSEEK_MVN_MM_MIN` (n at which matvec_n uses tiles,

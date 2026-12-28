@@ -1026,19 +1026,25 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // instead of 2-5x via linear()->encode_matmul's shared mm_scratch + barriers.
       const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
       q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier();
-      q::encode_matmul_h(E, L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa, n);
-      q::encode_matmul_h(E, L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv, n);
+      q::MatmulHItem grp_a[5];
+      int na = 0;
+      grp_a[na++] = {L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa};
+      grp_a[na++] = {L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv};
       if (kvsrc) {
-        q::encode_matmul_h(E, L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv, n);
-        if (L.c_gate) q::encode_matmul_h(E, L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate, n);
+        grp_a[na++] = {L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv};
+        if (L.c_gate) grp_a[na++] = {L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate};
       }
-      if (idxsrc) q::encode_matmul_h(E, L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw, n);
+      if (idxsrc) grp_a[na++] = {L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw};
+      q::encode_matmul_h_batch(E, grp_a, na, n);
       E.barrier();
       arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
       const Buffer qrn16 = P.aout.sub(0, (size_t)n * 1280 * 2);
       q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
-      q::encode_matmul_h(E, L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q, n);
-      if (idxsrc) q::encode_matmul_h(E, L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq, n);
+      q::MatmulHItem grp_b[2];
+      int nb = 0;
+      grp_b[nb++] = {L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q};
+      if (idxsrc) grp_b[nb++] = {L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq};
+      q::encode_matmul_h_batch(E, grp_b, nb, n);
       E.barrier();
     } else {
       linear(E, L.q_a, P.x, P.qa, n);
@@ -1068,10 +1074,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     } else {
       q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
+      q::MatmulHItem grp_c[8];
       for (int g = 0; g < 8; g++)
-        q::encode_matmul_h(E, L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
-                           P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
-                           P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), n, false, 32768);
+        grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
+                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), false, 32768};
+      q::encode_matmul_h_batch(E, grp_c, 8, n);
       E.barrier();
       uint32_t a4[4] = {(uint32_t)n, 8, 1024 / 4, 0};
       e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, oa_use); e->set_bytes(2, a4, sizeof a4);
