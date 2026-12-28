@@ -68,6 +68,13 @@ struct GenStats {
 
 enum class Finish { Stop, Length, Cancelled, Error };
 
+struct GenError {
+  int http_status = 500;
+  std::string type;
+  std::string code;
+  std::string message;
+};
+
 // Read-only capability snapshot reported by a Backend for GET /props and GET /v1/props.
 struct BackendCapabilities {
   bool vision_loaded = false;
@@ -102,6 +109,7 @@ class Backend {
     return false;
   }
   virtual GenStats last_stats() const { return {}; }
+  virtual GenError last_error() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
   virtual int max_context() const { return 0; }
