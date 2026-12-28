@@ -75,6 +75,10 @@ Per layer:
    - In the fresh encode path: `encode_vl_embed` overwrites image-span rows in `h` right after `encode_embed`; Engram
      layers (1, 14) pass `P.vl_mask` to `encode_engram_gate` to shut the gate on image-span tokens; and the router calls
      `encode_router_topk_vl` with `L.bias_vl` (`exp_probs_b_vl.bias`) when present.
+7. **Split per-layer Engram sync (`MACSEEK_ENGRAM_SPLIT_SYNC=0`, opt-in):** Splits `tk0`/`tk1` waits to Layer 1 and Layer 14
+   across prefill/VL (`lazy_ekv`), single-token decode (`dec_engram_overlap` with `engram_bg == 0`), and `verify_step`, and
+   reuses the saved `EngramHasher::State` on `engram_ahead` hits instead of re-hashing. Apple Silicon GPU/SSD overlap
+   timings are untested until verified on Apple Silicon hardware.
 
 ## State snapshot
 
