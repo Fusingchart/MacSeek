@@ -137,6 +137,48 @@ static int test_matmul_h_batch(ms::Device& dev) {
     fails += !ok;
     dev.release(bw); dev.release(bx); dev.release(bx16); dev.release(by_seq); dev.release(by_bat);
   }
+
+  // Mid-command-buffer deq_scratch growth (>80 MiB): encode a small batch then a >80 MiB batch in the same Enc.
+  // Verifies both pre-resize and post-resize dispatches stay valid until completion (no UAF) and match sequential.
+  {
+    const int n = 512, cols = 1280, r_small = 1024, r_big = 24576;  // 2 * 24576 * 1280 * 2 = 120 MiB > 80 MiB
+    auto X = randvec((size_t)n * cols, 501);
+    Buffer bx = upload(X.data(), X.size() * 4);
+    Buffer bx16 = dev.alloc((size_t)n * cols * 2);
+    { ms::Enc e; ms::q::encode_f32_to_f16(e, bx, bx16, (size_t)n * cols); e.wait(); }
+    auto Ws = ref::random_blocks(QType::Q8_0, (int64_t)r_small * cols, 502);
+    auto Wb = ref::random_blocks(QType::Q8_0, (int64_t)r_big * cols, 503);
+    Buffer bws = upload(Ws.data(), Ws.size()), bwb = upload(Wb.data(), Wb.size());
+    Buffer ys_seq = dev.alloc((size_t)n * r_small * 4), ys_bat = dev.alloc((size_t)n * r_small * 4);
+    Buffer yb0_seq = dev.alloc((size_t)n * r_big * 4), yb0_bat = dev.alloc((size_t)n * r_big * 4);
+    Buffer yb1_seq = dev.alloc((size_t)n * r_big * 4), yb1_bat = dev.alloc((size_t)n * r_big * 4);
+    {
+      ms::Enc e;
+      ms::q::encode_matmul_h(e, QType::Q8_0, bws, r_small, cols, bx16, ys_seq, n);
+      ms::q::encode_matmul_h(e, QType::Q8_0, bwb, r_big, cols, bx16, yb0_seq, n);
+      ms::q::encode_matmul_h(e, QType::Q8_0, bwb, r_big, cols, bx16, yb1_seq, n);
+      e.wait();
+    }
+    ms::q::MatmulHItem small_it = {QType::Q8_0, bws, r_small, cols, bx16, ys_bat, false, 0};
+    ms::q::MatmulHItem big_it[2] = {
+        {QType::Q8_0, bwb, r_big, cols, bx16, yb0_bat, false, 0},
+        {QType::Q8_0, bwb, r_big, cols, bx16, yb1_bat, false, 0},
+    };
+    {
+      ms::Enc e;
+      ms::q::encode_matmul_h_batch(e, &small_it, 1, n);
+      ms::q::encode_matmul_h_batch(e, big_it, 2, n);
+      e.wait();
+    }
+    const bool ok = memcmp(ys_seq.cpu(), ys_bat.cpu(), (size_t)n * r_small * 4) == 0 &&
+                    memcmp(yb0_seq.cpu(), yb0_bat.cpu(), (size_t)n * r_big * 4) == 0 &&
+                    memcmp(yb1_seq.cpu(), yb1_bat.cpu(), (size_t)n * r_big * 4) == 0;
+    printf("  batch %-24s n=%-4d bit-exact=%s  %s\n", "mid-cb growth >80 MiB", n, ok ? "yes" : "NO", ok ? "ok" : "FAIL");
+    fails += !ok;
+    dev.release(bws); dev.release(bwb); dev.release(bx); dev.release(bx16);
+    dev.release(ys_seq); dev.release(ys_bat);
+    dev.release(yb0_seq); dev.release(yb0_bat); dev.release(yb1_seq); dev.release(yb1_bat);
+  }
   return fails;
 }
 

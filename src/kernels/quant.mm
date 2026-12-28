@@ -258,16 +258,35 @@ MmTile mm_tile(int n) {
   }
   return r;
 }
-Buffer& mm_scratch(size_t bytes) {
-  static Buffer b;
-  if (b.size < bytes) b = Device::get().alloc(std::max(bytes, (size_t)64 << 20), "quant.mm.x16");
-  return b;
-}
+constexpr size_t kDeqScratchMin = (size_t)80 << 20;  // covers L.q_b (32768x1280) and L.o_b (5120x8192) without growing
 constexpr size_t kDeqScratchCap = (size_t)1 << 30;
 size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
-Buffer& deq_scratch(size_t bytes) {
+// Enc uses commandBufferWithUnretainedReferences, so a replaced scratch buffer must stay owned until `e` completes.
+void defer_release(Enc& e, Buffer old) {
+  if (!old) return;
+  if (id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.cmdbuf()) {
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+      Buffer rel = old;
+      Device::get().release(rel);
+    }];
+  }
+}
+Buffer& mm_scratch(Enc& e, size_t bytes) {
   static Buffer b;
-  if (b.size < bytes) b = Device::get().alloc(std::max(bytes, (size_t)64 << 20), "quant.mm.w16");
+  if (b.size < bytes) {
+    Buffer old = b;
+    b = Device::get().alloc(std::max(bytes, (size_t)64 << 20), "quant.mm.x16");
+    defer_release(e, old);
+  }
+  return b;
+}
+Buffer& deq_scratch(Enc& e, size_t bytes) {
+  static Buffer b;
+  if (b.size < bytes) {
+    Buffer old = b;
+    b = Device::get().alloc(std::max(bytes, kDeqScratchMin), "quant.mm.w16");
+    defer_release(e, old);
+  }
   return b;
 }
 // n at/above which the weight is dequantized to half once and multiplied by the dense GEMM (0 = never)
@@ -333,7 +352,7 @@ void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const
                      bool accumulate, int x_stride) {
   check_matmul_args(t, rows, cols, n);
   if (should_predeq(t, rows, cols, n)) {  // dequantize W once to half (shared module scratch; barriers around it), then the dense GEMM
-    Buffer& w16 = deq_scratch((size_t)rows * cols * 2);
+    Buffer& w16 = deq_scratch(e, (size_t)rows * cols * 2);
     e.barrier();
     encode_deq_f16(e, t, W, rows, cols, w16);
     e.barrier();
@@ -376,7 +395,7 @@ void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
       subs.push_back({start, end});
       start = end;
     }
-    Buffer& scratch = deq_scratch(max_sub_bytes);
+    Buffer& scratch = deq_scratch(e, max_sub_bytes);
     for (const SubBatch& sb : subs) {
       e.barrier();
       for (int k = sb.begin; k < sb.end; k++) {
@@ -400,7 +419,7 @@ void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
 void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                    bool accumulate) {
   check_matmul_args(t, rows, cols, n);
-  Buffer& x16 = mm_scratch((size_t)n * cols * 2);
+  Buffer& x16 = mm_scratch(e, (size_t)n * cols * 2);
   e.barrier();  // earlier users of the shared scratch must finish
   encode_f32_to_f16(e, X, x16, (size_t)n * cols);
   e.barrier();
