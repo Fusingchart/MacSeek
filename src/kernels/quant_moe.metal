@@ -316,6 +316,7 @@ Q_MOE_S_ALL(QB_BF16, "bf16")
 struct QDecUniqueGu {
   device const uchar* g;
   device const uchar* u;
+  device const uchar* d;
   uint n_uses;
   uint tk[8];   // (t << 4) | k  for each (token t, routed slot k) using this unique expert
   uint pad;
@@ -669,6 +670,106 @@ kernel void q_moe_down_t_r_b(device const float* h [[buffer(0)]], device float* 
   q_down_epilogue<NR>(acc, row0, a.dim, yt, red, rs, kk, ks, lane, false);
 }
 
+// Compute a single block's float contribution from an unpacked QR::Block using the exact same arithmetic as QR::dot.
+template <typename QR>
+static inline float q_down_dot_block(thread const typename QR::Block& u, thread const float4* xr) {
+  if constexpr (is_same<QR, QB_MXFP4>::value) {
+    return u.d * (metal::dot(float4(u.q0), xr[0]) + metal::dot(float4(u.q1), xr[1]));
+  } else if constexpr (is_same<QR, QB_Q3K>::value) {
+    const float s = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]) +
+                    metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
+    return u.dl * s;
+  } else if constexpr (is_same<QR, QB_Q4K>::value) {
+    const float d0 = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]);
+    const float d1 = metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
+    return (u.s0 * d0 - u.m0 * xr[4].x) + (u.s1 * d1 - u.m1 * xr[4].y);
+  }
+  return 0.f;
+}
+
+// Deduplicated routed down with exact threadgroup replay (ks == 1, n in 2..8):
+// Reads and unpacks each unique expert's down row once per token chunk [t0, t0 + nt), stages per-block lane
+// contributions in tg_buf[((lt * n_routed + k) * nb + ib) * LPB + sub], then replays the exact q_moe_down_t_r_b
+// u-interleaved lane accumulation order before simd_sum. Grid = (dim, 1, 1), 32 threads (1 simdgroup) per TG.
+template <typename QR, int MAX_T>
+kernel void q_moe_down_t_r_dedup(device const float* h [[buffer(0)]], device float* y [[buffer(1)]],
+                                 constant QMoeArgs& a [[buffer(2)]], device const QDecUniqueGu* utbl [[buffer(4)]],
+                                 device const uint* ind [[buffer(5)]], threadgroup float* tg_buf [[threadgroup(0)]],
+                                 uint tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg;
+  if (row >= a.dim) return;
+  const uint n = a.pad;
+  constexpr ushort BPI = 32 / QR::LPB;
+  const ushort sub = lane % QR::LPB, slot = lane / QR::LPB;
+  const uint nb = a.inter / QR::QK;
+  const uint nu = nb * a.n_routed;
+  const ulong rbase = (ulong)row * a.rb_d_r;
+  const bool use_ind = (a.tiles != 0u);
+  const uint kGuTiles = (a.inter + 7u) / 8u;
+  const uint n_u1 = use_ind ? (ind[0] / kGuTiles) : (n * a.n_routed);
+  const uint n_uM = use_ind ? (ind[3] / kGuTiles) : 0u;
+  const uint total_u = n_u1 + n_uM;
+
+  for (uint t0 = 0; t0 < n; t0 += MAX_T) {
+    const uint nt = min((uint)MAX_T, n - t0);
+    // Stage: read each unique expert's down row once for all using tokens in [t0, t0 + nt).
+    for (uint ui = 0; ui < total_u; ui++) {
+      const uint u_idx = (use_ind && ui >= n_u1) ? (48u + (ui - n_u1)) : ui;
+      const uint n_uses = utbl[u_idx].n_uses;
+      if (n_uses == 0u) {
+        if (!use_ind) break;
+        continue;
+      }
+      uint active_tk[MAX_T];
+      uint active_s[MAX_T];
+      uint n_act = 0;
+      for (uint j = 0; j < n_uses; j++) {
+        const uint pk = utbl[u_idx].tk[j];
+        const uint t = pk >> 4;
+        if (t >= t0 && t < t0 + nt) {
+          const uint k = pk & 15u;
+          active_tk[n_act] = t * a.n_routed + k;
+          active_s[n_act] = (t - t0) * a.n_routed + k;
+          n_act++;
+        }
+      }
+      if (n_act == 0u) continue;
+      device const uchar* Drow = utbl[u_idx].d + rbase;
+      for (uint ib = slot; ib < nb; ib += BPI) {
+        device const uchar* D0 = Drow + (ulong)ib * QR::BB;
+        if constexpr (QR::HAS_RAW_HDR) {
+          const typename QR::RawHdr rh = QR::load_raw(D0, sub);
+          for (uint j = 0; j < n_act; j++) {
+            float4 xr[QR::X4];
+            QR::load_x(h + (ulong)active_tk[j] * a.inter + ib * QR::QK, sub, xr);
+            tg_buf[(active_s[j] * nb + ib) * QR::LPB + sub] = QR::dot_raw(rh, sub, xr);
+          }
+        } else {
+          const typename QR::Block blk = QR::unpack(D0, sub);
+          for (uint j = 0; j < n_act; j++) {
+            float4 xr[QR::X4];
+            QR::load_x(h + (ulong)active_tk[j] * a.inter + ib * QR::QK, sub, xr);
+            tg_buf[(active_s[j] * nb + ib) * QR::LPB + sub] = q_down_dot_block<QR>(blk, xr);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Replay: exact q_moe_down_t_r_b u = slot; u < nu; u += BPI accumulation order per token.
+    // Since (lt * n_routed + e) * nb + ib == lt * nu + u, reads are stride-1 across lanes.
+    for (uint lt = 0; lt < nt; lt++) {
+      float acc = 0.f;
+      const uint base = lt * nu;
+      for (uint u = slot; u < nu; u += BPI) {
+        acc += tg_buf[(base + u) * QR::LPB + sub];
+      }
+      acc = simd_sum(acc);
+      if (lane == 0) y[(ulong)(t0 + lt) * a.dim + row] += acc;
+    }
+    if (t0 + MAX_T < n) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 #define Q_MOE_SB_INST1(QS, name, NR, NT)                                                                           \
   template [[host_name("q_moe_gu_s_b_" name "_r" #NR "_n" #NT)]] kernel void q_moe_gu_s_b<QS, NR, NT>(             \
       device const float*, device float*, constant QMoeArgs&, device const uchar*, device const uchar*,            \
@@ -722,3 +823,14 @@ Q_MOE_RB_ALL(QB_Q3K, "q3_k")
 Q_MOE_RB_ALL(QB_Q4K, "q4_k")
 Q_MOE_RB_ALL(QB_MXFP4, "mxfp4")
 Q_MOE_RB_ALL(QB_Q1_0, "q1_0")
+
+#define Q_MOE_RDEDUP_INST(QR, name, MAX_T)                                                                         \
+  template [[host_name("q_moe_down_t_r_dedup_" name)]] kernel void q_moe_down_t_r_dedup<QR, MAX_T>(                \
+      device const float*, device float*, constant QMoeArgs&, device const QDecUniqueGu*, device const uint*,      \
+      threadgroup float*, uint, ushort);
+
+Q_MOE_RDEDUP_INST(QB_IQ1S, "iq1_s", 8)
+Q_MOE_RDEDUP_INST(QB_IQ2XXS, "iq2_xxs", 8)
+Q_MOE_RDEDUP_INST(QB_Q3K, "q3_k", 8)
+Q_MOE_RDEDUP_INST(QB_Q4K, "q4_k", 8)
+Q_MOE_RDEDUP_INST(QB_MXFP4, "mxfp4", 4)

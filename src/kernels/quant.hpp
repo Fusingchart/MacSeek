@@ -95,9 +95,9 @@ enum class MoePart { All, SharedGu, AfterSharedGu, Shared, Routed, SharedDown, R
 void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& table, MoePart part);
 
 // Exact multi-token MoE verify (n in 1..8, bit-identical to n sequential decode calls).
-// UniqueGu descriptor filled by CPU per layer after routing (56 bytes, matches quant_moe.metal QDecUniqueGu).
+// UniqueGu descriptor filled by CPU per layer after routing (64 bytes, matches quant_moe.metal QDecUniqueGu).
 struct UniqueGuDesc {
-  uint64_t g, u;
+  uint64_t g, u, d;
   uint32_t n_uses;
   uint32_t tk[8];   // (t << 4) | k
   uint32_t pad;

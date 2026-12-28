@@ -1821,12 +1821,18 @@ void Model::warmup_verify(int max_k) {
     d.pipeline("q_mvn_q4_0_r1_n8");
     d.pipeline("q_mvn_q8_0_r1_n8");
   }
+  const bool d_dedup_prewarm = env_int("MACSEEK_MOE_D_DEDUP", 0) != 0;
   for (const char* rq : {"iq1_s", "iq2_xxs"}) {
     d.pipeline(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
     d.pipeline(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
     d.pipeline(std::string("q_moe_gu_t_r_u2_") + rq + "_r2");
     d.pipeline(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
     d.pipeline(std::string("q_moe_down_t_r_b_") + rq + "_r4");
+    if (d_dedup_prewarm) d.pipeline(std::string("q_moe_down_t_r_dedup_") + rq);
+  }
+  if (d_dedup_prewarm) {
+    for (const char* rq : {"q3_k", "q4_k", "mxfp4"})
+      d.pipeline(std::string("q_moe_down_t_r_dedup_") + rq);
   }
   d.pipeline("arch_router_fused_f32_n");
   d.pipeline("arch_router_fused_bf16_n");
@@ -2062,7 +2068,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       if (lease.ticket) lease.wait();
       uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
       q::UniqueGuDesc* utbl = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 8192);
-      for (int u = 0; u < n_uniq; u++) { utbl[u].g = lease.views[u].gpu[0]; utbl[u].u = lease.views[u].gpu[1]; utbl[u].n_uses = 0; utbl[u].pad = 0; }
+      for (int u = 0; u < n_uniq; u++) { utbl[u].g = lease.views[u].gpu[0]; utbl[u].u = lease.views[u].gpu[1]; utbl[u].d = lease.views[u].gpu[2]; utbl[u].n_uses = 0; utbl[u].pad = 0; }
       for (int u = n_uniq; u < n * 6; u++) utbl[u].n_uses = 0;
       for (int t = 0; t < n; t++) for (int k = 0; k < 6; k++) {
         int i = t * 6 + k, u = tk_to_u[i];
@@ -2447,6 +2453,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     for (int u = 0; u < n_uniq; u++) {
       tmp_u[u].g = lease.views[u].gpu[0];
       tmp_u[u].u = lease.views[u].gpu[1];
+      tmp_u[u].d = lease.views[u].gpu[2];
       tmp_u[u].n_uses = 0;
       tmp_u[u].pad = 0;
     }

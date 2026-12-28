@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include "quant_test_util.hpp"
 
@@ -207,7 +208,7 @@ int main() {
       memcpy(bX.cpu(), X.data(), X.size() * 4); memcpy(bW.cpu(), W.data(), W.size() * 4);
       uint64_t* pt = (uint64_t*)ptbl.cpu();
       mq::UniqueGuDesc tmp_u[48];
-      for (int u = 0; u < NU; u++) { tmp_u[u].g = gp[u]; tmp_u[u].u = up[u]; tmp_u[u].n_uses = 0; tmp_u[u].pad = 0; }
+      for (int u = 0; u < NU; u++) { tmp_u[u].g = gp[u]; tmp_u[u].u = up[u]; tmp_u[u].d = dp[u]; tmp_u[u].n_uses = 0; tmp_u[u].pad = 0; }
       for (int t = 0; t < N; t++) for (int k = 0; k < 6; k++) {
         int u = (t + k) % NU;
         int i = t * 6 + k;
@@ -254,6 +255,90 @@ int main() {
       if (diff) fails++;
       dev.release(arena); dev.release(bX); dev.release(bW); dev.release(bY1); dev.release(bYn);
       dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl); dev.release(indb);
+    }
+    // Routed MoE verify with MACSEEK_MOE_D_DEDUP=1 for MXFP4 and IQ1_S at n=4 and n=8 (0 differing bits!)
+    {
+      const char* prev_env = getenv("MACSEEK_MOE_D_DEDUP");
+      std::string saved_env = prev_env ? prev_env : "";
+      setenv("MACSEEK_MOE_D_DEDUP", "1", 1);
+      for (mq::QType qt : {mq::QType::MXFP4, mq::QType::IQ1_S}) {
+        for (int nv : {4, 8}) {
+          const int NU = 11;
+          std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
+          size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
+          ms::Buffer arena = dev.alloc((size_t)NU * (gsz * 2 + dsz) + 65536);
+          uint64_t gbase = [(__bridge id<MTLBuffer>)arena.buf gpuAddress];
+          size_t off = 0;
+          uint64_t gp[NU], up[NU], dp[NU];
+          for (int u = 0; u < NU; u++) {
+            G[u] = ref::random_blocks(qt, (int64_t)I * D, 400 + u * 3);
+            U[u] = ref::random_blocks(qt, (int64_t)I * D, 401 + u * 3);
+            Dn[u] = ref::random_blocks(qt, (int64_t)D * I, 402 + u * 3);
+            memcpy((char*)arena.cpu() + off, G[u].data(), gsz); gp[u] = gbase + off; off = (off + gsz + 255) & ~255ull;
+            memcpy((char*)arena.cpu() + off, U[u].data(), gsz); up[u] = gbase + off; off = (off + gsz + 255) & ~255ull;
+            memcpy((char*)arena.cpu() + off, Dn[u].data(), dsz); dp[u] = gbase + off; off = (off + dsz + 255) & ~255ull;
+          }
+          std::vector<float> X((size_t)nv * D), W((size_t)nv * 6);
+          fill_r(X, 501 + nv); fill_r(W, 502 + nv);
+          ms::Buffer bX = dev.alloc(X.size() * 4), bW = dev.alloc(W.size() * 4);
+          ms::Buffer bY1 = dev.alloc((size_t)nv * D * 4), bYn = dev.alloc((size_t)nv * D * 4);
+          ms::Buffer scr1 = dev.alloc(mq::moe_decode_scratch_bytes()), scrn = dev.alloc(mq::moe_verify_scratch_bytes(nv));
+          ms::Buffer ptbl = dev.alloc((size_t)nv * 6 * 24), utbl = dev.alloc(8192), indb = dev.alloc(64);
+          memcpy(bX.cpu(), X.data(), X.size() * 4); memcpy(bW.cpu(), W.data(), W.size() * 4);
+          uint64_t* pt = (uint64_t*)ptbl.cpu();
+          mq::UniqueGuDesc tmp_u[48];
+          for (int u = 0; u < NU; u++) { tmp_u[u].g = gp[u]; tmp_u[u].u = up[u]; tmp_u[u].d = dp[u]; tmp_u[u].n_uses = 0; tmp_u[u].pad = 0; }
+          for (int t = 0; t < nv; t++) for (int k = 0; k < 6; k++) {
+            int u = (t + k) % NU;
+            int i = t * 6 + k;
+            pt[i * 3 + 0] = gp[u]; pt[i * 3 + 1] = up[u]; pt[i * 3 + 2] = dp[u];
+            tmp_u[u].tk[tmp_u[u].n_uses++] = (uint32_t)((t << 4) | k);
+          }
+          auto* ut1 = (mq::UniqueGuDesc*)utbl.cpu();
+          auto* utM = ut1 + 48; auto* ut2 = ut1 + 72; auto* ut3 = ut1 + 96;
+          uint32_t nu1 = 0, nuM = 0, nu2 = 0, nu3 = 0;
+          for (int u = 0; u < NU; u++) {
+            if (tmp_u[u].n_uses == 1u) ut1[nu1++] = tmp_u[u];
+            else if (tmp_u[u].n_uses >= 2u) {
+              utM[nuM++] = tmp_u[u];
+              if (tmp_u[u].n_uses == 2u) ut2[nu2++] = tmp_u[u];
+              else ut3[nu3++] = tmp_u[u];
+            }
+          }
+          auto* ind = (uint32_t*)indb.cpu();
+          const uint32_t kGuTiles = (mq::kExpertInter + 7) / 8;
+          ind[0] = kGuTiles * nu1; ind[1] = 1; ind[2] = 1;
+          ind[3] = kGuTiles * nuM; ind[4] = 1; ind[5] = 1;
+          ind[6] = kGuTiles * nu2; ind[7] = 1; ind[8] = 1;
+          ind[9] = kGuTiles * nu3; ind[10] = 1; ind[11] = 1;
+          {
+            ms::Enc e;
+            e.use_resources({arena});
+            for (int t = 0; t < nv; t++) {
+              mq::MoeDecodeArgs a; a.t_gate_up = qt; a.t_down = qt; a.n_routed = 6; a.has_shared = false;
+              a.weights = bW.sub((size_t)t * 24, 24); a.x = bX.sub((size_t)t * D * 4, (size_t)D * 4);
+              a.y = bY1.sub((size_t)t * D * 4, (size_t)D * 4); a.scratch = scr1;
+              mq::encode_moe_decode_table_part(e, a, ptbl.sub((size_t)t * 6 * 24, 6 * 24), mq::MoePart::Routed);
+              e.barrier();
+            }
+            mq::MoeDecodeArgs an; an.t_gate_up = qt; an.t_down = qt; an.n_routed = 6; an.has_shared = false;
+            an.weights = bW; an.x = bX; an.y = bYn; an.scratch = scrn;
+            mq::encode_moe_verify_routed(e, an, utbl, ptbl, nv, 0, indb);
+            e.wait();
+          }
+          int diff = 0;
+          const uint32_t* u1 = (const uint32_t*)bY1.cpu(), *un = (const uint32_t*)bYn.cpu();
+          int maxu = 0; float maxd = 0; const float *f1 = (const float*)bY1.cpu(), *fn = (const float*)bYn.cpu();
+          for (int i = 0; i < nv * D; i++) if (u1[i] != un[i]) { diff++; maxu = std::max(maxu, std::abs((int)u1[i] - (int)un[i])); maxd = std::max(maxd, std::fabs(f1[i] - fn[i])); }
+          printf("  bitwise moe_verify_d_dedup %-7s (n=%d): %d/%d differ max_ulp=%d max_abs=%.2e %s\n",
+                 mq::type_name(qt), nv, diff, nv * D, maxu, maxd, diff ? "DIFF" : "BIT-EXACT");
+          if (diff) fails++;
+          dev.release(arena); dev.release(bX); dev.release(bW); dev.release(bY1); dev.release(bYn);
+          dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl); dev.release(indb);
+        }
+      }
+      if (prev_env) setenv("MACSEEK_MOE_D_DEDUP", saved_env.c_str(), 1);
+      else unsetenv("MACSEEK_MOE_D_DEDUP");
     }
   }
   printf(fails ? "FAILED (%d)\n" : "all OK\n", fails);

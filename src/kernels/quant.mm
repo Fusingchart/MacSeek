@@ -702,23 +702,51 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
     }
   }
   if (part == 0) e.barrier();
-  // 2) Batched 2D-grid routed down: grid = (tiles, n, 1), exact same u-interleaved loop as n=1.
+  // 2) Routed down: optional MACSEEK_MOE_D_DEDUP=1 threadgroup-replay dedup (ks==1, n>=2, supported types);
+  // fallback to batched 2D-grid q_moe_down_t_r_b with exact u-interleaved loop.
   if (part == 0 || part == 2) {
-    const int nr = a.d_nr > 0 ? a.d_nr : (int)env_d_nr;
-    const int nr_use = (nr == 2 || nr == 4) ? nr : 4;
-    const int ks = (int)env_d_ks, rsg = a.d_rsg > 0 ? a.d_rsg : (int)env_d_rsg;
-    const int rows_per_tg = nr_use * rsg;
-    args.ksplit = ks;
+    const int ks = (int)env_d_ks;
     const int ti = (int)a.t_down;
-    void* p = (ti >= 0 && ti < 48) ? pso_dr[ti][nr_use] : nullptr;
-    if (!p) {
-      p = Device::get().pipeline(std::string("q_moe_down_t_r_b_") + r_d + "_r" + std::to_string(nr_use));
-      if (ti >= 0 && ti < 48) pso_dr[ti][nr_use] = p;
+    static void* pso_dr_dedup[48] = {};
+    const bool d_dedup_supported =
+        (a.t_down == QType::IQ1_S || a.t_down == QType::IQ2_XXS || a.t_down == QType::Q3_K ||
+         a.t_down == QType::Q4_K || a.t_down == QType::MXFP4);
+    const bool d_dedup = (env_int("MACSEEK_MOE_D_DEDUP", 0) != 0) && n >= 2 && ks == 1 && d_dedup_supported;
+    if (d_dedup) {
+      args.ksplit = 1;
+      args.tiles = ind_buf ? 1u : 0u;
+      void* p = (ti >= 0 && ti < 48) ? pso_dr_dedup[ti] : nullptr;
+      if (!p) {
+        p = Device::get().pipeline(std::string("q_moe_down_t_r_dedup_") + r_d);
+        if (ti >= 0 && ti < 48) pso_dr_dedup[ti] = p;
+      }
+      const int qk = (a.t_down == QType::MXFP4) ? 32 : 256;
+      const int lpb = (a.t_down == QType::MXFP4) ? 4 : 16;
+      const int max_t = (a.t_down == QType::MXFP4) ? 4 : 8;
+      const int chunk_t = std::min(n, max_t);
+      const int nb = kExpertInter / qk;
+      const size_t tg_bytes = (size_t)chunk_t * a.n_routed * nb * lpb * sizeof(float);
+      e.set_pipeline(p);
+      e.set_buffer(0, a.scratch); e.set_buffer(1, a.y); e.set_value(2, args);
+      e.set_buffer(4, uniq_table); e.set_buffer(5, ind_buf ? ind_buf : uniq_table);
+      e.set_threadgroup_memory(0, tg_bytes);
+      e.dispatch_groups(kExpertDim, 1, 1, 32);
+    } else {
+      const int nr = a.d_nr > 0 ? a.d_nr : (int)env_d_nr;
+      const int nr_use = (nr == 2 || nr == 4) ? nr : 4;
+      const int rsg = a.d_rsg > 0 ? a.d_rsg : (int)env_d_rsg;
+      const int rows_per_tg = nr_use * rsg;
+      args.ksplit = ks;
+      void* p = (ti >= 0 && ti < 48) ? pso_dr[ti][nr_use] : nullptr;
+      if (!p) {
+        p = Device::get().pipeline(std::string("q_moe_down_t_r_b_") + r_d + "_r" + std::to_string(nr_use));
+        if (ti >= 0 && ti < 48) pso_dr[ti][nr_use] = p;
+      }
+      e.set_pipeline(p);
+      e.set_buffer(0, a.scratch); e.set_buffer(1, a.y); e.set_value(2, args); e.set_buffer(4, ptr_table);
+      e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
+      e.dispatch_groups(n, (kExpertDim + rows_per_tg - 1) / rows_per_tg, 1, 32 * rsg * ks);
     }
-    e.set_pipeline(p);
-    e.set_buffer(0, a.scratch); e.set_buffer(1, a.y); e.set_value(2, args); e.set_buffer(4, ptr_table);
-    e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
-    e.dispatch_groups(n, (kExpertDim + rows_per_tg - 1) / rows_per_tg, 1, 32 * rsg * ks);
   }
 }
 
