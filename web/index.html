@@ -64,8 +64,9 @@ header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-expanded="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
-header .acts button:hover:focus-visible, header .acts button[aria-expanded="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+header .acts button:not(:disabled):hover, header .acts button[aria-expanded="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:not(:disabled):hover:focus-visible, header .acts button[aria-expanded="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+header .acts button:disabled { color: var(--mute); border-color: var(--mute); cursor: not-allowed; }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
@@ -91,9 +92,10 @@ main.nosettings .chat { border-right: none; }
 .msg .tools { display: flex; flex-wrap: wrap; gap: 0; margin-top: 12px; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: 28px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
-.msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:not(:disabled):hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:disabled { color: var(--mute); border-color: var(--mute); cursor: not-allowed; }
 .msg .tools button:focus-visible { position: relative; z-index: 1; }
-.msg .tools button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.msg .tools button:not(:disabled):hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
@@ -109,7 +111,7 @@ details.think[open] summary:focus-visible { outline: 2px solid var(--paper); out
 details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-wrap; font-size: 13px; max-height: 360px; overflow-y: auto; }
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
-.cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
+.cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
 @media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
 .err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
 
@@ -536,11 +538,12 @@ function metaHtml(m) {
 function toolsHtml(role, idx) {
   const num = idx + 1;
   const roleLabel = role === "user" ? "user" : "model";
+  const dis = busy ? " disabled" : "";
   return `<div class="tools">` +
     (role === "assistant"
-      ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}">COPY</button><button type="button" data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}">REGEN</button>`
-      : `<button type="button" data-act="edit" data-i="${idx}" aria-label="Edit user message ${num}">EDIT</button>`) +
-    `<button type="button" data-act="del" data-i="${idx}" aria-label="Delete ${roleLabel} message ${num}">DELETE</button></div>`;
+      ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}"${dis}>COPY</button><button type="button" data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}"${dis}>REGEN</button>`
+      : `<button type="button" data-act="edit" data-i="${idx}" aria-label="Edit user message ${num}"${dis}>EDIT</button>`) +
+    `<button type="button" data-act="del" data-i="${idx}" aria-label="Delete ${roleLabel} message ${num}"${dis}>DELETE</button></div>`;
 }
 function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
 function ensureThinkSlot(slots, state, openByDefault) {
@@ -583,25 +586,32 @@ function patchProgressSlot(slots, state, m) {
       meta.appendChild(span);
       const prog = document.createElement("div");
       prog.className = "progress";
+      prog.setAttribute("role", "progressbar");
+      prog.setAttribute("aria-label", "Prefill progress");
+      prog.setAttribute("aria-valuemin", "0");
+      prog.setAttribute("aria-valuemax", "100");
       const bar = document.createElement("i");
       prog.appendChild(bar);
       slots.progress.appendChild(meta);
       slots.progress.appendChild(prog);
       slots.progressLabel = b;
+      slots.progressEl = prog;
       slots.progressBar = bar;
     }
     if (state.progress !== m.progress) {
       slots.progressLabel.textContent = m.progress;
       state.progress = m.progress;
     }
-    const pct = m.progressPct || 0;
+    const pct = Math.max(0, Math.min(100, Number(m.progressPct) || 0));
     if (state.progressPct !== pct) {
       slots.progressBar.style.width = pct + "%";
+      slots.progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
       state.progressPct = pct;
     }
   } else if (slots.progressLabel) {
     slots.progress.textContent = "";
     slots.progressLabel = null;
+    slots.progressEl = null;
     slots.progressBar = null;
     state.progress = null;
     state.progressPct = null;
@@ -634,7 +644,7 @@ function createMsgNode(m, idx, live) {
     meta: makeSlot("slot-meta"),
     tools: makeSlot("slot-tools"),
     thinkDetails: null, thinkSummarySpan: null, thinkTextNode: null,
-    progressLabel: null, progressBar: null,
+    progressLabel: null, progressEl: null, progressBar: null,
   };
   const state = {
     msg: m, idx, slots,
@@ -656,7 +666,7 @@ function createMsgNode(m, idx, live) {
   }
   if (m.error) slots.err.innerHTML = `<div class="err">ERROR · ${esc(m.error)}</div>`;
   if (live) {
-    slots.cursor.innerHTML = `<span class="cursor"></span>`;
+    slots.cursor.innerHTML = `<span class="cursor" aria-hidden="true"></span>`;
   } else {
     slots.meta.innerHTML = metaHtml(m.meta);
     slots.tools.innerHTML = toolsHtml("assistant", idx);
@@ -774,6 +784,8 @@ function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  $("#newchat").disabled = b;
+  document.querySelectorAll("#log .msg .tools button").forEach((btn) => { btn.disabled = b; });
 }
 function buildBody() {
   const out = [];
