@@ -306,7 +306,11 @@ function createHarness(initialMsgs = [], opts = {}) {
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "e-storage",
+    "sidebar-tabs", "tab-btn-settings", "tab-btn-engine", "tab-settings", "tab-engine",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec", "e-storage",
+    "e-hit-rate", "e-hit-prog", "e-hit-bar", "e-hits-misses", "e-evictions", "e-prefetch",
+    "e-residency", "e-arena", "e-slots", "e-ssd-read", "e-io-stall",
+    "e-spec-status", "e-spec-steps", "e-spec-drafts", "e-spec-acc",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
     "api-base", "api-curl",
@@ -314,8 +318,20 @@ function createHarness(initialMsgs = [], opts = {}) {
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
   }
+  const tabSettingsBtn = byId.get("tab-btn-settings");
+  tabSettingsBtn.setAttribute("role", "tab");
+  tabSettingsBtn.dataset.tab = "settings";
+  tabSettingsBtn.setAttribute("aria-selected", "true");
+  tabSettingsBtn.setAttribute("tabindex", "0");
+  const tabEngineBtn = byId.get("tab-btn-engine");
+  tabEngineBtn.setAttribute("role", "tab");
+  tabEngineBtn.dataset.tab = "engine";
+  tabEngineBtn.setAttribute("aria-selected", "false");
+  tabEngineBtn.setAttribute("tabindex", "-1");
+  byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
+  byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
   byId.get("storage-warn").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
@@ -349,7 +365,12 @@ function createHarness(initialMsgs = [], opts = {}) {
       }
       return null;
     },
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => {
+      if (sel === "#sidebar-tabs button[role='tab']" || sel === "#sidebar-tabs button") {
+        return [byId.get("tab-btn-settings"), byId.get("tab-btn-engine")];
+      }
+      return [];
+    },
     addEventListener: (type, fn) => {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
@@ -412,7 +433,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -800,6 +821,83 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("sidebar tabs support roving-tabindex ArrowLeft/ArrowRight/Home/End navigation", () => {
+  const h = createHarness();
+  const tabList = h.byId.get("sidebar-tabs");
+  const settingsBtn = h.byId.get("tab-btn-settings");
+  const engineBtn = h.byId.get("tab-btn-engine");
+  const settingsPanel = h.byId.get("tab-settings");
+  const enginePanel = h.byId.get("tab-engine");
+  const focused = [];
+  settingsBtn.focus = () => focused.push("settings");
+  engineBtn.focus = () => focused.push("engine");
+
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "0");
+  assert.equal(engineBtn.getAttribute("aria-selected"), "false");
+  assert.equal(engineBtn.getAttribute("tabindex"), "-1");
+  assert.equal(settingsPanel.hidden, false);
+  assert.equal(enginePanel.hidden, true);
+
+  tabList.dispatchEvent({ type: "keydown", key: "ArrowRight", target: settingsBtn, preventDefault() {} });
+  assert.equal(engineBtn.getAttribute("aria-selected"), "true");
+  assert.equal(engineBtn.getAttribute("tabindex"), "0");
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "false");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "-1");
+  assert.equal(settingsPanel.hidden, true);
+  assert.equal(enginePanel.hidden, false);
+
+  tabList.dispatchEvent({ type: "keydown", key: "ArrowLeft", target: engineBtn, preventDefault() {} });
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "0");
+
+  tabList.dispatchEvent({ type: "keydown", key: "End", target: settingsBtn, preventDefault() {} });
+  assert.equal(engineBtn.getAttribute("aria-selected"), "true");
+
+  tabList.dispatchEvent({ type: "keydown", key: "Home", target: engineBtn, preventDefault() {} });
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.deepEqual(focused, ["engine", "settings", "engine", "settings"]);
+});
+
+test("refreshStats renders live telemetry and handles empty EchoBackend payload cleanly", async () => {
+  const h = createHarness();
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "decode",
+      generated: 42,
+      decode_tok_s: 14.25,
+      context_used: 1200,
+      context_max: 204800,
+      requests: 3,
+      last: { prompt_n: 1000, cache_n: 800, prompt_ms: 500, predicted_n: 42, predicted_ms: 2947 },
+      cache: { hits: 90, misses: 10, hit_rate: 0.9, evictions: 4, prefetch_issued: 20, prefetch_used: 15 },
+      arena: { bytes: 32 * 1073741824, slots: 1000, pinned: 250, resident: true },
+      io: { bytes_read: 512 * 1048576, stream_bytes: 0, stall_ms: 12.4 },
+      spec: { enabled: true, active: true, k: 4, steps: 10, drafts_accepted: 18, drafts_proposed: 30 },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("phase").textContent, "DECODE 14.3 TOK/S");
+  assert.equal(h.byId.get("e-kv").textContent, "80.0% REUSED");
+  assert.equal(h.byId.get("e-hit-rate").textContent, "90.0%");
+  assert.equal(h.byId.get("e-hit-bar").style.width, "90.0%");
+  assert.equal(h.byId.get("e-residency").textContent, "RESIDENT");
+  assert.equal(h.byId.get("e-arena").textContent, "32.0 GIB");
+  assert.equal(h.byId.get("e-spec-status").textContent, "ACTIVE · K=4");
+  assert.equal(h.byId.get("e-spec-acc").textContent, "60.0%");
+
+  // EchoBackend empty {} payload must render dashes without going OFFLINE
+  h.setFetch(async () => ({ ok: true, json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("phase").textContent, "IDLE");
+  assert.equal(h.byId.get("dot").className, "dot");
+  assert.equal(h.byId.get("e-hit-rate").textContent, "—");
+  assert.equal(h.byId.get("e-residency").textContent, "—");
+  assert.equal(h.byId.get("e-spec-status").textContent, "—");
 });
 
 test("retry and trim-retry truncate from index i onward to preserve turn order on non-final errors", async () => {
