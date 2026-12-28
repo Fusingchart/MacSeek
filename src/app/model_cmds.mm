@@ -231,7 +231,6 @@ int cmd_bench(int argc, char** argv) {
         reach[0] = 1.0f;
         for (int j = 1; j < k; j++) reach[j] = reach[j - 1] * pred_p[j];
         keep = m.verify_step(in_buf, k, out_buf, out_m, reach);
-        if (keep == 1) drafter.record_c2_check(out_buf[0]);
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);

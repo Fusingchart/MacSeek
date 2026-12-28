@@ -49,11 +49,6 @@ class SpecDrafter {
     reset_stats();
   }
 
-  void set_tokenizer(const tok::Tokenizer* tok) {
-    tok_ = tok;
-    if (tok_ && o_.use_byte && head_b6_.empty()) head_b6_.assign(kByteSize, -1);
-  }
-
   void reset() {
     hist_.clear();
     prev_occ_.clear();
@@ -95,7 +90,6 @@ class SpecDrafter {
       tier_pred_sum_[i] = p_sum[i];
       tier_hit_sum_[i] = h_sum[i];
     }
-    c2_cand_ = -1; c2_checks_ = 0; c2_hits_ = 0;
   }
 
   void mark_prompt_end() {
@@ -206,7 +200,6 @@ class SpecDrafter {
     if (out_p) out_p[0] = 1.0f;
     tier_used = 0;
     last_prop_pos_ = -1;
-    c2_cand_ = -1;
     const int N = (int)hist_.size();
     if (N < 2) return 1;
     const bool has_cur = (hist_.back() == cur_tok);
@@ -263,10 +256,8 @@ class SpecDrafter {
         cur = prev_occ_[cur];
       }
       if (n_votes > 0) {
-        int bi = 0, b2 = -1;
+        int bi = 0;
         for (int v = 1; v < n_votes; v++) if (vote_w[v] > vote_w[bi]) bi = v;
-        for (int v = 0; v < n_votes; v++) if (v != bi && (b2 < 0 || vote_w[v] > vote_w[b2])) b2 = v;
-        if (b2 >= 0) c2_cand_ = vote_tok[b2];
         best_pos = vote_pos[bi];
         best_L = vote_L[bi];
         best_walked = walked;
@@ -438,10 +429,6 @@ class SpecDrafter {
           const auto& e = tri_[mix64(tkey) & (kTriSize - 1)];
           if (e.tag == (tkey ^ 0x9e3779b97f4a7c15ull) && e.total >= 1) {
             int bi = best_slot(e);
-            if (max_len == 1 && c2_cand_ < 0 && bi >= 0) {
-              int b2 = second_slot(e, bi);
-              if (b2 >= 0) c2_cand_ = e.next[b2];
-            }
             if (bi >= 0 && e.cnt[bi] >= 2 && (float)e.cnt[bi] >= 0.60f * (float)e.total) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 1.0f);
@@ -486,10 +473,6 @@ class SpecDrafter {
           const auto& e = bi_[mix64(bkey) & (kBiSize - 1)];
           if (e.tag == bkey && e.total >= 1) {
             int bi = best_slot(e);
-            if (max_len == 1 && c2_cand_ < 0 && bi >= 0) {
-              int b2 = second_slot(e, bi);
-              if (b2 >= 0) c2_cand_ = e.next[b2];
-            }
             if (bi >= 0 && e.cnt[bi] >= 4 && (float)e.cnt[bi] >= 0.72f * (float)e.total &&
                 (e.forced[bi] * 2 >= e.cnt[bi] || (e.ambig[bi] == 0 && e.cnt[bi] >= 8))) {
               nxt = e.next[bi];
@@ -596,16 +579,9 @@ class SpecDrafter {
     }
   }
 
-  void record_c2_check(int32_t true_next) {
-    if (c2_cand_ >= 0) { c2_checks_++; if (true_next == c2_cand_) c2_hits_++; }
-  }
-  long c2_hits() const { return c2_hits_; }
-  long c2_checks() const { return c2_checks_; }
-
   long tier_props(int t) const { return (t >= 1 && t < kNumTiers) ? tier_props_[t] : 0; }
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
-  float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
 
  private:
   static constexpr int kNumTiers = 9;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Ind
@@ -713,12 +689,6 @@ class SpecDrafter {
     for (int i = 0; i < 4; i++) if (e.cnt[i] > bc) { bc = e.cnt[i]; bi = i; }
     return bi;
   }
-  static inline int second_slot(const Top4Entry& e, int best) {
-    int b2 = -1;
-    uint16_t bc = 0;
-    for (int i = 0; i < 4; i++) if (i != best && e.cnt[i] > bc) { bc = e.cnt[i]; b2 = i; }
-    return b2;
-  }
   float cal_factor(int tier) const {
     if (!o_.adaptive || tier < 1 || tier >= kNumTiers) return 1.0f;
     return std::clamp(tier_hit_sum_[tier] / std::max(tier_pred_sum_[tier], 1.0f), 0.35f, 1.35f);
@@ -750,8 +720,6 @@ class SpecDrafter {
   int cursor_pos_ = -1;
   int cursor_stale_ = 0;
   mutable int last_prop_pos_ = -1;
-  mutable int32_t c2_cand_ = -1;
-  long c2_checks_ = 0, c2_hits_ = 0;
   float cost_hit_[9] = {};
   float cost_miss_[9] = {};
   int k_seen_[9] = {};
