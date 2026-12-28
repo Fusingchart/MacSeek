@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -82,39 +83,82 @@ long long pread_full(int fd, void* dst, size_t len, uint64_t off) {
 
 // ---- buffered sequential reader over pread (headers are a few MB; no mmap) ----
 namespace {
+struct ScopedFd {
+  int fd = -1;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() { if (fd >= 0) close(fd); }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
 struct Reader {
-  int fd; uint64_t pos; uint64_t size; std::vector<char> buf; uint64_t buf_pos = 0; size_t buf_len = 0; std::string path;
-  Reader(int fd, uint64_t size, const std::string& p) : fd(fd), pos(0), size(size), buf(4 << 20), path(p) {}
-  uint64_t remaining() const { return pos <= size ? size - pos : 0; }
-  [[noreturn]] void fail(const char* what) {
-    throw std::runtime_error("gguf: " + path + ": parse error (" + what + ") at offset " + std::to_string(pos));
+  int fd;
+  uint64_t pos = 0;
+  uint64_t fsize = 0;
+  std::vector<char> buf;
+  uint64_t buf_pos = 0;
+  size_t buf_len = 0;
+  std::string path;
+  bool ok = true;
+  std::string err;
+
+  Reader(int fd, const std::string& p, uint64_t file_size)
+      : fd(fd),
+        fsize(file_size),
+        buf((size_t)std::min<uint64_t>(std::max<uint64_t>(file_size, 4096), 4ull << 20)),
+        path(p) {}
+
+  uint64_t remaining() const { return pos <= fsize ? fsize - pos : 0; }
+
+  bool fail(const char* what) {
+    if (ok) {
+      ok = false;
+      err = path + ": parse error (" + what + ") at offset " + std::to_string(pos);
+    }
+    return false;
   }
-  void read(void* dst, size_t n) {
+
+  bool read(void* dst, size_t n) {
+    if (!ok) return false;
     char* d = (char*)dst;
     while (n) {
       if (pos < buf_pos || pos >= buf_pos + buf_len) {
         long long r = pread_full(fd, buf.data(), buf.size(), pos);
-        if (r <= 0) fail("unexpected EOF");
-        buf_pos = pos; buf_len = (size_t)r;
+        if (r <= 0) return fail("unexpected EOF");
+        buf_pos = pos;
+        buf_len = (size_t)r;
       }
       size_t avail = (size_t)(buf_pos + buf_len - pos), take = avail < n ? avail : n;
       memcpy(d, buf.data() + (pos - buf_pos), take);
-      d += take; n -= take; pos += take;
+      d += take;
+      n -= take;
+      pos += take;
     }
+    return true;
   }
-  template <class T> T get() { T v; read(&v, sizeof v); return v; }
-  std::string str() {
-    uint64_t n = get<uint64_t>();
-    if (n > (1ull << 30) || n > remaining()) fail("string too long");
-    std::string s((size_t)n, '\0');
-    if (n) read(s.data(), (size_t)n);
-    return s;
+  bool skip_bytes(uint64_t n) {
+    if (!ok) return false;
+    if (n > fsize || pos > fsize - n) return fail("unexpected EOF");
+    pos += n;
+    return true;
+  }
+
+  template <class T> bool get(T& v) { return read(&v, sizeof v); }
+
+  bool str(std::string& s) {
+    uint64_t n = 0;
+    if (!get(n)) return false;
+    if (n > (1ull << 30)) return fail("string too long");
+    if (n > fsize || pos > fsize - n) return fail("unexpected EOF");
+    s.resize((size_t)n);
+    if (n && !read(s.data(), (size_t)n)) return false;
+    return true;
   }
 };
 
-static constexpr int kMaxArrDepth = 16;
+constexpr int kMaxArrayDepth = 16;
 
-size_t min_value_bytes(KvType t) {
+size_t scalar_size(KvType t) {
   switch (t) {
     case KvType::U8:
     case KvType::I8:
@@ -126,54 +170,176 @@ size_t min_value_bytes(KvType t) {
     case KvType::F32: return 4;
     case KvType::U64:
     case KvType::I64:
-    case KvType::F64:
-    case KvType::STR: return 8;
-    case KvType::ARR: return 12;
+    case KvType::F64: return 8;
+    default: return 0;
   }
-  return 0;
 }
 
-void read_scalar(Reader& r, KvType t, KvValue& v) {
+bool skip_str(Reader& r) {
+  uint64_t n = 0;
+  if (!r.get(n)) return false;
+  if (n > (1ull << 30)) return r.fail("string too long");
+  return r.skip_bytes(n);
+}
+
+bool skip_value(Reader& r, KvType t, int depth = 0) {
+  if (depth >= kMaxArrayDepth) return r.fail("nested array too deep");
+  if (t == KvType::STR) return skip_str(r);
+  if (t == KvType::ARR) {
+    uint32_t raw_at = 0;
+    uint64_t n = 0;
+    if (!r.get(raw_at) || !r.get(n)) return false;
+    if (n > (1ull << 32)) return r.fail("array too long");
+    KvType at = (KvType)raw_at;
+    uint64_t rem = r.remaining();
+    if (size_t sz = scalar_size(at)) {
+      if (n > UINT64_MAX / sz || n > rem / sz) return r.fail("array too long");
+      return r.skip_bytes(n * sz);
+    }
+    if (at == KvType::STR) {
+      if (n > rem / 8) return r.fail("unexpected EOF");
+      for (uint64_t k = 0; k < n; k++) if (!skip_str(r)) return false;
+      return true;
+    }
+    if (at == KvType::ARR) {
+      if (n > rem / 12) return r.fail("unexpected EOF");
+      for (uint64_t k = 0; k < n; k++) if (!skip_value(r, KvType::ARR, depth + 1)) return false;
+      return true;
+    }
+    return r.fail("bad array element type");
+  }
+  if (size_t sz = scalar_size(t)) return r.skip_bytes(sz);
+  return r.fail("bad scalar type");
+}
+
+bool read_int_scalar(Reader& r, KvType t, int64_t& out) {
+  switch (t) {
+    case KvType::U8: { uint8_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::I8: { int8_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::U16: { uint16_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::I16: { int16_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::U32: { uint32_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::I32: { int32_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::U64: { uint64_t x = 0; if (!r.get(x)) return false; out = (int64_t)x; return true; }
+    case KvType::I64: { int64_t x = 0; if (!r.get(x)) return false; out = x; return true; }
+    case KvType::BOOL: { uint8_t x = 0; if (!r.get(x)) return false; out = x ? 1 : 0; return true; }
+    default: return r.fail("bad scalar type");
+  }
+}
+
+bool read_scalar(Reader& r, KvType t, KvValue& v) {
   v.type = t;
   switch (t) {
-    case KvType::U8: v.u = r.get<uint8_t>(); v.i = (int64_t)v.u; break;
-    case KvType::I8: v.i = r.get<int8_t>(); v.u = (uint64_t)v.i; break;
-    case KvType::U16: v.u = r.get<uint16_t>(); v.i = (int64_t)v.u; break;
-    case KvType::I16: v.i = r.get<int16_t>(); v.u = (uint64_t)v.i; break;
-    case KvType::U32: v.u = r.get<uint32_t>(); v.i = (int64_t)v.u; break;
-    case KvType::I32: v.i = r.get<int32_t>(); v.u = (uint64_t)v.i; break;
-    case KvType::U64: v.u = r.get<uint64_t>(); v.i = (int64_t)v.u; break;
-    case KvType::I64: v.i = r.get<int64_t>(); v.u = (uint64_t)v.i; break;
-    case KvType::BOOL: v.u = r.get<uint8_t>() ? 1 : 0; v.i = (int64_t)v.u; break;
-    case KvType::F32: v.f = r.get<float>(); return;
-    case KvType::F64: v.f = r.get<double>(); return;
-    case KvType::STR: v.s = r.str(); return;
-    default: r.fail("bad scalar type");
+    case KvType::U8: { uint8_t x = 0; if (!r.get(x)) return false; v.u = x; v.i = (int64_t)v.u; break; }
+    case KvType::I8: { int8_t x = 0; if (!r.get(x)) return false; v.i = x; v.u = (uint64_t)v.i; break; }
+    case KvType::U16: { uint16_t x = 0; if (!r.get(x)) return false; v.u = x; v.i = (int64_t)v.u; break; }
+    case KvType::I16: { int16_t x = 0; if (!r.get(x)) return false; v.i = x; v.u = (uint64_t)v.i; break; }
+    case KvType::U32: { uint32_t x = 0; if (!r.get(x)) return false; v.u = x; v.i = (int64_t)v.u; break; }
+    case KvType::I32: { int32_t x = 0; if (!r.get(x)) return false; v.i = x; v.u = (uint64_t)v.i; break; }
+    case KvType::U64: { uint64_t x = 0; if (!r.get(x)) return false; v.u = x; v.i = (int64_t)v.u; break; }
+    case KvType::I64: { int64_t x = 0; if (!r.get(x)) return false; v.i = x; v.u = (uint64_t)v.i; break; }
+    case KvType::BOOL: { uint8_t x = 0; if (!r.get(x)) return false; v.u = x ? 1 : 0; v.i = (int64_t)v.u; break; }
+    case KvType::F32: { float x = 0; if (!r.get(x)) return false; v.f = x; return true; }
+    case KvType::F64: { double x = 0; if (!r.get(x)) return false; v.f = x; return true; }
+    case KvType::STR: return r.str(v.s);
+    default: return r.fail("bad scalar type");
   }
   v.f = (t == KvType::U64) ? (double)v.u : (double)v.i;
+  return true;
 }
 
-void read_value(Reader& r, KvType t, KvValue& v, int depth = 0) {
-  if (t != KvType::ARR) { read_scalar(r, t, v); return; }
-  if (depth >= kMaxArrDepth) r.fail("array nesting too deep");
+bool read_value(Reader& r, KvType t, KvValue& v, int depth = 0) {
+  if (t != KvType::ARR) return read_scalar(r, t, v);
+  if (depth >= kMaxArrayDepth) return r.fail("nested array too deep");
   v.type = KvType::ARR;
-  v.arr_type = (KvType)r.get<uint32_t>();
-  uint64_t n = r.get<uint64_t>();
-  size_t elem_min = min_value_bytes(v.arr_type);
-  if (!elem_min) r.fail("bad array element type");
-  if (n > (1ull << 32) || n > r.remaining() / elem_min) r.fail("array too long");
+  uint32_t raw_at = 0;
+  uint64_t n = 0;
+  if (!r.get(raw_at) || !r.get(n)) return false;
+  v.arr_type = (KvType)raw_at;
+  if (n > (1ull << 32)) return r.fail("array too long");
+  uint64_t rem = r.remaining();
   switch (v.arr_type) {
-    case KvType::STR: v.as.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.as[k] = r.str(); break;
-    case KvType::F32: v.af.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<float>(); break;
-    case KvType::F64: v.af.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<double>(); break;
-    case KvType::ARR: v.aa.resize((size_t)n); for (uint64_t k = 0; k < n; k++) read_value(r, KvType::ARR, v.aa[k], depth + 1); break;
+    case KvType::STR:
+      if (n > rem / 8) return r.fail("unexpected EOF");
+      v.as.resize((size_t)n);
+      for (uint64_t k = 0; k < n; k++) if (!r.str(v.as[(size_t)k])) return false;
+      return true;
+    case KvType::F32:
+      if (n > rem / 4) return r.fail("unexpected EOF");
+      v.af.resize((size_t)n);
+      for (uint64_t k = 0; k < n; k++) { float x = 0; if (!r.get(x)) return false; v.af[(size_t)k] = x; }
+      return true;
+    case KvType::F64:
+      if (n > rem / 8) return r.fail("unexpected EOF");
+      v.af.resize((size_t)n);
+      for (uint64_t k = 0; k < n; k++) { double x = 0; if (!r.get(x)) return false; v.af[(size_t)k] = x; }
+      return true;
+    case KvType::ARR:
+      if (n > rem / 12) return r.fail("unexpected EOF");
+      v.aa.resize((size_t)n);
+      for (uint64_t k = 0; k < n; k++) if (!read_value(r, KvType::ARR, v.aa[(size_t)k], depth + 1)) return false;
+      return true;
     default: {
+      size_t sz = scalar_size(v.arr_type);
+      if (!sz) return r.fail("bad array element type");
+      if (n > rem / sz) return r.fail("unexpected EOF");
       v.ai.resize((size_t)n);
-      for (uint64_t k = 0; k < n; k++) { KvValue e; read_scalar(r, v.arr_type, e); v.ai[k] = e.i; }
+      for (uint64_t k = 0; k < n; k++) if (!read_int_scalar(r, v.arr_type, v.ai[(size_t)k])) return false;
+      return true;
     }
   }
 }
+
+[[noreturn]] void throw_parse(const std::string& msg) {
+  throw std::runtime_error("gguf: " + msg);
+}
 }  // namespace
+
+bool read_gguf_metadata(const std::string& path,
+                        const std::unordered_set<std::string>* keys,
+                        std::unordered_map<std::string, KvValue>& out,
+                        std::string* err) {
+  out.clear();
+  auto set_err = [&](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) return set_err(path + ": cannot open: " + strerror(errno));
+  ScopedFd sfd(fd);
+  struct stat st;
+  if (fstat(fd, &st) != 0) return set_err(path + ": stat failed: " + strerror(errno));
+  if (st.st_size < 0) return set_err(path + ": invalid file size");
+
+  Reader r(fd, path, (uint64_t)st.st_size);
+  char magic[4];
+  if (!r.read(magic, 4)) return set_err(r.err);
+  if (memcmp(magic, "GGUF", 4) != 0) { r.fail("bad magic"); return set_err(r.err); }
+  uint32_t ver = 0;
+  if (!r.get(ver)) return set_err(r.err);
+  if (ver < 2) { r.fail("unsupported version"); return set_err(r.err); }
+  uint64_t nt = 0, nkv = 0;
+  if (!r.get(nt) || !r.get(nkv)) return set_err(r.err);
+  (void)nt;
+  uint64_t rem = r.pos <= r.fsize ? r.fsize - r.pos : 0;
+  if (nkv > rem / 12) { r.fail("unexpected EOF"); return set_err(r.err); }
+
+  for (uint64_t k = 0; k < nkv; k++) {
+    std::string key;
+    uint32_t raw_t = 0;
+    if (!r.str(key) || !r.get(raw_t)) return set_err(r.err);
+    KvType t = (KvType)raw_t;
+    bool want = (!keys || keys->count(key)) && !out.count(key);
+    if (!want) {
+      if (!skip_value(r, t)) return set_err(r.err);
+    } else {
+      KvValue v;
+      if (!read_value(r, t, v)) return set_err(r.err);
+      out.emplace(std::move(key), std::move(v));
+    }
+  }
+  return true;
+}
 
 bool Gguf::exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 
@@ -236,22 +402,31 @@ Gguf::~Gguf() {
 
 void Gguf::parse_file(int split) {
   File& f = files_[split];
-  Reader r(f.fd, f.size, f.path);
-  char magic[4]; r.read(magic, 4);
-  if (memcmp(magic, "GGUF", 4) != 0) r.fail("bad magic");
-  uint32_t ver = r.get<uint32_t>();
-  if (ver < 2) r.fail("unsupported version");
+  Reader r(f.fd, f.path, f.size);
+  char magic[4];
+  if (!r.read(magic, 4)) throw_parse(r.err);
+  if (memcmp(magic, "GGUF", 4) != 0) { r.fail("bad magic"); throw_parse(r.err); }
+  uint32_t ver = 0;
+  if (!r.get(ver)) throw_parse(r.err);
+  if (ver < 2) { r.fail("unsupported version"); throw_parse(r.err); }
   if (split == 0) version_ = ver;
-  uint64_t nt = r.get<uint64_t>(), nkv = r.get<uint64_t>();
+  uint64_t nt = 0, nkv = 0;
+  if (!r.get(nt) || !r.get(nkv)) throw_parse(r.err);
+  if (nkv > r.remaining() / 12) { r.fail("unexpected EOF"); throw_parse(r.err); }
   uint32_t align = 32;
   for (uint64_t k = 0; k < nkv; k++) {
-    std::string key = r.str();
-    KvType t = (KvType)r.get<uint32_t>();
-    KvValue v; read_value(r, t, v);
+    std::string key;
+    uint32_t raw_t = 0;
+    if (!r.str(key) || !r.get(raw_t)) throw_parse(r.err);
+    KvType t = (KvType)raw_t;
+    KvValue v;
+    if (!read_value(r, t, v)) throw_parse(r.err);
     if (key == "general.alignment") {
       if (v.type == KvType::ARR || !v.is_int() || v.u == 0 || v.u > std::numeric_limits<uint32_t>::max() ||
-          (v.u & (v.u - 1)) != 0)
+          (v.u & (v.u - 1)) != 0) {
         r.fail("invalid general.alignment");
+        throw_parse(r.err);
+      }
       align = (uint32_t)v.u;
     }
     if (!kv_.count(key)) { kv_order_.push_back(key); kv_.emplace(key, std::move(v)); }
@@ -260,31 +435,48 @@ void Gguf::parse_file(int split) {
   size_t first = tensors_.size();
   for (uint64_t k = 0; k < nt; k++) {
     TensorInfo ti;
-    ti.name = r.str();
-    ti.n_dims = (int)r.get<uint32_t>();
-    if (ti.n_dims < 1 || ti.n_dims > 4) r.fail("bad n_dims");
+    uint32_t raw_ndims = 0, raw_type = 0;
+    if (!r.str(ti.name) || !r.get(raw_ndims)) throw_parse(r.err);
+    ti.n_dims = (int)raw_ndims;
+    if (ti.n_dims < 1 || ti.n_dims > 4) { r.fail("bad n_dims"); throw_parse(r.err); }
     for (int d = 0; d < ti.n_dims; d++) {
-      uint64_t dim = r.get<uint64_t>();
-      if (dim == 0 || dim > (uint64_t)std::numeric_limits<int64_t>::max()) r.fail("bad tensor dim");
+      uint64_t dim = 0;
+      if (!r.get(dim)) throw_parse(r.err);
+      if (dim == 0 || dim > (uint64_t)std::numeric_limits<int64_t>::max()) {
+        r.fail("bad tensor dim");
+        throw_parse(r.err);
+      }
       ti.ne[d] = (int64_t)dim;
     }
-    ti.type = (GType)r.get<uint32_t>();
+    if (!r.get(raw_type)) throw_parse(r.err);
+    ti.type = (GType)raw_type;
     const TypeInfo* info = type_info(ti.type);
-    if (!info) r.fail("unknown tensor type");
-    if ((uint64_t)ti.ne[0] % info->blck != 0) r.fail("tensor row not divisible by block size");
-    ti.offset = r.get<uint64_t>();   // relative for now
+    if (!info) { r.fail("unknown tensor type"); throw_parse(r.err); }
+    if ((uint64_t)ti.ne[0] % info->blck != 0) {
+      r.fail("tensor row not divisible by block size");
+      throw_parse(r.err);
+    }
+    if (!r.get(ti.offset)) throw_parse(r.err);   // relative for now
     ti.split = split;
     ti.nbytes = type_bytes(ti.type, (uint64_t)ti.nelements());
     tensors_.push_back(std::move(ti));
   }
   uint64_t align64 = align;
-  if (r.pos > std::numeric_limits<uint64_t>::max() - (align64 - 1)) r.fail("data offset overflow");
+  if (r.pos > std::numeric_limits<uint64_t>::max() - (align64 - 1)) {
+    r.fail("data offset overflow");
+    throw_parse(r.err);
+  }
   f.data_off = (r.pos + (align64 - 1)) & ~(align64 - 1);
   for (size_t k = first; k < tensors_.size(); k++) {
-    if (tensors_[k].offset > std::numeric_limits<uint64_t>::max() - f.data_off) r.fail("tensor offset overflow");
+    if (tensors_[k].offset > std::numeric_limits<uint64_t>::max() - f.data_off) {
+      r.fail("tensor offset overflow");
+      throw_parse(r.err);
+    }
     tensors_[k].offset += f.data_off;
-    if (tensors_[k].offset > f.size || tensors_[k].nbytes > f.size - tensors_[k].offset)
+    if (tensors_[k].offset > f.size || tensors_[k].nbytes > f.size - tensors_[k].offset) {
       r.fail("tensor data past EOF");
+      throw_parse(r.err);
+    }
   }
 }
 

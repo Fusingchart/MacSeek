@@ -26,8 +26,8 @@ enum TokenType : uint8_t {
   kTokByte = 6,
 };
 
-// Everything the tokenizer needs from the GGUF metadata. This is the swap point for the shared src/gguf parser:
-// fill a VocabData from it and call Tokenizer::init().
+// Everything the tokenizer needs from the GGUF metadata. Populated via src/gguf (ms::read_gguf_metadata)
+// or filled directly and passed to Tokenizer::init().
 struct VocabData {
   std::string model;  // tokenizer.ggml.model (must be "gpt2")
   std::string pre;    // tokenizer.ggml.pre (must be "joyai-llm" / "deepseek-v3" compatible)
@@ -39,7 +39,7 @@ struct VocabData {
   std::string chat_template;
 };
 
-// Private minimal GGUF metadata reader (only the tokenizer.* keys). Reads split 00001 in ~20 ms.
+// Reads the tokenizer.* metadata keys from a single GGUF file via ms::read_gguf_metadata (split 00001 in ~20 ms).
 bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err = nullptr);
 
 class Tokenizer {

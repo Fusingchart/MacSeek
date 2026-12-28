@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ms {
@@ -94,6 +95,14 @@ class Gguf {
   std::unordered_map<std::string, size_t> tindex_;
   uint32_t align_ = 32, version_ = 0;
 };
+
+// Read KV metadata from a single GGUF file (no split expansion, no F_NOCACHE fd, stops before the tensor table).
+// If `keys` is non-null, only keys in `*keys` are decoded into `out`; all other entries are skipped in place.
+// Returns false and sets `*err` (if non-null) on I/O or parse errors without aborting.
+bool read_gguf_metadata(const std::string& path,
+                        const std::unordered_set<std::string>* keys,
+                        std::unordered_map<std::string, KvValue>& out,
+                        std::string* err = nullptr);
 
 // pread loop: retries EINTR / short reads until len bytes or EOF. Returns bytes read (or -1 on error).
 long long pread_full(int fd, void* dst, size_t len, uint64_t off);

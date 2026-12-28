@@ -6,6 +6,7 @@
 #include "core/env.hpp"
 #include "core/timer.hpp"
 #include "store/io_pool.hpp"
+#include "store/prefetch_policy.hpp"
 
 #include <sys/mman.h>
 
@@ -551,13 +552,16 @@ void ExpertCache::record_weights(int layer, const int* counts, int n_exp) {
 }
 
 int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
-  static const int qdepth_cap = getenv("MACSEEK_PF_QDEPTH_CAP") ? atoi(getenv("MACSEEK_PF_QDEPTH_CAP")) : 0;
-  if (qdepth_cap > 0 && (int)pool_->queued_prefetch_requests() >= qdepth_cap) return 0;
+  static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
+  const int cls = layer_class_[layer];
+  const int qdepth_cap = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes).qdepth_cap;
+  const int queued = qdepth_cap > 0 ? (int)pool_->queued_prefetch_requests() : 0;
+  const int admit_limit = prefetch_admit_limit(qdepth_cap, queued, max_issue);
+  if (admit_limit == 0) return 0;
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;
-  const int cls = layer_class_[layer];
   for (int i = 0; i < n; i++) {
-    if (max_issue > 0 && issued >= max_issue) break;
+    if (admit_limit > 0 && issued >= admit_limit) break;
     uint32_t k = key(layer, ids[i]);
     if (map_[k] >= 0) continue;
     int s = take_slot_locked(cls, false, lk);

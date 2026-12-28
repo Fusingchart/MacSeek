@@ -40,6 +40,7 @@ void IoPool::submit(IoRequestPtr r) {
 
 void IoPool::submit(std::vector<IoRequestPtr>& rs) {
   size_t chunks = 0;
+  std::vector<IoRequestPtr> empty;
   {
     std::lock_guard<std::mutex> g(mu_);
     for (auto& r : rs) {
@@ -47,14 +48,24 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
       size_t gu_cnt = 0;
       for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
       r->gu_remaining.store(gu_cnt);
+      if (r->chunks.empty()) {
+        r->next = 0;
+        r->queued = false;
+        empty.push_back(std::move(r));
+        continue;
+      }
       r->next = 0; r->queued = true;
       chunks += r->chunks.size();
-      q_[r->priority ? 1 : 0].push_back(r);
+      q_[r->priority ? 1 : 0].push_back(std::move(r));
     }
   }
   if (chunks > 1) cv_.notify_all();
   else if (chunks == 1) cv_.notify_one();
   rs.clear();
+  for (auto& r : empty) {
+    if (r->on_gu_done) r->on_gu_done();
+    if (r->on_done) r->on_done(*r);
+  }
 }
 
 size_t IoPool::queued_prefetch_requests() const {
@@ -159,6 +170,7 @@ void IoPool::run(int id) {
     }
     if (r->remaining.fetch_sub(1) == 1 && r->on_done) r->on_done(*r);
   }
+  if (bb) munmap(bb, bbn);
   munmap(scratch, sb);
 }
 
