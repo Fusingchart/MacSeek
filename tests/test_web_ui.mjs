@@ -639,17 +639,21 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
 
   // User message
   const uNode = h.log.children[0];
+  assert.equal(uNode.tagName, "ARTICLE");
   assert.equal(uNode.className, "msg user");
   assert.equal(uNode.dataset.i, "0");
+  assert.equal(uNode.getAttribute("aria-label"), "User message 1");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0">EDIT</button><button type="button" data-act="del" data-i="0">DELETE</button></div>'
+    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" aria-label="Delete user message 1">DELETE</button></div>'
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
   const aNode = h.log.children[1];
+  assert.equal(aNode.tagName, "ARTICLE");
   assert.equal(aNode.className, "msg assistant");
   assert.equal(aNode.dataset.i, "1");
+  assert.equal(aNode.getAttribute("aria-label"), "Model message 2");
   assert.equal(aNode.querySelector(".slot-think").querySelector("summary").textContent, "THINKING · 21 CH");
   assert.equal(aNode.querySelector(".slot-think").querySelector(".tbody").textContent, "Check <tags> & quotes");
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
@@ -658,6 +662,6 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button type="button" data-act="copy" data-i="1">COPY</button><button type="button" data-act="regen" data-i="1">REGEN</button><button type="button" data-act="del" data-i="1">DELETE</button></div>'
+    '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
   );
 });

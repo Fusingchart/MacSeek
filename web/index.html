@@ -494,7 +494,9 @@ function md(src, depth = 0) {
       const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
       const head = row(l); i += 2; const body = [];
       while (i < lines.length && isTableRow(lines[i])) body.push(row(lines[i++]));
-      out.push(`<div class="table-wrap"><table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table></div>`);
+      const thead = `<thead><tr>${head.map((c) => `<th scope="col">${c}</th>`).join("")}</tr></thead>`;
+      const tbody = body.length ? `<tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>` : "";
+      out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
       continue;
     }
     const buf = [];
@@ -532,9 +534,13 @@ function metaHtml(m) {
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
 function toolsHtml(role, idx) {
+  const num = idx + 1;
+  const roleLabel = role === "user" ? "user" : "model";
   return `<div class="tools">` +
-    (role === "assistant" ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>` : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button type="button" data-act="del" data-i="${idx}">DELETE</button></div>`;
+    (role === "assistant"
+      ? `<button type="button" data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}">COPY</button><button type="button" data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}">REGEN</button>`
+      : `<button type="button" data-act="edit" data-i="${idx}" aria-label="Edit user message ${num}">EDIT</button>`) +
+    `<button type="button" data-act="del" data-i="${idx}" aria-label="Delete ${roleLabel} message ${num}">DELETE</button></div>`;
 }
 function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
 function ensureThinkSlot(slots, state, openByDefault) {
@@ -602,12 +608,15 @@ function patchProgressSlot(slots, state, m) {
   }
 }
 function createMsgNode(m, idx, live) {
-  const el = document.createElement("div");
+  const num = idx + 1;
+  const roleLabel = m.role === "user" ? "User" : "Model";
+  const el = document.createElement("article");
   el.className = `msg ${m.role}`;
   el.dataset.i = String(idx);
+  el.setAttribute("aria-label", `${roleLabel} message ${num}`);
   const who = document.createElement("div");
   who.className = "who";
-  who.innerHTML = `<span class="n">${pad(idx + 1)}</span><span>${m.role === "user" ? "USER" : "MODEL"}</span>`;
+  who.innerHTML = `<span class="n">${pad(num)}</span><span>${m.role === "user" ? "USER" : "MODEL"}</span>`;
   const body = document.createElement("div");
   body.className = "body";
   el.appendChild(who);
