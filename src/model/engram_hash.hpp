@@ -33,6 +33,10 @@ class EngramHasher {
   struct State {
     int32_t hist[3] = {kNone, kNone, kNone};  // hist[0] = previous token (compressed), hist[1] = the one before, ...
     int64_t pos = 0;                          // tokens consumed so far
+    bool operator==(const State& o) const {
+      return pos == o.pos && hist[0] == o.hist[0] && hist[1] == o.hist[1] && hist[2] == o.hist[2];
+    }
+    bool operator!=(const State& o) const { return !(*this == o); }
   };
 
   explicit EngramHasher(const EngramHashParams* p) : p_(p) {}

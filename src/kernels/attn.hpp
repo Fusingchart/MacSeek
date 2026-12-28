@@ -90,7 +90,13 @@ void init(State& s, const Options& o);
 // compressor partial state). Everything else in State is scratch or derived (rope tables).
 struct StateSpan { Buffer buf; size_t bytes; };
 std::vector<StateSpan> persistent_state(const State& s, int pos);
-void reset(State& s);  // zero caches + compressor state (new sequence)
+// Zero only the kRowPad (128) tail padding rows of ckv[0..3] and ikey[0..3] starting at pos / ratio (655,360 B).
+// Returns total bytes zeroed.
+size_t reset_tail(State& s, int pos);
+// Zero the kRowPad (128) tail padding rows starting at pos / ratio (655,360 B), and zero win[0..39] and cst[0..3]
+// only when pos == 0 (5,926,912 B total). Returns total bytes zeroed.
+size_t reset_from(State& s, int pos);
+void reset(State& s);  // zero window rings + compressor state + initial kRowPad rows (new sequence)
 
 // Per-layer inputs/outputs. All f32. n = tokens in the call (1 = decode).
 struct LayerIO {

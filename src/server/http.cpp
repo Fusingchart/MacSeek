@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -15,7 +16,6 @@
 #include <string_view>
 
 #include "model/ds41.hpp"
-#include "model/vision.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
 
@@ -55,8 +55,13 @@ Finish EchoBackend::generate(const std::vector<int32_t>& prompt, const GenParams
 
 bool send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
+#ifdef MSG_NOSIGNAL
+  constexpr int flags = MSG_NOSIGNAL;
+#else
+  constexpr int flags = 0;
+#endif
   while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
+    ssize_t k = ::send(fd, c, n, flags);
     if (k < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -380,7 +385,9 @@ void Server::accept_loop() {
       break;
     }
     int one = 1;
+#ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     active_++;
     std::thread([this, fd] {
@@ -924,83 +931,6 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("usage", std::move(u));
   r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
-}
-
-bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
-                               const std::vector<json::Value>& image_blocks,
-                               const std::vector<int32_t>& raw_ids,
-                               std::vector<int32_t>& expanded_ids,
-                               std::vector<ImageAttachment>& out_atts,
-                               std::string* err,
-                               int* http_status) {
-  if (http_status) *http_status = 400;
-  if (image_blocks.empty()) {
-    expanded_ids = raw_ids;
-    out_atts.clear();
-    return true;
-  }
-  if (!ve) {
-    if (err) *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
-    return false;
-  }
-  if (!ve->validate_for_model_dim(model_dim, err)) {
-    return false;
-  }
-  const auto& lim = ve->limits();
-  if ((int)image_blocks.size() > lim.max_images_per_request) {
-    if (http_status) *http_status = 413;
-    if (err) {
-      *err = "too many images in request (" + std::to_string(image_blocks.size()) +
-             " > max " + std::to_string(lim.max_images_per_request) + ")";
-    }
-    return false;
-  }
-  size_t n_ph = 0;
-  for (int32_t id : raw_ids) if (id == ds41::kImageTokenId) n_ph++;
-  if (n_ph != image_blocks.size()) {
-    if (err) {
-      *err = "image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
-             std::to_string(image_blocks.size()) + " image blocks)";
-    }
-    return false;
-  }
-  const size_t dim = (size_t)model_dim;
-  uint64_t rem_pixels = lim.max_request_pixels;
-  expanded_ids.clear();
-  out_atts.clear();
-  expanded_ids.reserve(raw_ids.size() + image_blocks.size() * 256);
-  out_atts.reserve(image_blocks.size());
-  size_t img_idx = 0;
-  for (int32_t id : raw_ids) {
-    if (id != ds41::kImageTokenId) {
-      expanded_ids.push_back(id);
-      continue;
-    }
-    bool over_budget = false;
-    auto sp = ve->encode_json_block(image_blocks[img_idx++], /*allow_local_file=*/false, err, &over_budget, &rem_pixels);
-    if (!sp) {
-      if (over_budget && http_status) *http_status = 413;
-      return false;
-    }
-    if (sp->n_tokens <= 0 || sp->proj_dim != model_dim || sp->embeds.size() != (size_t)sp->n_tokens * dim) {
-      if (err) {
-        *err = "encoded image embedding buffer size (" + std::to_string(sp->embeds.size()) +
-               ") does not match expected (" + std::to_string((size_t)std::max(0, sp->n_tokens) * dim) + ")";
-      }
-      return false;
-    }
-    ImageAttachment att;
-    att.hash_lo = sp->hash_lo;
-    att.hash_hi = sp->hash_hi;
-    att.start = (int)expanded_ids.size();
-    att.n_tokens = sp->n_tokens;
-    att.embeds = sp->embeds.data();
-    att.embeds_len = sp->embeds.size();
-    att.owner = sp;
-    out_atts.push_back(std::move(att));
-    expanded_ids.insert(expanded_ids.end(), (size_t)sp->n_tokens, ds41::kImageTokenId);
-  }
-  return true;
 }
 
 bool slice_image_attachments(const std::vector<ImageAttachment>& images,
