@@ -89,7 +89,7 @@ class Value {
 struct ParseOptions {
   bool allow_non_finite = false;  // allow NaN / Infinity / -Infinity (non-RFC 8259)
   int max_depth = 128;
-  size_t max_nodes = 100000;
+  size_t max_nodes = 1000000;
 };
 
 // Parse JSON text. On error returns false and sets *err (with byte offset).

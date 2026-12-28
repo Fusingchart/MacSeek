@@ -97,19 +97,33 @@ static void test_json() {
     CHECK(!json::parse(d129, v, &err));
   }
 
-  // Node cap: default 100,000 enforced, custom ParseOptions respected
+  // Node cap: default 1,000,000 supports >= 262,144 elements (200K-context token arrays) while still enforcing caps
   {
-    std::string arr = "[";
-    for (int i = 0; i < 100000; i++) {
-      if (i) arr += ",";
-      arr += "0";
-    }
-    arr += "]";  // 100,001 nodes (1 array + 100,000 elements)
-    CHECK(!json::parse(arr, v, &err));
     json::ParseOptions small_opt;
     small_opt.max_nodes = 5;
     CHECK(json::parse("[1,2,3,4]", v, &err, small_opt));      // 5 nodes
     CHECK(!json::parse("[1,2,3,4,5]", v, &err, small_opt));   // 6 nodes
+
+    std::string arr;
+    arr.reserve(262144 * 2 + 2);
+    arr += '[';
+    for (int i = 0; i < 262144; i++) {
+      if (i) arr += ',';
+      arr += '0';
+    }
+    arr += ']';  // 262,145 nodes (1 array + 262,144 elements)
+    CHECK(json::parse(arr, v, &err));
+    CHECK(v.is_array() && v.size() == 262144);
+
+    std::string too_big;
+    too_big.reserve(1000000 * 2 + 2);
+    too_big += '[';
+    for (int i = 0; i < 1000000; i++) {
+      if (i) too_big += ',';
+      too_big += '0';
+    }
+    too_big += ']';  // 1,000,001 nodes (exceeds default max_nodes = 1,000,000)
+    CHECK(!json::parse(too_big, v, &err));
   }
 
   // Exact 64-bit integer storage and UB-free as_int() bounds / non-finite handling
