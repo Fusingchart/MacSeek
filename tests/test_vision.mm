@@ -433,8 +433,9 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 }
 
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
-// reference. Runs on any machine (no model files needed); NL=2 checks the math, NL=32 the full-depth layer loop/arena.
-void run_synthetic_parity(int NL) {
+// reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
+// K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
@@ -448,10 +449,23 @@ void run_synthetic_parity(int NL) {
   unlink(tmp_gguf.c_str());
   CHECK(ve && err.empty());
 
-  auto png = make_test_png(120, 80);
   std::vector<float> patches;
   int vh = 0, vw = 0, lh = 0, lw = 0;
-  CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  if (explicit_vh > 0 && explicit_vw > 0) {
+    vh = explicit_vh;
+    vw = explicit_vw;
+    lh = (vh + R - 1) / R;
+    lw = (vw + R - 1) / R;
+    patches.resize((size_t)vh * vw * kPatchDim);
+    uint64_t pseed = 1337ull ^ ((uint64_t)vh << 16) ^ (uint64_t)vw;
+    for (float& v : patches) {
+      pseed = pseed * 6364136223846793005ull + 1442695040888963407ull;
+      v = ((float)(int32_t)(pseed >> 32) / 2147483648.0f);
+    }
+  } else {
+    auto png = make_test_png(120, 80);
+    CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  }
   CHECK(vh > 0 && vw > 0 && lh > 0 && lw > 0);
 
   ds41::EncodedImageSpan span;
@@ -647,6 +661,15 @@ int main() {
   //    (runs on any machine; 32 layers exercises the full-depth layer loop and weight arena offsets)
   run_synthetic_parity(2);
   run_synthetic_parity(32);
+  // Partial K-tile / Q-tile boundary parity cases for vis_flash_attn paired-lane SIMD softmax masking:
+  //   N=15  (3x5):  single partial tile, N%64=15 in 1..32 (half_c=1 fully masked), partial Q-tile
+  //   N=80  (8x10): 2 tiles (64+16), final K-tile in 1..32, partial Q-tile
+  //   N=110 (10x11): 2 tiles (64+46), final K-tile in 33..63, partial Q-tile
+  //   N=128 (8x16): 2 exact full tiles (64+64), verifies loop-end barrier guard at k0+64 == N
+  run_synthetic_parity(2, 3, 5);
+  run_synthetic_parity(2, 8, 10);
+  run_synthetic_parity(2, 10, 11);
+  run_synthetic_parity(2, 8, 16);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
