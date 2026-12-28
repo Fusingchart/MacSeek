@@ -15,6 +15,7 @@ const char* kAssistant = "<｜Assistant｜>";
 const char* kSystem = "<｜System｜>";
 const char* kLatestReminder = "<｜latest_reminder｜>";
 const char* kImage = "<｜deepseek_image｜>";
+constexpr int kMaxBlockDepth = 32;
 
 struct Err : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -69,8 +70,10 @@ std::string tool_name_for_encoding(const Value& tool) {
 }
 
 Value tools_from_openai_format(const Value& tools) {
+  if (!tools.is_array()) throw Err("tools must be an array");
   Value fns = Value::array();
   for (const Value& tool : tools.arr()) {
+    if (!tool.is_object()) throw Err("tool definition must be an object");
     Value fn = tool.has("function") ? tool["function"] : tool;  // template also accepts bare definitions
     if (!fn.is_object()) throw Err("tool definition must be an object");
     if (tool.has("function") && !tool["namespace"].is_null()) fn.set("namespace", tool["namespace"]);
@@ -105,9 +108,12 @@ std::string render_tools(const Value& fns) {
 
 // OpenAI tool_calls -> internal {name, arguments, namespace?}
 Value tool_calls_from_openai_format(const Value& tcs) {
+  if (!tcs.is_array()) throw Err("tool_calls must be an array");
   Value calls = Value::array();
   for (const Value& tc : tcs.arr()) {
+    if (!tc.is_object()) throw Err("tool_call must be an object");
     const Value& fn = tc.has("function") ? tc["function"] : tc;
+    if (!fn.is_object()) throw Err("tool_call function must be an object");
     Value ns = tc["namespace"].truthy() ? tc["namespace"] : fn["namespace"];
     auto [n2, name] = split_tool_name(str_of(fn["name"]), ns.truthy() ? ns : Value());
     Value call = Value::object();
@@ -156,11 +162,16 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
   std::vector<Value> merged;
   for (const Value& m0 : messages.arr()) {
     if (!m0.is_object()) throw Err("message must be an object");
+    if (!m0["tools"].is_null() && !m0["tools"].is_array()) throw Err("tools must be an array");
+    if (!m0["tool_calls"].is_null() && !m0["tool_calls"].is_array()) throw Err("tool_calls must be an array");
+    if (!m0["content_blocks"].is_null() && !m0["content_blocks"].is_array())
+      throw Err("content_blocks must be an array");
     Value msg = m0;
     const std::string role = role_of(msg);
     if (role == "tool") {
       Value content = msg.has("content") ? msg["content"] : Value("");
-      if (msg["content_blocks"].truthy() && !msg["content"].is_string()) content = msg["content_blocks"];
+      const Value& cb = msg["content_blocks"];
+      if (cb.is_array() && !cb.arr().empty() && !msg["content"].is_string()) content = cb;
       Value tb = Value::object();
       tb.set("type", Value("tool_result"));
       tb.set("tool_use_id", msg.has("tool_call_id") ? msg["tool_call_id"] : Value(""));
@@ -185,6 +196,8 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
           blocks.push_back(text_block(str_of(content)));
         }
       }
+      for (const Value& b : blocks.arr())
+        if (!b.is_object()) throw Err("content block must be an object");
       if (!merged.empty() && role_of(merged.back()) == "user" && merged.back().has("content_blocks") &&
           merged.back()["task"].is_null()) {
         Value* dst = merged.back().find("content_blocks");
@@ -204,49 +217,70 @@ void sort_tool_results(std::vector<Value>& msgs) {
   std::vector<std::pair<std::string, int>> order;  // last assistant's tool_call ids
   for (Value& m : msgs) {
     const std::string role = role_of(m);
-    if (role == "assistant" && m["tool_calls"].truthy()) {
-      order.clear();
-      int idx = 0;
-      for (const Value& tc : m["tool_calls"].arr()) {
-        std::string id = str_of(tc["id"]);
-        if (id.empty()) id = str_of(tc["function"]["id"]);
-        if (!id.empty()) order.emplace_back(id, idx);
-        idx++;
+    if (role == "assistant") {
+      const Value& tcs = m["tool_calls"];
+      if (!tcs.is_null() && !tcs.is_array()) throw Err("tool_calls must be an array");
+      if (tcs.is_array() && !tcs.arr().empty()) {
+        order.clear();
+        int idx = 0;
+        for (const Value& tc : tcs.arr()) {
+          if (!tc.is_object()) throw Err("tool_call must be an object");
+          std::string id = str_of(tc["id"]);
+          if (id.empty()) id = str_of(tc["function"]["id"]);
+          if (!id.empty()) order.emplace_back(id, idx);
+          idx++;
+        }
       }
-    } else if (role == "user" && m["content_blocks"].truthy()) {
-      Value* blocks = m.find("content_blocks");
-      std::vector<Value> tool_blocks;
-      for (const Value& b : blocks->arr())
-        if (str_of(b["type"]) == "tool_result") tool_blocks.push_back(b);
-      if (tool_blocks.size() > 1 && !order.empty()) {
-        auto key = [&](const Value& b) {
-          std::string id = str_of(b["tool_use_id"]);
-          for (auto& [k, i] : order)
-            if (k == id) return i;  // NB python dict: last duplicate wins; ids are unique in practice
-          return 0;
-        };
-        std::stable_sort(tool_blocks.begin(), tool_blocks.end(),
-                         [&](const Value& a, const Value& b) { return key(a) < key(b); });
-        size_t si = 0;
-        for (Value& b : blocks->arr())
-          if (str_of(b["type"]) == "tool_result") b = tool_blocks[si++];
+    } else if (role == "user") {
+      const Value& cb = m["content_blocks"];
+      if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
+      if (cb.is_array() && !cb.arr().empty()) {
+        Value* blocks = m.find("content_blocks");
+        std::vector<Value> tool_blocks;
+        for (const Value& b : blocks->arr()) {
+          if (!b.is_object()) throw Err("content block must be an object");
+          if (str_of(b["type"]) == "tool_result") tool_blocks.push_back(b);
+        }
+        if (tool_blocks.size() > 1 && !order.empty()) {
+          auto key = [&](const Value& b) {
+            std::string id = str_of(b["tool_use_id"]);
+            for (auto& [k, i] : order)
+              if (k == id) return i;  // NB python dict: last duplicate wins; ids are unique in practice
+            return 0;
+          };
+          std::stable_sort(tool_blocks.begin(), tool_blocks.end(),
+                           [&](const Value& a, const Value& b) { return key(a) < key(b); });
+          size_t si = 0;
+          for (Value& b : blocks->arr())
+            if (str_of(b["type"]) == "tool_result") b = tool_blocks[si++];
+        }
       }
     }
   }
 }
 
-Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out) {
+Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out, int depth = 0) {
+  if (!blocks.is_array()) throw Err("content_blocks must be an array");
+  if (depth > kMaxBlockDepth) throw Err("content_blocks nesting too deep");
   Value out = Value::array();
   for (const Value& b : blocks.arr()) {
-    if (!b.is_object()) { out.push_back(b); continue; }
+    if (!b.is_object()) throw Err("content block must be an object");
     std::string type = str_of(b["type"]);
+    if (contains(type, kImage))
+      throw Err("Content block type contains image special token <｜deepseek_image｜>.");
     if (type == "image" || type == "image_url") {
       if (imgs_out) imgs_out->push_back(b);
       out.push_back(text_block(kImage));
-    } else if (type == "tool_result" && b["content"].is_array()) {
-      Value nb = b;
-      nb.set("content", process_image_blocks(b["content"], imgs_out));
-      out.push_back(std::move(nb));
+    } else if (type == "tool_result") {
+      if (b["content"].is_array()) {
+        Value nb = b;
+        nb.set("content", process_image_blocks(b["content"], imgs_out, depth + 1));
+        out.push_back(std::move(nb));
+      } else {
+        if (contains(str_of(b["content"]), kImage))
+          throw Err("tool_result content contains image special token <｜deepseek_image｜>.");
+        out.push_back(b);
+      }
     } else if (type == "text") {
       if (contains(str_of(b["text"]), kImage))
         throw Err("Text block contains image placeholder. Images should be separate content blocks.");
@@ -259,10 +293,20 @@ Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out) {
 }
 
 void validate_no_image_tokens(const Value& m) {
-  if (m["content"].is_string() && contains(m["content"].str(), kImage))
+  if (!m.is_object()) return;
+  const Value& content = m["content"];
+  if (!content.is_null() && !content.is_array() && contains(str_of(content), kImage))
     throw Err("Message content contains image special token <｜deepseek_image｜>. Images should be image blocks.");
-  for (const char* k : {"reasoning_content", "thinking"})
-    if (m[k].is_string() && contains(m[k].str(), kImage)) throw Err("reasoning_content contains image special token");
+  for (const char* k : {"reasoning_content", "thinking"}) {
+    const Value& v = m[k];
+    if (!v.is_null() && contains(str_of(v), kImage))
+      throw Err("reasoning_content contains image special token");
+  }
+  for (const char* k : {"tools", "response_format", "tool_calls"}) {
+    const Value& v = m[k];
+    if (!v.is_null() && contains(v.dump(), kImage))
+      throw Err(std::string(k) + " contains image special token <｜deepseek_image｜>.");
+  }
 }
 
 void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_out) {
@@ -273,8 +317,10 @@ void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_o
       m.set("content_blocks", m["content"]);
       m.erase("content");
     }
-    if (m["content_blocks"].truthy()) {
-      m.set("content_blocks", process_image_blocks(m["content_blocks"], imgs_out));
+    const Value& cb = m["content_blocks"];
+    if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
+    if (cb.is_array() && !cb.arr().empty()) {
+      m.set("content_blocks", process_image_blocks(cb, imgs_out));
       if (!m["content"].is_string()) {
         std::vector<std::string> texts;
         for (const Value& b : m["content_blocks"].arr())
@@ -291,7 +337,7 @@ int find_last_user_index(const std::vector<Value>& msgs) {
     const std::string& role = role_of(msgs[(size_t)i]);
     if (role == "user" || (role == "system" && i > 0)) {
       const Value& cb = msgs[(size_t)i]["content_blocks"];
-      if (cb.truthy()) {
+      if (cb.is_array() && !cb.arr().empty()) {
         bool any = false;
         for (const Value& b : cb.arr()) {
           std::string t = str_of(b["type"]);
@@ -319,10 +365,9 @@ std::string task_token(const std::string& task) {
   throw Err("Invalid task: '" + task + "'");
 }
 
-std::string render_message(size_t index, const std::vector<Value>& msgs, bool thinking, bool drop_thinking,
-                           int budget, bool add_generation_prompt) {
+std::string render_message(size_t index, const std::vector<Value>& msgs, int last_user, bool thinking,
+                           bool drop_thinking, int budget, bool add_generation_prompt) {
   const Value& msg = msgs[index];
-  const int last_user = find_last_user_index(msgs);
   const std::string role = role_of(msg);
   std::string prompt;
   const bool effort_prompt = index == 0 && thinking;
@@ -334,14 +379,17 @@ std::string render_message(size_t index, const std::vector<Value>& msgs, bool th
   if (role == "system") {
     if (index > 0) prompt += kSystem;
     prompt += str_of(msg["content"]);
-    if (msg["tools"].truthy()) prompt += "\n\n" + render_tools(tools_from_openai_format(msg["tools"]));
+    const Value& tools = msg["tools"];
+    if (!tools.is_null() && !tools.is_array()) throw Err("tools must be an array");
+    if (tools.is_array() && !tools.arr().empty()) prompt += "\n\n" + render_tools(tools_from_openai_format(tools));
     if (msg["response_format"].truthy())
       prompt += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" +
                 msg["response_format"].dump();
   } else if (role == "user") {
     prompt += kUser;
     const Value& cb = msg["content_blocks"];
-    if (cb.truthy()) {
+    if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
+    if (cb.is_array() && !cb.arr().empty()) {
       std::vector<std::string> parts;
       for (const Value& b : cb.arr()) {
         std::string type = str_of(b["type"]);
@@ -375,13 +423,17 @@ std::string render_message(size_t index, const std::vector<Value>& msgs, bool th
     throw Err("tool messages must be merged into user messages");
   } else if (role == "assistant") {
     std::string thinking_part, tc_content;
-    if (msg["tool_calls"].truthy()) {
-      Value calls = tool_calls_from_openai_format(msg["tool_calls"]);
+    const Value& tcs = msg["tool_calls"];
+    if (!tcs.is_null() && !tcs.is_array()) throw Err("tool_calls must be an array");
+    if (tcs.is_array() && !tcs.arr().empty()) {
+      Value calls = tool_calls_from_openai_format(tcs);
       std::vector<std::string> tcl;
       for (const Value& tc : calls.arr())
         tcl.push_back(std::string("<") + kDsml + " invoke name=\"" + tool_name_for_encoding(tc) + "\">\n" +
                       encode_arguments_to_dsml(tc) + "\n</" + kDsml + " invoke>");
       tc_content += std::string("\n\n<") + kDsml + " calls>\n" + join(tcl, "\n") + "\n</" + kDsml + " calls>";
+      if (contains(tc_content, kImage))
+        throw Err("tool_calls contains image special token <｜deepseek_image｜>.");
     }
     const bool prev_has_task = index >= 1 && !msgs[index - 1]["task"].is_null();
     if (thinking && !prev_has_task) {
@@ -462,6 +514,11 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
             std::string& out, std::string* err, std::vector<Value>* images_out) {
   try {
     if (!messages.is_array()) throw Err("messages must be an array");
+    if (!tools.is_null() && !tools.is_array()) throw Err("tools must be an array");
+    if (!tools.is_null() && contains(tools.dump(), kImage))
+      throw Err("tools contains image special token <｜deepseek_image｜>.");
+    if (!response_format.is_null() && contains(response_format.dump(), kImage))
+      throw Err("response_format contains image special token <｜deepseek_image｜>.");
     if (opt.thinking_mode != "thinking" && opt.thinking_mode != "chat")
       throw Err("Invalid thinking_mode `" + opt.thinking_mode + "`, should be \"chat\" or \"thinking\"");
     const int budget = effort_budget(opt.reasoning_effort);
@@ -473,14 +530,16 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
     for (const Value& m : messages.arr()) validate_no_image_tokens(m);
     std::vector<Value> msgs = merge_tool_messages(messages);
     // top-level tools / response_format -> leading system message (GGUF template behaviour)
-    if (tools.truthy() || response_format.truthy()) {
+    const bool has_tools = tools.is_array() && !tools.arr().empty();
+    if (has_tools || response_format.truthy()) {
       if (msgs.empty() || role_of(msgs[0]) != "system") {
         Value sys = Value::object();
         sys.set("role", Value("system"));
         sys.set("content", Value(""));
         msgs.insert(msgs.begin(), std::move(sys));
       }
-      if (tools.truthy() && !msgs[0]["tools"].truthy()) msgs[0].set("tools", tools);
+      if (has_tools && !(msgs[0]["tools"].is_array() && !msgs[0]["tools"].arr().empty()))
+        msgs[0].set("tools", tools);
       if (response_format.truthy() && !msgs[0]["response_format"].truthy())
         msgs[0].set("response_format", response_format);
     }
@@ -491,10 +550,11 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
     if (opt.add_bos) out += kBos;
     bool drop = opt.drop_thinking;
     for (const Value& m : msgs)
-      if (m["tools"].truthy()) drop = false;
+      if (m["tools"].is_array() && !m["tools"].arr().empty()) drop = false;
     if (thinking && drop) msgs = drop_thinking_messages(msgs);
+    const int last_user = find_last_user_index(msgs);
     for (size_t i = 0; i < msgs.size(); i++)
-      out += render_message(i, msgs, thinking, drop, budget, opt.add_generation_prompt);
+      out += render_message(i, msgs, last_user, thinking, drop, budget, opt.add_generation_prompt);
     return true;
   } catch (const std::exception& e) {
     if (err) *err = e.what();
@@ -575,8 +635,13 @@ bool parse_tool_calls(std::string_view text, Value& calls) {
       first = false;
       json::dump_string(args, pname);
       args += ": ";
-      if (is_str) json::dump_string(args, val);
-      else args += val;
+      if (is_str) {
+        json::dump_string(args, val);
+      } else {
+        Value parsed_val;
+        if (!json::parse(val, parsed_val)) return false;
+        parsed_val.dump_to(args);
+      }
     }
     args += "}";
     Value call = Value::object();
