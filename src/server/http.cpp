@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <string_view>
 
 #include "model/ds41.hpp"
 #include "model/vision.hpp"
@@ -69,12 +71,63 @@ static std::string lower(std::string s) {
   for (char& c : s) c = (char)tolower((unsigned char)c);
   return s;
 }
-static std::string trim(const std::string& s) {
-  size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t\r");
-  return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+static bool is_tchar(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
 }
 
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err) {
+static bool is_token(std::string_view s) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (!is_tchar(c)) return false;
+  }
+  return true;
+}
+
+static bool has_cr_lf_nul(std::string_view s) {
+  for (char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') return true;
+  }
+  return false;
+}
+
+static std::string_view trim_ows(std::string_view s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) a++;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+  return s.substr(a, b - a);
+}
+
+static bool parse_content_length(std::string_view s, size_t& out) {
+  if (s.empty()) return false;
+  constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+  size_t val = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    size_t d = (size_t)(c - '0');
+    if (val > (kMaxSize - d) / 10) return false;
+    val = val * 10 + d;
+  }
+  out = val;
+  return true;
+}
+
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  int* http_status, size_t max_header_bytes, size_t max_header_count,
+                  size_t max_request_line_bytes) {
+  if (http_status) *http_status = 0;
+  auto fail = [&](int code, const char* msg) {
+    if (http_status) *http_status = code;
+    if (err) *err = msg;
+    return false;
+  };
   auto fill = [&]() {
     char tmp[65536];
     ssize_t k;
@@ -85,43 +138,119 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
   };
   size_t hdr_end;
   while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-    if (buf.size() > (1u << 20)) { if (err) *err = "header too large"; return false; }
-    if (!fill()) { if (err) *err = buf.empty() ? "" : "connection closed in headers"; return false; }
+    if (buf.size() > max_header_bytes && buf.size() - max_header_bytes > 3) {
+      return fail(431, "request header fields too large");
+    }
+    if (!fill()) {
+      if (buf.empty()) return fail(0, "");
+      return fail(400, "connection closed in headers");
+    }
   }
-  std::string head = buf.substr(0, hdr_end);
+  if (hdr_end > max_header_bytes) {
+    return fail(431, "request header fields too large");
+  }
+  std::string_view head(buf.data(), hdr_end);
   size_t le = head.find("\r\n");
-  std::string line = head.substr(0, le);
+  std::string_view line = (le == std::string_view::npos) ? head : head.substr(0, le);
+  if (line.size() > max_request_line_bytes) {
+    return fail(431, "request line too long");
+  }
+  if (has_cr_lf_nul(line)) {
+    return fail(400, "invalid character in request line");
+  }
   rq = HttpRequest();
-  size_t a = line.find(' '), b = line.rfind(' ');
-  if (a == std::string::npos || b == a) { if (err) *err = "bad request line"; return false; }
-  rq.method = line.substr(0, a);
-  std::string target = line.substr(a + 1, b - a - 1);
-  rq.version = line.substr(b + 1);
+  size_t sp1 = line.find(' ');
+  size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : line.find(' ', sp1 + 1);
+  if (sp1 == std::string_view::npos || sp2 == std::string_view::npos ||
+      line.find(' ', sp2 + 1) != std::string_view::npos) {
+    return fail(400, "bad request line");
+  }
+  std::string_view method = line.substr(0, sp1);
+  std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+  std::string_view version = line.substr(sp2 + 1);
+  if (!is_token(method)) {
+    return fail(400, "invalid HTTP method");
+  }
+  if (target.empty()) {
+    return fail(400, "empty request target");
+  }
+  for (unsigned char c : target) {
+    if (c <= 0x20 || c == 0x7f) return fail(400, "invalid request target");
+  }
+  if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+    return fail(400, "unsupported HTTP version");
+  }
+  rq.method.assign(method);
+  rq.version.assign(version);
   size_t qm = target.find('?');
-  rq.path = target.substr(0, qm);
-  if (qm != std::string::npos) rq.query = target.substr(qm + 1);
-  size_t pos = le == std::string::npos ? head.size() : le + 2;
+  rq.path.assign(qm == std::string_view::npos ? target : target.substr(0, qm));
+  if (qm != std::string_view::npos) rq.query.assign(target.substr(qm + 1));
+
+  size_t pos = (le == std::string_view::npos) ? head.size() : le + 2;
+  size_t header_count = 0;
+  int cl_count = 0;
+  int te_count = 0;
+  std::string cl_val;
   while (pos < head.size()) {
     size_t e = head.find("\r\n", pos);
-    if (e == std::string::npos) e = head.size();
-    std::string h = head.substr(pos, e - pos);
+    if (e == std::string_view::npos) e = head.size();
+    std::string_view h = head.substr(pos, e - pos);
+    pos = (e == head.size()) ? head.size() : e + 2;
+    if (++header_count > max_header_count) {
+      return fail(431, "too many request headers");
+    }
+    if (has_cr_lf_nul(h)) {
+      return fail(400, "invalid character in header");
+    }
     size_t c = h.find(':');
-    if (c != std::string::npos) rq.headers[lower(trim(h.substr(0, c)))] = trim(h.substr(c + 1));
-    pos = e + 2;
+    if (c == std::string_view::npos) {
+      return fail(400, "malformed header line");
+    }
+    std::string_view raw_name = h.substr(0, c);
+    if (!is_token(raw_name)) {
+      return fail(400, "invalid header name");
+    }
+    std::string name = lower(std::string(raw_name));
+    std::string val(trim_ows(h.substr(c + 1)));
+    if (name == "content-length") {
+      cl_count++;
+      cl_val = val;
+    } else if (name == "transfer-encoding") {
+      te_count++;
+    }
+    rq.headers[std::move(name)] = std::move(val);
   }
-  if (lower(rq.header("transfer-encoding")).find("chunked") != std::string::npos) {
-    if (err) *err = "chunked request bodies not supported";
-    return false;
+  if (cl_count > 1) {
+    return fail(400, "duplicate Content-Length header");
+  }
+  if (te_count > 1) {
+    return fail(400, "duplicate Transfer-Encoding header");
+  }
+  if (cl_count > 0 && te_count > 0) {
+    return fail(400, "both Content-Length and Transfer-Encoding present");
+  }
+  if (te_count > 0) {
+    return fail(501, "Transfer-Encoding not supported");
   }
   size_t clen = 0;
-  std::string cl = rq.header("content-length");
-  if (!cl.empty()) clen = (size_t)strtoull(cl.c_str(), nullptr, 10);
-  if (clen > max_body) { if (err) *err = "body too large"; return false; }
+  if (cl_count == 1) {
+    if (!parse_content_length(cl_val, clen)) {
+      return fail(400, "invalid Content-Length");
+    }
+    if (clen > max_body) {
+      return fail(413, "body too large");
+    }
+  }
   size_t body_start = hdr_end + 4;
-  while (buf.size() < body_start + clen)
-    if (!fill()) { if (err) *err = "connection closed in body"; return false; }
+  if (clen > std::numeric_limits<size_t>::max() - body_start) {
+    return fail(413, "body too large");
+  }
+  size_t total_len = body_start + clen;
+  while (buf.size() < total_len) {
+    if (!fill()) return fail(400, "connection closed in body");
+  }
   rq.body = buf.substr(body_start, clen);
-  buf.erase(0, body_start + clen);
+  buf.erase(0, total_len);
   return true;
 }
 
@@ -133,7 +262,9 @@ static const char* status_text(int code) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
+    case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
     default: return "Error";
   }
 }
@@ -264,8 +395,10 @@ void Server::serve_conn(int fd) {
   while (!stopping_) {
     HttpRequest rq;
     std::string err;
-    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err)) {
-      if (!err.empty()) send_response(fd, err == "body too large" ? 413 : 400, error_json(err), false);
+    int status = 0;
+    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err, &status,
+                      cfg_.max_header_bytes, cfg_.max_header_count, cfg_.max_request_line_bytes)) {
+      if (!err.empty()) send_response(fd, status ? status : 400, error_json(err), false);
       return;
     }
     std::string conn = lower(rq.header("connection"));
