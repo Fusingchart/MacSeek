@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
         EngramHasher::State st = h2.state();
         std::vector<uint32_t> tmp((n - k) * 48);
         h2.hash_from(st, &toks[k], n - k, tmp.data());
-        bad += memcmp(&h2.state(), &st, sizeof st) != 0;
+        bad += h2.state() != st;
         EngramHasher h3(&p);
         h3.set_history(toks.data(), k, k);
         h3.hash(&toks[k], n - k, &got2[k * 48]);
@@ -157,12 +157,12 @@ int main(int argc, char** argv) {
             const EngramHasher::State cur_st = ha.state();
             pend_next = ha.hash_from(cur_st, &toks[na], nlen, &got_ahead[(size_t)na * 48], use_mask ? mk + na : nullptr);
             // hash_from must not mutate ha.state()
-            bad += memcmp(&ha.state(), &cur_st, sizeof cur_st) != 0;
+            bad += ha.state() != cur_st;
             has_pend = true;
           }
         }
         bad += got_ahead != ref;
-        bad += memcmp(&ha.state(), &h.state(), sizeof(EngramHasher::State)) != 0;
+        bad += ha.state() != h.state();
       }
     }
     printf("synthetic: streaming/chunked/masked/state round-trips vs whole-sequence ref: %s (%d bad)\n",
