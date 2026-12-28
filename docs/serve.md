@@ -8,7 +8,9 @@
   POST /v1/completions, GET /v1/models, /health, /props (supported params), /v1/stats (live engine state).
 - Sampling params: temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty
   (alias repeat_penalty), repeat_last_n, seed, max_tokens / max_completion_tokens, stop, logit_bias, ignore_eos.
-  Penalty-free greedy, temperature (Gumbel-max), and top-k/top-p/min-p (k <= 64) run on the GPU.
+  Penalty-free greedy, full-vocabulary temperature (Gumbel-max on both prefill and decode), and top-k/top-p/min-p
+  (k <= 64, falling back to unified-memory full logits when `top_k == 0` mass overflows 64 tokens) run on the GPU.
+  Set `MACSEEK_GPU_SAMPLING=0` to force full CPU logit sampling for non-greedy requests.
   Template: reasoning_effort (none|minimal|low|medium|high|xhigh|max|1-100), chat_template_kwargs.thinking_mode (thinking|chat).
 - Speculative decoding: penalty-free greedy requests (`temperature == 0`) automatically use 0-ULP bit-exact speculative
   decoding (`MACSEEK_SPEC=8` default; pre-warmed via `warmup_verify()` at startup; pass `MACSEEK_SPEC=0` or `--spec 0`
