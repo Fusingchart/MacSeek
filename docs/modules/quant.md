@@ -51,7 +51,7 @@ bool moe_prefill_layout_ok();
 // MoE prefill: MoePrefillArgs{types, n_tokens, n_exp, slots[n_exp] (host), offs[n_exp+1] (host), tok/wt (device,
 //   expert-sorted), slot_of[n*k] (device), shared, X, Y (accumulated), scratch >= moe_prefill_scratch_bytes(total,n,n_exp),
 //   path = -1 (env; 1 register kernels with auto-fallback to 0 if layout differs, 0 tile kernels), shared_dense = -1 (env; 1 dense shared expert)}
-// scratch = header | Xg | H | Z | W16 (47 MB: the shared expert's weights as half for the dense GEMMs)
+// scratch = header | Xg | H | Z | W16 (67.5 MiB / 71 MB: the shared expert's gate|up|down weights as half for the dense GEMMs)
 void encode_moe_prefill(Enc&, const MoePrefillArgs&);
 ```
 
@@ -169,9 +169,10 @@ full 64-token tiles + the smallest of 64/48/32/16 that holds the remainder (padd
 1.52x for fixed 64). Launch shapes (TMxTN, K step): gate/up 64x16, 48x16, 32x32, 16x32 (K 64 for IQ1_S, 32 for IQ2_XXS:
 registers); down 64x32, 48x32, 32x64, 16x64 (K 32); 4 simdgroups per threadgroup. The config space is flat (+-1%).
 
-Shared expert (all n tokens, default): gate and up are dequantized to half into W16 (concurrently with the gather),
-then `q_moe_dgu` (dense 64x64 x2 tiles from device memory + SwiGLU epilogue), then down is dequantized into W16 and
-`q_mm_f16_64x128` writes its Z rows (26-28 TF incl. the dequant).
+Shared expert (all n tokens, default): gate and up are dequantized to half into W16 slots 0–1 (concurrently with the
+gather), then `q_moe_dgu` (dense 64x64 x2 tiles from device memory + SwiGLU epilogue) runs concurrently with routed
+gate/up and `deq16(shared.down)` into W16 slot 2; in phase 3 `q_mm_f16_64x128` reads slot 2 and writes its Z rows
+concurrently with routed down (26-28 TF incl. the dequant).
 
 ## Tests (ctest, all pass)
 
@@ -299,7 +300,7 @@ n>=8 goes to the tile path (~2.5x n=1 for 34 MB matrices at n=8..32). Re-measure
   time), remainder tiles pad to 16 rows, and each of the 6 per-layer calls pays a gather + Y read/modify/write (~7 ms
   of 97). The register path relies on the cooperative-tensor layouts dumped on M5 / macOS 27; `q_moe_layout_check` probes
   all 12 shapes once at startup and automatically falls back to the threadgroup-tile path (`path = 0`) if the layout differs.
-- MoE prefill scratch includes 47 MB for the shared expert's half weights (moe_prefill_scratch_bytes).
+- MoE prefill scratch includes 67.5 MiB (71 MB) for the shared expert's 3-matrix half weights (`gate|up|down` in `moe_prefill_scratch_bytes`).
 - `encode_matmul` / pre-dequant paths use module-owned scratch buffers guarded by barriers: correct within one command
   buffer, but two command buffers encoded concurrently from different threads must not use them simultaneously.
 - MoE prefill scratch header is host-written at encode time: the scratch must not be in use by an in-flight command

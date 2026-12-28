@@ -118,8 +118,8 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
 // final reduction sums Y[t] += shared(t) + sum_k Z[slot_of[t][k]] in that fixed order (deterministic).
 // Scratch layout (caller-owned, shared storage; must not be in use by an in-flight command buffer because the host
 // writes the expert pointer / tile tables into its header at encode time):
-//   header | Xg half[(total+n) x 5120] | H half[(total+n) x 2304] | Z f32[(total+n) x 5120] | W16 half[2 x 2304 x 5120]
-// (W16: the shared expert's gate|up, later down, dequantized to half for the dense GEMMs)
+//   header | Xg half[(total+n) x 5120] | H half[(total+n) x 2304] | Z f32[(total+n) x 5120] | W16 half[3 x 2304 x 5120]
+// (W16: the shared expert's gate|up|down dequantized to half for the dense GEMMs, 67.5 MiB)
 struct MoePrefillArgs {
   QType t_gate_up = QType::IQ1_S, t_down = QType::IQ1_S;
   int n_tokens = 0;                   // rows of X / Y

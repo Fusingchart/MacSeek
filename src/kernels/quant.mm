@@ -823,7 +823,7 @@ bool moe_shared_supported(QType t) { return moe_shared_name(t) != nullptr && mm_
 size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
   const size_t rows = (size_t)total + n;
   return moe_header_bytes(total, n, n_exp) + align256(rows * kExpertDim * 2) + align256(rows * kExpertInter * 2) +
-         align256(rows * kExpertDim * 4) + (size_t)2 * kExpertInter * kExpertDim * 2;  // + shared expert gate|up half
+         align256(rows * kExpertDim * 4) + (size_t)3 * kExpertInter * kExpertDim * 2;  // + shared expert gate|up|down half
 }
 
 bool moe_prefill_layout_ok() {
@@ -908,7 +908,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   const size_t off_z = off_h + align256(rows * kExpertInter * 2);
   const Buffer s_z = a.scratch.sub(off_z, rows * kExpertDim * 4);
   const size_t off_w16 = off_z + align256(rows * kExpertDim * 4);
-  const Buffer s_w16 = a.scratch.sub(off_w16, (size_t)2 * kExpertInter * kExpertDim * 2);
+  const Buffer s_w16 = a.scratch.sub(off_w16, (size_t)3 * kExpertInter * kExpertDim * 2);
   auto deq16 = [&](QType t, const Buffer& W, int r, int c, size_t dst_off) {  // whole matrix -> half in s_w16
     uint32_t d[4] = {(uint32_t)r, (uint32_t)c, (uint32_t)row_bytes(t, c), 0};
     e.set_pipeline((std::string("q_deq_f16_") + kname(t)).c_str());
@@ -972,6 +972,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
       gu(k_s, a.t_shared, b_tl[kMoeTileCls], ntl[kMoeTileCls], moe_rk(a.t_shared, false, kMid));
     }
   }
+  if (sh_dense && !(skip & 16))
+    deq16(a.t_shared, a.shared.down, kExpertDim, kExpertInter, (size_t)2 * kExpertInter * kExpertDim * 2);
   e.barrier();
   // 3) down -> Z
   auto dn = [&](const char* kn, QType t, const Buffer& tl, int nt, const MoeRKern& k) {
@@ -994,14 +996,13 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   };
   if (!(skip & 8))
     for (int c = 0; c < kMoeTileCls; c++) if (!(skip & (64 << c))) dn(k_d, a.t_down, b_tl[c], ntl[c], kd[c]);
-  if (sh_dense) {  // W16 is free once the gate/up phase is done: dequantize down, then the dense GEMM into Z rows
-    if (!(skip & 16)) deq16(a.t_shared, a.shared.down, kExpertDim, kExpertInter, 0);
-    e.barrier();
+  if (sh_dense) {  // shared down was dequantized into W16 slot 2 during phase 2; run concurrently with routed down
     if (!(skip & 16)) {
       QMmArgs mm{(uint32_t)n, (uint32_t)kExpertDim, (uint32_t)kExpertInter, (uint32_t)(kExpertInter * 2),
                  (uint32_t)kExpertInter, (uint32_t)kExpertDim, 0u};
       e.set_pipeline("q_mm_f16_64x128");
-      e.set_buffer(0, s_w16); e.set_buffer(1, s_h.sub((size_t)total * kExpertInter * 2, (size_t)n * kExpertInter * 2));
+      e.set_buffer(0, s_w16.sub((size_t)2 * kExpertInter * kExpertDim * 2, (size_t)kExpertDim * kExpertInter * 2));
+      e.set_buffer(1, s_h.sub((size_t)total * kExpertInter * 2, (size_t)n * kExpertInter * 2));
       e.set_buffer(2, s_z.sub((size_t)total * kExpertDim * 4, (size_t)n * kExpertDim * 4));
       e.set_value(3, mm);
       e.dispatch_groups(kExpertDim / 128, (n + 63) / 64, 1, 128);
