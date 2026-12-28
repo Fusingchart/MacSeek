@@ -30,7 +30,7 @@ int main() {
     FILE* f = fopen(path.c_str(), "wb"); fwrite(b.data(), 1, b.size(), f); fclose(f);
   }
   int fd = open(path.c_str(), O_RDONLY);
-#ifdef __APPLE__
+#ifdef F_NOCACHE
   fcntl(fd, F_NOCACHE, 1);
 #endif
   auto check_rows = [&](const std::vector<uint64_t>& rows, const std::vector<uint8_t>& out) {
