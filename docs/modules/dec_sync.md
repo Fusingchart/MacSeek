@@ -48,7 +48,10 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 
 `MACSEEK_DEC_SYNC=<mode>` sets the table decode path. The current engine default is **`shared` (`2`)** combined with
 **Two-Phase `GU-first` I/O (`MACSEEK_DEC_TWOPHASE=1`, `MACSEEK_VERIFY_TWOPHASE=1`)** and late next-layer prefetch
-(`MACSEEK_DEC_LATE_PF=1`, `MACSEEK_VERIFY_LATE_PF=1`):
+(`MACSEEK_DEC_LATE_PF=1`, `MACSEEK_VERIFY_LATE_PF=1`). Setting `MACSEEK_PF_SLOT_AUTO=1` enables slot-aware prefetch
+throttling and early two-phase dispatch (`pred_k=6`, `pred_max_miss=2`, `qdepth_cap=4`, `dec_late_pf=0`,
+`verify_late_pf=0`) when a layer's slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (default `12` MiB, e.g. 18.00 MiB MXFP4
+slots), while preserving explicit `MACSEEK_*` overrides and keeping legacy defaults on smaller slots or when unset:
 
 | value | GPU sequence per layer | output |
 |---|---|---|
@@ -69,6 +72,13 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 - Kernels: `q::encode_moe_decode_table_part(e, a, table, MoePart::{SharedGu, AfterSharedGu, Shared, Routed})`. It
   reuses the existing `q_moe_*_t` kernels by rebasing the scratch to the shared row and setting n_routed = 0 for the
   shared-only pieces. No kernel changes.
+- **Rolling prior-layer lease release (`MACSEEK_LEASE_RELEASE_EARLY=1`, default):** Because GPU fences and `rdy`/`vrdy`
+  event ordering guarantee layer `l-1`'s routed MoE finishes before layer `l` signals `rdy`/`vrdy`, both table decode
+  (`Model::forward`) and `Model::verify_step` release layer `l-1`'s `ExpertLease` immediately after layer `l`'s
+  `rdy`/`vrdy` spin-wait succeeds and before calling `cache_->ensure(l, ...)`. The final layer's lease (`l == 39`) is
+  retained until after `e->wait()` (decode) or `e1->wait()` and `e0.wait()` (`verify_step`). Set
+  `MACSEEK_LEASE_RELEASE_EARLY=0` to restore legacy whole-token 40-layer lease retention. Apple Silicon GPU throughput
+  and latency measurements are untested pending local hardware verification.
 
 Synthetic verification (tests/test_dec_sync.mm):
 - (A) SharedGu + AfterSharedGu is bit-identical to the fused table MoE. Shared + Routed matches within 1e-7
