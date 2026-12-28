@@ -525,6 +525,10 @@ class SseWriter {
 
   bool chunk(const std::string& data) {
     if (!ok()) return false;
+    return enqueue(chunked(data));
+  }
+
+  static std::string chunked(const std::string& data) {
     char len[32];
     int n = snprintf(len, sizeof len, "%zx\r\n", data.size());
     std::string frame;
@@ -532,7 +536,7 @@ class SseWriter {
     frame.append(len, (size_t)n);
     frame.append(data);
     frame.append("\r\n", 2);
-    return enqueue(std::move(frame));
+    return frame;
   }
 
   bool event(const std::string& json) { return chunk("data: " + json + "\n\n"); }
@@ -584,28 +588,34 @@ class SseWriter {
   }
 
   void writer_loop() {
+    auto last_send = std::chrono::steady_clock::now();
     while (true) {
-      std::string batch;
+      std::string payload;
+      bool keepalive = false;
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return abort_ || !q_.empty() || eof_; });
+        // Wake periodically so silent stretches (long prefill or buffered tool calls) still send an SSE comment.
+        cv_.wait_for(lk, std::chrono::seconds(5), [&] { return abort_ || !q_.empty() || eof_; });
         if (abort_) return;
         if (q_.empty()) {
           if (eof_) return;
-          continue;
-        }
-        batch = std::move(q_.front());
-        q_.pop_front();
-        queued_bytes_ -= batch.size();
-        constexpr size_t kMaxBatchBytes = 64u << 10;
-        while (!q_.empty() && batch.size() + q_.front().size() <= kMaxBatchBytes) {
-          batch += q_.front();
-          queued_bytes_ -= q_.front().size();
+          if (std::chrono::steady_clock::now() - last_send >= std::chrono::seconds(10)) keepalive = true;
+        } else {
+          payload = std::move(q_.front());
           q_.pop_front();
+          queued_bytes_ -= payload.size();
+          constexpr size_t kMaxBatchBytes = 64u << 10;
+          while (!q_.empty() && payload.size() + q_.front().size() <= kMaxBatchBytes) {
+            payload += q_.front();
+            queued_bytes_ -= q_.front().size();
+            q_.pop_front();
+          }
         }
       }
       cv_.notify_all();
-      if (!send_all(fd_, batch.data(), batch.size(), timeout_ms_)) {
+      if (!keepalive && payload.empty()) continue;
+      if (keepalive) payload = chunked(": keepalive\n\n");
+      if (!send_all(fd_, payload.data(), payload.size(), timeout_ms_)) {
         failed_.store(true, std::memory_order_release);
         {
           std::lock_guard<std::mutex> lk(mu_);
@@ -616,6 +626,7 @@ class SseWriter {
         cv_.notify_all();
         return;
       }
+      last_send = std::chrono::steady_clock::now();
     }
   }
 
