@@ -190,7 +190,10 @@ void Gguf::parse_file(int split) {
     std::string key = r.str();
     KvType t = (KvType)r.get<uint32_t>();
     KvValue v; read_value(r, t, v);
-    if (key == "general.alignment") align = (uint32_t)v.u;
+    if (key == "general.alignment") {
+      align = (uint32_t)v.u;
+      if (align == 0) r.fail("bad alignment");
+    }
     if (!kv_.count(key)) { kv_order_.push_back(key); kv_.emplace(key, std::move(v)); }
   }
   if (split == 0) align_ = align;
