@@ -126,6 +126,7 @@ Kernel function names must be globally unique across .metal files (prefix with y
 ```
 src/core/      metal.hpp/.mm   Device/queue/library/pipeline cache, Buffer (MTLBuffer + offset + size), Encoder helper
                arena.hpp/.cpp  page-aligned allocations wrapped as no-copy shared MTLBuffers; residency set
+               cli.hpp/.cpp    shared declarative CLI command/flag table, parser, help formatter, env forwarding
                timer.hpp, log.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF location)
 src/gguf/      gguf.hpp/.cpp   mmap-free parser of all splits: metadata map, tensor table {name,type,dims,file,offset,nbytes}
 src/store/     weights.*       loads resident (dense) tensors into arena buffers, optional repack per kernel layout;
@@ -147,7 +148,9 @@ src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server
 src/server/    http.*          OpenAI-compatible HTTP/1.1 + SSE server; generation via ms::server::Backend (docs/modules/tok.md)
 src/sample/    sampler.*       greedy / temp / top-p (GPU argmax for greedy)
-src/app/       main.cpp        `macseek` CLI: tokenize, detok, chat-format, serve; gen, bench, logits, snapshot (hooks)
+src/app/       main.cpp        `macseek` CLI entrypoint: tokenize, detok, chat-format, serve, gen, bench, logits, snapshot, profile (global `--engram`)
+               model_cmds.mm   model-backed CLI commands: gen, bench, logits, snapshot, profile
+               model_backend.mm server ModelBackend wrapping ds41::Model (prefix reuse, GPU sampling, speculative decode)
 tests/         unit tests per module (ctest), CPU references in tests/ref/*.cpp
 tools/         gguf_dump.py, oracle/ (llama.cpp logits dumper), quality.py, bench scripts, modellock.sh
 bench/         microbenchmarks (membw, matvec, matmul, attention)
