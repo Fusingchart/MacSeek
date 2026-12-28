@@ -181,7 +181,15 @@ test("terminates paragraphs before pipe tables and wraps tables in .table-wrap",
   ].join("\n");
   assert.equal(
     md(src),
-    '<p>Benchmark summary:</p><div class="table-wrap"><table><tr><th>Metric</th><th>Value</th></tr><tr><td>Prefill</td><td><code>499 * 1</code></td></tr><tr><td>Decode</td><td>25.7</td></tr></table></div>'
+    '<p>Benchmark summary:</p><div class="table-wrap"><table><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><td>Prefill</td><td><code>499 * 1</code></td></tr><tr><td>Decode</td><td>25.7</td></tr></tbody></table></div>'
+  );
+  const headerOnly = [
+    "| A | B |",
+    "| --- | --- |",
+  ].join("\n");
+  assert.equal(
+    md(headerOnly),
+    '<div class="table-wrap"><table><thead><tr><th scope="col">A</th><th scope="col">B</th></tr></thead></table></div>'
   );
 });
 
