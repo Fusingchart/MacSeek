@@ -293,7 +293,9 @@ function md(src) {
       const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
       const head = row(l); i += 2; const body = [];
       while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
-      out.push(`<table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      const thead = `<thead><tr>${head.map((c) => `<th scope="col">${c}</th>`).join("")}</tr></thead>`;
+      const tbody = body.length ? `<tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>` : "";
+      out.push(`<table>${thead}${tbody}</table>`);
       continue;
     }
     const buf = [];
@@ -320,6 +322,8 @@ function metaHtml(m) {
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
 function msgHtml(m, idx, live) {
+  const num = idx + 1;
+  const roleLabel = m.role === "user" ? "User" : "Model";
   const who = m.role === "user" ? "USER" : "MODEL";
   let body = "";
   if (m.role === "assistant") {
@@ -333,9 +337,11 @@ function msgHtml(m, idx, live) {
     body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
   }
   const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+    (m.role === "assistant"
+      ? `<button data-act="copy" data-i="${idx}" aria-label="Copy model message ${num}">COPY</button><button data-act="regen" data-i="${idx}" aria-label="Regenerate model message ${num}">REGEN</button>`
+      : `<button data-act="edit" data-i="${idx}" aria-label="Edit user message ${num}">EDIT</button>`) +
+    `<button data-act="del" data-i="${idx}" aria-label="Delete ${roleLabel.toLowerCase()} message ${num}">DELETE</button></div>`;
+  return `<article class="msg ${m.role}" data-i="${idx}" aria-label="${roleLabel} message ${num}"><div class="who"><span class="n">${pad(num)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></article>`;
 }
 function render() {
   const log = $("#log");
