@@ -49,9 +49,9 @@ class ModelBackend : public server::Backend {
   std::vector<int32_t> hist_;                // tokens in the live sequence state
   std::atomic<size_t> context_used_{0};      // mirrors hist_.size() for lock-free status_json() reads
   std::vector<ImgMeta> hist_imgs_;
-  std::shared_ptr<ds41::MemState> snap_;     // state right after the last prompt's prefill
-  std::vector<int32_t> snap_toks_;
-  std::vector<ImgMeta> snap_imgs_;
+  std::shared_ptr<ds41::RollbackCheckpoint> ckpt_;  // O(1) rollback checkpoint at the last prompt's cut point
+  std::vector<int32_t> ckpt_toks_;
+  std::vector<ImgMeta> ckpt_imgs_;
   std::vector<int32_t> eog_;
   int32_t assistant_id_ = -1;
   std::mt19937_64 rng_{0x9E3779B97F4A7C15ull};

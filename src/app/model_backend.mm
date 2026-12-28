@@ -162,25 +162,28 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     return true;
   };
 
-  // reuse the longest cached prefix: the live state (previous prompt + reply) or the snapshot taken right after the
-  // previous prompt's prefill (chat templates drop earlier reasoning, so the live state often diverges)
+  // reuse the longest cached prefix: the live state (previous prompt + reply) or the rollback checkpoint taken at the
+  // previous prompt's cut point (chat templates drop earlier reasoning, so the live state often diverges)
   size_t live = (is_prefix(hist_, prompt) && hist_.size() < prompt.size() && prefix_imgs_match(hist_.size(), hist_imgs_))
                     ? hist_.size()
                     : 0;
-  size_t sn = (snap_ && is_prefix(snap_toks_, prompt) && snap_toks_.size() < prompt.size() &&
-               prefix_imgs_match(snap_toks_.size(), snap_imgs_))
-                  ? snap_toks_.size()
+  size_t ck = (ckpt_ && is_prefix(ckpt_toks_, prompt) && ckpt_toks_.size() < prompt.size() &&
+               prefix_imgs_match(ckpt_toks_.size(), ckpt_imgs_))
+                  ? ckpt_toks_.size()
                   : 0;
   size_t cached = 0;
-  if (live > 0 && live >= sn) {
+  if (live > 0 && live >= ck) {
     cached = live;
-  } else if (sn > 0 && m_->restore(*snap_)) {
-    hist_ = snap_toks_;
+  } else if (ck > 0 && m_->rollback(*ckpt_)) {
+    hist_ = ckpt_toks_;
     context_used_.store(hist_.size(), std::memory_order_relaxed);
-    hist_imgs_ = snap_imgs_;
-    cached = sn;
+    hist_imgs_ = ckpt_imgs_;
+    cached = ck;
   } else {
     m_->reset();
+    ckpt_.reset();
+    ckpt_toks_.clear();
+    ckpt_imgs_.clear();
     hist_.clear();
     context_used_.store(0, std::memory_order_relaxed);
     hist_imgs_.clear();
@@ -242,13 +245,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       set_phase("idle");
       return Finish::Error;
     }
-    snap_ = m_->snapshot();
-    snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
-    snap_imgs_ = to_img_meta(cut);
+    ckpt_ = m_->checkpoint();
+    ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
+    ckpt_imgs_ = to_img_meta(cut);
     if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) { set_phase("idle"); return Finish::Error; }
   } else {
     if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) { set_phase("idle"); return Finish::Error; }
-    if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; snap_imgs_ = to_img_meta(prompt.size()); }
+    if (cut == 0) { ckpt_ = m_->checkpoint(); ckpt_toks_ = prompt; ckpt_imgs_ = to_img_meta(prompt.size()); }
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
