@@ -6,16 +6,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <limits>
 #include <string_view>
 
 #include "model/ds41.hpp"
-#include "model/vision.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
 
@@ -55,8 +57,13 @@ Finish EchoBackend::generate(const std::vector<int32_t>& prompt, const GenParams
 
 bool send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
+#ifdef MSG_NOSIGNAL
+  constexpr int flags = MSG_NOSIGNAL;
+#else
+  constexpr int flags = 0;
+#endif
   while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
+    ssize_t k = ::send(fd, c, n, flags);
     if (k < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -281,12 +288,23 @@ static bool send_response(int fd, int code, const std::string& body, bool keep_a
   return send_str(fd, h) && send_str(fd, body);
 }
 
-static std::string error_json(const std::string& msg, const char* type = "invalid_request_error") {
+static std::string error_json(const std::string& msg, const char* type = "invalid_request_error",
+                              const std::string& code = "") {
   Value e = Value::object(), inner = Value::object();
   inner.set("message", Value(msg));
   inner.set("type", Value(type));
+  if (!code.empty()) inner.set("code", Value(code));
   e.set("error", std::move(inner));
   return e.dump();
+}
+
+static std::string format_gen_error(const GenError& ge, int& status) {
+  status = (ge.http_status >= 400 && ge.http_status < 600) ? ge.http_status : 500;
+  const char* type = !ge.type.empty()
+                         ? ge.type.c_str()
+                         : (status >= 400 && status < 500 ? "invalid_request_error" : "server_error");
+  const std::string msg = !ge.message.empty() ? ge.message : "generation failed";
+  return error_json(msg, type, ge.code);
 }
 
 // SSE over chunked transfer encoding
@@ -380,7 +398,9 @@ void Server::accept_loop() {
       break;
     }
     int one = 1;
+#ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     active_++;
     std::thread([this, fd] {
@@ -488,39 +508,131 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
 
 namespace {
 
-GenParams parse_params(const Value& body, int default_max) {
-  GenParams p;
+constexpr size_t kMaxLogitBiasEntries = 256;
+constexpr size_t kMaxStopStrings = 16;
+constexpr size_t kMaxStopBytes = 256;
+
+bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams& p, std::string* err) {
+  auto fail = [&](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  p = GenParams{};
   p.max_tokens = default_max;
-  const Value* mt = body.find("max_completion_tokens");
-  if (!mt || mt->is_null()) mt = body.find("max_tokens");
-  if (mt && mt->is_number()) p.max_tokens = (int)mt->as_int();
-  if (body["temperature"].is_number()) p.temperature = body["temperature"].as_double();
-  if (body["top_p"].is_number()) p.top_p = body["top_p"].as_double();
-  if (body["top_k"].is_number()) p.top_k = (int)body["top_k"].as_int();
-  if (body["min_p"].is_number()) p.min_p = body["min_p"].as_double();
-  if (body["presence_penalty"].is_number()) p.presence_penalty = body["presence_penalty"].as_double();
-  if (body["frequency_penalty"].is_number()) p.frequency_penalty = body["frequency_penalty"].as_double();
+
+  const Value* mt = body.find("max_tokens");
+  if (mt && !mt->is_null()) {
+    if (!mt->try_as_int<int>(p.max_tokens, 1))
+      return fail("max_tokens must be an integer >= 1");
+  }
+  const Value* mct = body.find("max_completion_tokens");
+  if (mct && !mct->is_null()) {
+    if (!mct->try_as_int<int>(p.max_tokens, 1))
+      return fail("max_completion_tokens must be an integer >= 1");
+  }
+
+  auto parse_double_range = [&](const char* key, double& dst, double lo, double hi, bool lo_inclusive) -> bool {
+    const Value* v = body.find(key);
+    if (!v || v->is_null()) return true;
+    if (!v->is_number()) return fail(std::string(key) + " must be a finite number");
+    const double d = v->as_double();
+    if (!std::isfinite(d) || (lo_inclusive ? d < lo : d <= lo) || d > hi)
+      return fail(std::string(key) + " out of valid range");
+    dst = d;
+    return true;
+  };
+
+  if (!parse_double_range("temperature", p.temperature, 0.0, 2.0, true)) return false;
+  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, false)) return false;
+
+  if (const Value* v = body.find("top_k"); v && !v->is_null()) {
+    if (!v->try_as_int<int>(p.top_k, 0)) return fail("top_k must be a non-negative integer");
+  }
+
+  if (!parse_double_range("min_p", p.min_p, 0.0, 1.0, true)) return false;
+  if (!parse_double_range("presence_penalty", p.presence_penalty, -2.0, 2.0, true)) return false;
+  if (!parse_double_range("frequency_penalty", p.frequency_penalty, -2.0, 2.0, true)) return false;
+
   const Value* rp = body.find("repetition_penalty");
-  if (!rp || !rp->is_number()) rp = body.find("repeat_penalty");
-  if (rp && rp->is_number()) p.repetition_penalty = rp->as_double();
-  if (body["repeat_last_n"].is_number()) p.repeat_last_n = (int)body["repeat_last_n"].as_int();
-  if (body["seed"].is_number()) { p.seed = (uint64_t)body["seed"].as_int(); p.has_seed = true; }
-  p.ignore_eos = body["ignore_eos"].as_bool(false);
-  const Value& lb = body["logit_bias"];
-  if (lb.is_object())
-    for (const auto& kv : lb.obj())
-      if (kv.second.is_number()) p.logit_bias.push_back({(int32_t)atoi(kv.first.c_str()), (float)kv.second.as_double()});
-  return p;
+  if (!rp || rp->is_null()) rp = body.find("repeat_penalty");
+  if (rp && !rp->is_null()) {
+    if (!rp->is_number()) return fail("repetition_penalty must be a positive finite number");
+    const double d = rp->as_double();
+    if (!std::isfinite(d) || d <= 0.0) return fail("repetition_penalty must be > 0");
+    p.repetition_penalty = d;
+  }
+
+  if (const Value* v = body.find("repeat_last_n"); v && !v->is_null()) {
+    if (!v->try_as_int<int>(p.repeat_last_n, -1)) return fail("repeat_last_n must be an integer >= -1");
+  }
+
+  if (const Value* v = body.find("seed"); v && !v->is_null()) {
+    long long s = 0;
+    uint64_t u = 0;
+    if (v->try_as_int<long long>(s)) {
+      p.seed = static_cast<uint64_t>(s);
+      p.has_seed = true;
+    } else if (v->try_as_int<uint64_t>(u)) {
+      p.seed = u;
+      p.has_seed = true;
+    } else {
+      return fail("seed must be a finite integer");
+    }
+  }
+
+  if (const Value* v = body.find("ignore_eos"); v && !v->is_null()) {
+    if (!v->is_bool()) return fail("ignore_eos must be a boolean");
+    p.ignore_eos = v->as_bool();
+  }
+
+  if (const Value* lb = body.find("logit_bias"); lb && !lb->is_null()) {
+    if (!lb->is_object()) return fail("logit_bias must be an object");
+    if (lb->size() > kMaxLogitBiasEntries)
+      return fail("logit_bias has too many entries (max " + std::to_string(kMaxLogitBiasEntries) + ")");
+    p.logit_bias.reserve(lb->size());
+    for (const auto& kv : lb->obj()) {
+      int32_t tid = 0;
+      const char* beg = kv.first.data();
+      const char* end = beg + kv.first.size();
+      auto res = std::from_chars(beg, end, tid);
+      if (res.ec != std::errc() || res.ptr != end || tid < 0 || tid >= n_vocab)
+        return fail("logit_bias key '" + kv.first + "' must be a token id in [0, " + std::to_string(n_vocab) + ")");
+      if (!kv.second.is_number()) return fail("logit_bias value must be a finite number");
+      const double bias = kv.second.as_double();
+      if (!std::isfinite(bias) || bias < -100.0 || bias > 100.0)
+        return fail("logit_bias value must be in [-100.0, 100.0]");
+      p.logit_bias.push_back({tid, static_cast<float>(bias)});
+    }
+  }
+  return true;
 }
 
-std::vector<std::string> parse_stop(const Value& body) {
-  std::vector<std::string> stop;
-  const Value& s = body["stop"];
-  if (s.is_string() && !s.str().empty()) stop.push_back(s.str());
-  if (s.is_array())
-    for (const Value& v : s.arr())
-      if (v.is_string() && !v.str().empty()) stop.push_back(v.str());
-  return stop;
+bool parse_stop(const Value& body, std::vector<std::string>& stop, std::string* err) {
+  auto fail = [&](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  stop.clear();
+  const Value* s = body.find("stop");
+  if (!s || s->is_null()) return true;
+  if (s->is_string()) {
+    if (s->str().size() > kMaxStopBytes)
+      return fail("stop string exceeds max length of " + std::to_string(kMaxStopBytes) + " bytes");
+    if (!s->str().empty()) stop.push_back(s->str());
+    return true;
+  }
+  if (s->is_array()) {
+    if (s->size() > kMaxStopStrings)
+      return fail("too many stop strings (max " + std::to_string(kMaxStopStrings) + ")");
+    for (const Value& v : s->arr()) {
+      if (!v.is_string()) return fail("stop array elements must be strings");
+      if (v.str().size() > kMaxStopBytes)
+        return fail("stop string exceeds max length of " + std::to_string(kMaxStopBytes) + " bytes");
+      if (!v.str().empty()) stop.push_back(v.str());
+    }
+    return true;
+  }
+  return fail("stop must be a string or an array of strings");
 }
 
 Value timings_json(const GenStats& g) {
@@ -629,8 +741,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
                          keep_alive);
   }
   const bool thinking = opt.thinking_mode == "thinking";
+  GenParams gp;
+  if (!parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &err))
+    return send_response(fd, 400, error_json(err), keep_alive);
+  std::vector<std::string> stops;
+  if (!parse_stop(body, stops, &err))
+    return send_response(fd, 400, error_json(err), keep_alive);
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
-  GenParams gp = parse_params(body, cfg_.default_max_tokens);
   std::vector<int32_t> ids;
   if (!image_blocks.empty()) {
     int status = 400;
@@ -641,6 +758,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   } else {
     ids = std::move(raw_ids);
   }
+  if (ids.empty())
+    return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive);
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
+    return send_response(fd, 400,
+                         error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
+                                    std::to_string(max_ctx) + ")",
+                                    "invalid_request_error", "context_length_exceeded"),
+                         keep_alive);
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
@@ -650,8 +776,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
 
-  std::vector<std::string> stops = parse_stop(body);
-  TextStream ts(tok_, stops);
+  TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = thinking ? 0 : 1;
   size_t content_start = 0;  // byte offset in ts.text where content begins
@@ -714,6 +839,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
 
   Finish fin;
   GenStats stats;
+  GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -734,6 +860,16 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
     stats = be_.last_stats();
+    if (fin == Finish::Error) gen_err = be_.last_error();
+  }
+  if (fin == Finish::Error) {
+    int status = 500;
+    std::string payload = format_gen_error(gen_err, status);
+    if (stream) {
+      sse.event(payload);
+      return sse.end();
+    }
+    return send_response(fd, status, payload, keep_alive);
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -839,6 +975,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
+  const int32_t n_vocab = tok_.n_vocab();
   if (pr.is_string()) {
     const size_t max_prompt = prompt_byte_limit();
     if (pr.str().size() > max_prompt) {
@@ -849,7 +986,15 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     ids = tok_.encode(pr.str(), true, false);
   } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
-    for (const Value& v : pr.arr()) ids.push_back((int32_t)v.as_int());
+    ids.reserve(pr.size());
+    for (const Value& v : pr.arr()) {
+      int32_t tid = 0;
+      if (n_vocab <= 0 || !v.try_as_int<int32_t>(tid, 0, n_vocab - 1))
+        return send_response(fd, 400,
+                             error_json("prompt token id must be an integer in [0, " + std::to_string(n_vocab) + ")"),
+                             keep_alive);
+      ids.push_back(tid);
+    }
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
     const size_t max_prompt = prompt_byte_limit();
     if (pr[0].str().size() > max_prompt) {
@@ -862,11 +1007,25 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
   }
-  GenParams gp = parse_params(body, cfg_.default_max_tokens);
+  GenParams gp;
+  if (!parse_params(body, cfg_.default_max_tokens, n_vocab, gp, &err))
+    return send_response(fd, 400, error_json(err), keep_alive);
+  std::vector<std::string> stops;
+  if (!parse_stop(body, stops, &err))
+    return send_response(fd, 400, error_json(err), keep_alive);
+  if (ids.empty())
+    return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive);
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
+    return send_response(fd, 400,
+                         error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
+                                    std::to_string(max_ctx) + ")",
+                                    "invalid_request_error", "context_length_exceeded"),
+                         keep_alive);
   const bool stream = body["stream"].as_bool(false);
   const std::string id = "cmpl-" + std::to_string(++req_counter_);
   const long long created = (long long)time(nullptr);
-  TextStream ts(tok_, parse_stop(body));
+  TextStream ts(tok_, std::move(stops));
   int n_gen = 0;
   SseWriter sse{fd};
   auto chunk_json = [&](const std::string& text, const Value& finish) {
@@ -895,6 +1054,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   if (stream && !sse.begin(keep_alive)) return false;
   Finish fin;
   GenStats stats;
+  GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -908,6 +1068,16 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       return go;
     });
     stats = be_.last_stats();
+    if (fin == Finish::Error) gen_err = be_.last_error();
+  }
+  if (fin == Finish::Error) {
+    int status = 500;
+    std::string payload = format_gen_error(gen_err, status);
+    if (stream) {
+      sse.event(payload);
+      return sse.end();
+    }
+    return send_response(fd, status, payload, keep_alive);
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -924,83 +1094,6 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("usage", std::move(u));
   r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
-}
-
-bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
-                               const std::vector<json::Value>& image_blocks,
-                               const std::vector<int32_t>& raw_ids,
-                               std::vector<int32_t>& expanded_ids,
-                               std::vector<ImageAttachment>& out_atts,
-                               std::string* err,
-                               int* http_status) {
-  if (http_status) *http_status = 400;
-  if (image_blocks.empty()) {
-    expanded_ids = raw_ids;
-    out_atts.clear();
-    return true;
-  }
-  if (!ve) {
-    if (err) *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
-    return false;
-  }
-  if (!ve->validate_for_model_dim(model_dim, err)) {
-    return false;
-  }
-  const auto& lim = ve->limits();
-  if ((int)image_blocks.size() > lim.max_images_per_request) {
-    if (http_status) *http_status = 413;
-    if (err) {
-      *err = "too many images in request (" + std::to_string(image_blocks.size()) +
-             " > max " + std::to_string(lim.max_images_per_request) + ")";
-    }
-    return false;
-  }
-  size_t n_ph = 0;
-  for (int32_t id : raw_ids) if (id == ds41::kImageTokenId) n_ph++;
-  if (n_ph != image_blocks.size()) {
-    if (err) {
-      *err = "image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
-             std::to_string(image_blocks.size()) + " image blocks)";
-    }
-    return false;
-  }
-  const size_t dim = (size_t)model_dim;
-  uint64_t rem_pixels = lim.max_request_pixels;
-  expanded_ids.clear();
-  out_atts.clear();
-  expanded_ids.reserve(raw_ids.size() + image_blocks.size() * 256);
-  out_atts.reserve(image_blocks.size());
-  size_t img_idx = 0;
-  for (int32_t id : raw_ids) {
-    if (id != ds41::kImageTokenId) {
-      expanded_ids.push_back(id);
-      continue;
-    }
-    bool over_budget = false;
-    auto sp = ve->encode_json_block(image_blocks[img_idx++], /*allow_local_file=*/false, err, &over_budget, &rem_pixels);
-    if (!sp) {
-      if (over_budget && http_status) *http_status = 413;
-      return false;
-    }
-    if (sp->n_tokens <= 0 || sp->proj_dim != model_dim || sp->embeds.size() != (size_t)sp->n_tokens * dim) {
-      if (err) {
-        *err = "encoded image embedding buffer size (" + std::to_string(sp->embeds.size()) +
-               ") does not match expected (" + std::to_string((size_t)std::max(0, sp->n_tokens) * dim) + ")";
-      }
-      return false;
-    }
-    ImageAttachment att;
-    att.hash_lo = sp->hash_lo;
-    att.hash_hi = sp->hash_hi;
-    att.start = (int)expanded_ids.size();
-    att.n_tokens = sp->n_tokens;
-    att.embeds = sp->embeds.data();
-    att.embeds_len = sp->embeds.size();
-    att.owner = sp;
-    out_atts.push_back(std::move(att));
-    expanded_ids.insert(expanded_ids.end(), (size_t)sp->n_tokens, ds41::kImageTokenId);
-  }
-  return true;
 }
 
 bool slice_image_attachments(const std::vector<ImageAttachment>& images,
