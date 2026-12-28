@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/cli.hpp"
+#include "core/env.hpp"
 #include "core/timer.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
@@ -51,7 +52,8 @@ std::unique_ptr<tok::Tokenizer> load_tok(const cli::ParsedArgs& a) {
     fprintf(stderr, "error: %s\n", err.c_str());
     exit(1);
   }
-  if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
+  if (env_bool("MACSEEK_VERBOSE", false))
+    fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
   return tk;
 }
 

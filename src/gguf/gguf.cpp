@@ -351,8 +351,12 @@ Gguf::Gguf(const std::vector<std::string>& paths) {
     f.fd = open(f.path.c_str(), O_RDONLY);
     f.fd_nc = open(f.path.c_str(), O_RDONLY);
     if (f.fd < 0 || f.fd_nc < 0) { fprintf(stderr, "gguf: cannot open %s: %s\n", f.path.c_str(), strerror(errno)); abort(); }
+#ifdef __APPLE__
     fcntl(f.fd_nc, F_NOCACHE, 1);
     fcntl(f.fd_nc, F_RDAHEAD, 0);
+#elif defined(__linux__)
+    posix_fadvise(f.fd_nc, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     struct stat st; fstat(f.fd, &st); f.size = (uint64_t)st.st_size;
     parse_file((int)i);
   }
