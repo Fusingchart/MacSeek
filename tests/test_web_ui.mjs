@@ -109,6 +109,11 @@ class MockElement extends MockNode {
     this._rawInnerHTML = null;
     this.innerHTMLWrites = 0;
     this.classList = {
+      add: (...classes) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const cls of classes) set.add(cls);
+        this.className = [...set].join(" ");
+      },
       toggle: (cls, force) => {
         const set = new Set(this.className.split(/\s+/).filter(Boolean));
         const has = set.has(cls);
@@ -220,6 +225,7 @@ function makeMockIndexedDB(opts = {}) {
   const pendingOpenResolvers = [];
   let putError = opts.putError || null;
   let openError = opts.openError || null;
+  let maxPutBytes = opts.maxPutBytes || 0;
   const deferOpen = Boolean(opts.deferOpen);
   if (opts.initialData !== undefined) {
     const m = new Map();
@@ -229,6 +235,7 @@ function makeMockIndexedDB(opts = {}) {
   const api = {
     stores,
     setPutError(err) { putError = err; },
+    setMaxPutBytes(n) { maxPutBytes = n; },
     setOpenError(err) { openError = err; },
     flushOpen() {
       while (pendingOpenResolvers.length) pendingOpenResolvers.shift()();
@@ -267,7 +274,16 @@ function makeMockIndexedDB(opts = {}) {
                       if (preq.onerror) preq.onerror();
                       return;
                     }
-                    map.set(key, JSON.parse(JSON.stringify(val)));
+                    const serialized = JSON.stringify(val);
+                    if (maxPutBytes > 0 && serialized.length > maxPutBytes) {
+                      const qErr = new Error("QuotaExceededError");
+                      qErr.name = "QuotaExceededError";
+                      preq.error = qErr;
+                      tx.error = qErr;
+                      if (preq.onerror) preq.onerror();
+                      return;
+                    }
+                    map.set(key, JSON.parse(serialized));
                     if (tx.oncomplete) tx.oncomplete();
                   });
                   return preq;
@@ -302,7 +318,11 @@ function createHarness(initialMsgs = [], opts = {}) {
     "tools-format", "tools-clear", "tools-err", "composer-err",
     "schema-box", "schema-name", "schema-body", "schema-status", "schema-format",
     "resetdefaults", "greedy",
-    "togglesettings", "main", "composer", "input", "attach", "file-input", "send", "hint-left",
+    "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
+    "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
+    "text-attachments-bar", "text-attachments-list",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
@@ -436,7 +456,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1555,7 +1575,7 @@ test("updateCurl is debounced on #input typing and flushes on timer or blur", ()
   input.dispatchEvent({ type: "input" });
   // Not synchronously re-serialized on every keystroke.
   assert.equal(h.byId.get("api-curl").querySelector("code").textContent, initialCurl);
-  assert.equal(h.pendingTimerCount(), 1);
+  assert.ok(h.pendingTimerCount() >= 1);
 
   h.flushTimers();
   assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Draft typing"));
@@ -1659,4 +1679,114 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
   h.document.dispatchEvent({ type: "keydown", key: "Escape" });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
+});
+
+test("text attachment drop ignores images when vision_loaded is true and never reports image as binary", async () => {
+  const h = createHarness();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const imgFile = { name: "shot.png", type: "image/png", size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer };
+
+  // When vision_loaded=true, drop handler ignores image-only drop and does not call preventDefault or show binary notice.
+  h.api.setServerProps({ capabilities: { vision_loaded: true }, vision_loaded: true });
+  let prevented = false;
+  h.byId.get("composer").dispatchEvent({
+    type: "drop",
+    preventDefault() { prevented = true; },
+    dataTransfer: { types: ["Files"], files: [imgFile] },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(prevented, false, "Image-only drop must not be intercepted when vision_loaded is true");
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
+
+  // When vision_loaded=false, image gets a clear text-only notice (not "is binary (not supported)").
+  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
+  await h.api.addTextFiles([imgFile], { fromDrop: false });
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
+  const notice = h.byId.get("text-attach-notice-text").textContent;
+  assert.ok(notice.includes("image file"), `Expected image-specific notice, got: ${notice}`);
+  assert.ok(!notice.includes("is binary (not supported)"));
+});
+
+test("save() handles IndexedDB QuotaExceededError by stripping raw attachment text and surfacing warning", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const bigText = "x".repeat(5000);
+  h.api.addNode(null, {
+    role: "user",
+    content: "Review file",
+    attachments: [{ name: "big.txt", size: 5000, text: bigText, tokens: 1250, exact: true }],
+  });
+
+  await h.api.save();
+  assert.equal(h.api.getStorageState().mode, "idb");
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedNodes = Object.values(storedTree.nodes);
+  assert.equal(storedNodes.length, 1);
+  assert.equal(storedNodes[0].attachments[0].name, "big.txt");
+  assert.equal(storedNodes[0].attachments[0].text, undefined);
+  assert.equal(storedNodes[0].attachments[0].textOmitted, true);
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
+  assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
+
+  // Serializing a reloaded message with textOmitted must not throw (both 2-arg and object forms).
+  const serialized = h.api.serializeUserMessage(storedNodes[0].content, storedNodes[0].attachments);
+  assert.ok(serialized.includes("big.txt"));
+  const serializedObj = h.api.serializeUserMessage(storedNodes[0]);
+  assert.equal(serializedObj.role, "user");
+  assert.ok(serializedObj.content.includes("big.txt"));
+});
+
+test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms cannot bypass overflow blocking", async () => {
+  const h = createHarness();
+  let chatCalls = 0;
+  let tokenizeCalls = 0;
+  let tokenizeAuth = null;
+
+  const keyInput = h.byId.get("f-api-key");
+  keyInput.value = "tok-bearer-key";
+  keyInput.dispatchEvent({ type: "input", target: keyInput });
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      tokenizeCalls++;
+      tokenizeAuth = opts?.headers?.Authorization || null;
+      const body = JSON.parse(opts.body);
+      const totalChars = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count: totalChars, context_max: 100, remaining: Math.max(0, 100 - totalChars) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  const tokBefore = tokenizeCalls;
+
+  // User types a 150-char overflowing prompt and immediately presses Enter before the 250ms debounce fires.
+  h.byId.get("input").value = "a".repeat(150);
+  h.byId.get("input").dispatchEvent({ type: "input" });
+  h.byId.get("composer").requestSubmit();
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeCalls > tokBefore, "Submit must flush /v1/tokenize check before sending");
+  assert.equal(tokenizeAuth, "Bearer tok-bearer-key", "/v1/tokenize must include Bearer auth header");
+  assert.equal(h.api.isOverflow(), true);
+  assert.equal(chatCalls, 0, "Overflowing prompt must NOT be sent to /v1/chat/completions");
+  assert.equal(h.api.getMsgs().length, 0);
+  assert.equal(h.byId.get("send").disabled, true);
+  assert.equal(h.byId.get("budget-bar").classList.contains("overflow"), true);
+
+  // Dark-mode CSS hygiene: composer/budget/attachment styles must use CSS theme variables, not hardcoded #ececec.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
+  assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });

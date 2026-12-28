@@ -3,6 +3,7 @@
 //
 //   GET  /v1/models             -> {"object":"list","data":[{"id":<model>,...}]}
 //   GET  /health                -> {"status":"ok"}
+//   POST /v1/tokenize           -> {"count":N,"context_max":M,"remaining":R,"tokens"?:[...]}
 //   POST /v1/chat/completions   -> chat.completion | SSE chat.completion.chunk stream ("stream": true)
 //   POST /v1/completions        -> text_completion | SSE stream
 //
@@ -206,6 +207,7 @@ class Server {
   void serve_conn(int fd);
   void close_client_fd(int fd);
   bool handle(int fd, const HttpRequest& rq, bool keep_alive);
+  bool handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
   bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
   bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
   size_t prompt_byte_limit() const;

@@ -151,6 +151,8 @@ main.nosettings .chat { border-right: none; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
 .msg-imgs { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.msg-text-atts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.msg-text-att-chip { border: var(--hair); padding: 2px 7px; font-size: var(--fs-xs); background: var(--code-bg); color: var(--ink); font-variant-numeric: tabular-nums; }
 .msg-thumb {
   width: 96px; height: 96px; border: var(--hair); background: var(--code-bg); padding: 3px;
   cursor: zoom-in; display: block; flex-shrink: 0;
@@ -310,12 +312,38 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   font-variant-numeric: tabular-nums;
 }
 .tile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-form#composer { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; border-top: var(--rule); min-width: 0; }
+form#composer { display: flex; flex-direction: column; border-top: var(--rule); position: relative; background: var(--paper); min-width: 0; }
+form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; background: var(--code-bg); }
+#text-attach-notice { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 18px;
+  border-bottom: var(--hair); background: var(--ink); color: var(--paper); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; }
+#text-attach-notice.visible { display: flex; }
+#text-attach-notice button { border: none; background: none; color: inherit; cursor: pointer; font-weight: 700; padding: 0 4px; }
+#text-attach-notice button:focus-visible { outline: 2px solid var(--paper); outline-offset: -2px; }
+#text-attachments-bar { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px;
+  border-bottom: var(--hair); background: var(--paper); }
+#text-attachments-bar.visible { display: flex; }
+#text-attachments-list { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.text-att-chip { border: var(--hair); padding: 3px 8px; font-size: var(--fs-xs); letter-spacing: .04em; background: var(--paper); color: var(--ink);
+  display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; max-width: 100%; }
+.text-att-chip .text-att-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
+.text-att-chip button { border: none; background: none; padding: 0 3px; cursor: pointer; font-weight: 700; line-height: 1; }
+.text-att-chip button:hover { background: var(--ink); color: var(--paper); }
+.text-att-chip button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.text-att-drop-hint { font-size: var(--fs-2xs); letter-spacing: .1em; text-transform: uppercase; color: var(--mute); white-space: nowrap; flex-shrink: 0; }
+.composer-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: stretch; min-height: 68px; }
 #input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; min-width: 0; width: 100%; background: var(--paper); }
 #input:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: var(--fs-sm); }
+#attach-text {
+  border: none; border-left: var(--rule); background: var(--paper); color: var(--ink); padding: 0 18px; cursor: pointer;
+  text-transform: uppercase; letter-spacing: .14em; font-weight: 700; font-size: var(--fs-sm); white-space: nowrap;
+}
+#attach-text:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+#attach-text:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
+#attach-text:hover:not(:disabled):focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+#attach-text:disabled { color: var(--mute); cursor: not-allowed; }
 #attach {
-  border: none; border-left: var(--rule); background: var(--paper); color: var(--ink); padding: 0 22px; cursor: pointer;
+  border: none; border-left: var(--hair); background: var(--paper); color: var(--ink); padding: 0 22px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 104px;
 }
 #attach:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
@@ -325,16 +353,26 @@ form#composer { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; 
 #send { border: none; border-left: var(--hair); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 120px; }
 #send:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
-#send:disabled { opacity: 0.38; cursor: not-allowed; }
+#send:disabled { background: var(--code-bg); color: var(--mute); cursor: not-allowed; }
 #send:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 #send:hover:not(:disabled):focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
-#send.stop { background: var(--paper); color: var(--ink); }
+#send.stop { background: var(--paper); color: var(--ink); border-left: var(--rule); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
 #send.stop:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #send.stop:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
-.hint { grid-column: 1 / -1; border-top: var(--hair); font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em;
+#budget-bar { border-top: var(--hair); padding: 6px 18px 8px; background: var(--paper); color: var(--ink); font-variant-numeric: tabular-nums; }
+#budget-bar.warn { background: var(--code-bg); }
+#budget-bar.overflow { background: var(--ink); color: var(--paper); }
+.budget-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: var(--fs-2xs);
+  text-transform: uppercase; letter-spacing: .08em; margin-bottom: 5px; flex-wrap: wrap; }
+#budget-bar.warn .budget-row, #budget-bar.overflow .budget-row { font-weight: 700; }
+.budget-track { width: 100%; height: 6px; border: var(--hair); background: var(--paper); position: relative; }
+.budget-fill { height: 100%; background: var(--ink); width: 0%; }
+#budget-bar.overflow .budget-track { border-color: var(--paper); background: var(--ink); }
+#budget-bar.overflow .budget-fill { background: var(--paper); }
+.hint { border-top: var(--hair); font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em;
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
-.composer-err { grid-column: 1 / -1; border-bottom: var(--hair); background: var(--ink); color: var(--paper);
+.composer-err { border-bottom: var(--hair); background: var(--ink); color: var(--paper);
   padding: 6px 18px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; }
 .composer-err[hidden] { display: none; }
 
@@ -516,6 +554,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .chat { border-right: none; }
   .msg { grid-template-columns: minmax(0, 1fr); }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
+  #attach-text { padding: 0 12px; }
   #attach { min-width: 0; padding: 0 12px; }
   #send { min-width: 0; padding: 0 14px; }
 }
@@ -543,7 +582,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .dot { forced-color-adjust: none; background: CanvasText; }
   .dot.off { background: Canvas; outline: 1px solid CanvasText; }
   .progress i,
-  .hbar i { forced-color-adjust: none; background: Highlight; }
+  .hbar i,
+  .budget-fill { forced-color-adjust: none; background: Highlight; }
   header .acts button[aria-expanded="true"],
   header .acts button[aria-pressed="true"],
   .tabs button[aria-selected="true"],
@@ -578,8 +618,11 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .row-btns button:focus-visible,
   .schema-bar button:focus-visible,
   button.api:focus-visible,
+  #attach-text:focus-visible,
   #attach:focus-visible,
   #send:focus-visible,
+  .text-att-chip button:focus-visible,
+  #text-attach-notice button:focus-visible,
   .tile-rm:focus-visible,
   #attach-err button:focus-visible,
   .zoom-bar button:focus-visible,
@@ -652,9 +695,25 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <form id="composer" autocomplete="off">
         <div id="composer-err" class="composer-err" role="alert" hidden></div>
         <input id="file-input" type="file" accept="image/*" multiple hidden>
-        <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
-        <button id="attach" type="button" title="Attach images">ATTACH</button>
-        <button id="send" type="submit">SEND</button>
+        <input id="text-file-input" type="file" multiple hidden>
+        <div id="text-attach-notice" role="alert"><span id="text-attach-notice-text"></span><button type="button" id="text-attach-notice-close" aria-label="Dismiss notice">×</button></div>
+        <div id="text-attachments-bar">
+          <div id="text-attachments-list"></div>
+          <span class="text-att-drop-hint">DROP TEXT OR CODE FILES</span>
+        </div>
+        <div class="composer-row">
+          <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
+          <button id="attach-text" type="button" title="Attach local text or code files">FILES</button>
+          <button id="attach" type="button" title="Attach images">ATTACH</button>
+          <button id="send" type="submit">SEND</button>
+        </div>
+        <div id="budget-bar">
+          <div class="budget-row">
+            <span id="budget-text">EXACT BUDGET · PROMPT 0 + REPLY MAX 4,096 TOK</span>
+            <span id="budget-rem">—</span>
+          </div>
+          <div class="budget-track"><div class="budget-fill" id="budget-fill"></div></div>
+        </div>
         <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · PASTE IMAGE · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
       </form>
     </div>
@@ -897,6 +956,83 @@ function applyTheme(t) {
 }
 const toolDrafts = Object.create(null);
 
+// ---------- text attachments & live token budget ----------
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?|svg)$/i;
+let attachments = [];               // {id, name, size, text, tokens, pending, exact}
+let nextAttId = 1;
+let contextMax = 0;
+let tokenizeSupported = true;
+let budgetState = { count: 0, exact: true, pending: false };
+let budgetDirty = false;
+let budgetTimer = null;
+let budgetCtrl = null;
+let activeBudgetPromise = null;
+let activeBudgetKey = "";
+let lastBudgetDraftKey = "";
+let submitChecking = false;
+let textDragDepth = 0;
+
+function formatAttBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function approxTokens(s) { return s ? Math.ceil(s.length / 4) : 0; }
+function fenceFor(text) {
+  let maxRun = 2;
+  const m = String(text || "").match(/`+/g);
+  if (m) for (const r of m) if (r.length > maxRun) maxRun = r.length;
+  return "`".repeat(maxRun + 1);
+}
+function fileLang(name) {
+  const m = String(name || "").match(/\.([a-zA-Z0-9_+-]+)$/);
+  return m ? m[1].toLowerCase() : "";
+}
+function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && String(file.type).toLowerCase().startsWith("image/")) return true;
+  return IMAGE_EXT_RE.test(file.name || "");
+}
+function isVisionLoaded() {
+  if (serverProps && typeof serverProps === "object") {
+    if (serverProps.capabilities && typeof serverProps.capabilities.vision_loaded === "boolean")
+      return serverProps.capabilities.vision_loaded;
+    if (serverProps.modalities && typeof serverProps.modalities.vision === "boolean")
+      return serverProps.modalities.vision;
+    if (typeof serverProps.vision_loaded === "boolean")
+      return serverProps.vision_loaded;
+  }
+  return visionEnabled === true;
+}
+function serializeUserText(text, atts) {
+  const base = text == null ? "" : String(text);
+  if (!atts || !atts.length) return base;
+  const blocks = atts.map((a) => {
+    if (a.textOmitted || typeof a.text !== "string") {
+      return `### File: ${a.name}\n[Attachment content omitted from saved storage]`;
+    }
+    const f = fenceFor(a.text);
+    const body = a.text.endsWith("\n") ? a.text.slice(0, -1) : a.text;
+    return `### File: ${a.name}\n${f}${fileLang(a.name)}\n${body}\n${f}`;
+  });
+  if (base && base.trim()) blocks.push(base);
+  return blocks.join("\n\n");
+}
+function showTextNotice(msg) {
+  const txt = $("#text-attach-notice-text");
+  const el = $("#text-attach-notice");
+  if (txt) txt.textContent = msg;
+  if (el) el.classList.add("visible");
+}
+function clearTextNotice() {
+  const txt = $("#text-attach-notice-text");
+  const el = $("#text-attach-notice");
+  if (txt) txt.textContent = "";
+  if (el) el.classList.remove("visible");
+}
+if ($("#text-attach-notice-close")) $("#text-attach-notice-close").addEventListener("click", clearTextNotice);
+
 // ---------- IndexedDB transcript storage ----------
 const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
 let idbConn = null;
@@ -1126,7 +1262,7 @@ const warnTrimBtn = $("#warn-trim");
 if (warnTrimBtn) warnTrimBtn.addEventListener("click", () => {
   if (busy || !getActivePath().length) return;
   trimOldestTurn(false);
-  save(); render(); renderTray(); updateCurl();
+  save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
 });
 
 // ---------- vision & attachments ----------
@@ -1211,6 +1347,8 @@ function validateStagedForSend() {
   return "";
 }
 function syncComposerState() {
+  const attachTextBtn = $("#attach-text");
+  if (attachTextBtn) attachTextBtn.disabled = busy;
   const attachBtn = $("#attach");
   if (attachBtn) {
     attachBtn.disabled = visionEnabled === false || busy;
@@ -1222,7 +1360,7 @@ function syncComposerState() {
     sendBtn.disabled = false;
   } else {
     const blocked = validateStagedForSend();
-    sendBtn.disabled = !!blocked;
+    sendBtn.disabled = Boolean(blocked) || isOverflow();
     if (blocked && !attachErr && !attachErrDismissed) setAttachError(blocked, { fromValidation: true });
     else if (!blocked && attachErrFromValidation) setAttachError("");
   }
@@ -1445,6 +1583,19 @@ function sanitizeNodeData(raw) {
         dataUrl: img.dataUrl,
       }));
     if (cleanImgs.length) n.images = cleanImgs;
+  }
+  if (raw.role === "user" && Array.isArray(raw.attachments) && raw.attachments.length) {
+    const cleanAtts = raw.attachments
+      .filter((a) => a && typeof a === "object" && typeof a.name === "string" && a.name)
+      .map((a) => {
+        const entry = { name: a.name, size: Number(a.size) || 0 };
+        if (typeof a.text === "string") entry.text = a.text;
+        if (a.textOmitted) entry.textOmitted = true;
+        if (a.tokens != null && Number.isFinite(Number(a.tokens))) entry.tokens = Number(a.tokens);
+        if (typeof a.exact === "boolean") entry.exact = a.exact;
+        return entry;
+      });
+    if (cleanAtts.length) n.attachments = cleanAtts;
   }
   if (typeof raw.reasoning === "string" && raw.reasoning) n.reasoning = raw.reasoning;
   if (raw.role === "assistant" && Array.isArray(raw.tool_calls) && raw.tool_calls.length) {
@@ -1741,6 +1892,7 @@ function renderFields() {
       if (k === "max_tokens") userEditedMaxTokens = true;
       prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
       savePrefs(true);
+      if (k === "max_tokens") renderBudget();
     });
     fEl.addEventListener("blur", () => updateCurl());
   }
@@ -1771,6 +1923,7 @@ document.querySelectorAll("#seg-mode button").forEach((b) => b.addEventListener(
   }
   syncModeEffortUI();
   savePrefs();
+  scheduleBudget(true);
 }));
 
 document.querySelectorAll("#seg-effort button").forEach((b) => b.addEventListener("click", () => {
@@ -1785,6 +1938,7 @@ document.querySelectorAll("#seg-effort button").forEach((b) => b.addEventListene
   $("#f-budget").value = "";
   syncModeEffortUI();
   savePrefs();
+  scheduleBudget(true);
 }));
 
 $("#f-budget").addEventListener("input", (e) => {
@@ -1824,12 +1978,14 @@ $("#f-budget").addEventListener("blur", (e) => {
   }
   syncModeEffortUI();
   savePrefs();
+  scheduleBudget(true);
 });
 
 document.querySelectorAll("#seg-drop-thinking button").forEach((b) => b.addEventListener("click", () => {
   prefs.drop_thinking = b.dataset.v === "true";
   syncModeEffortUI();
   savePrefs();
+  scheduleBudget(true);
 }));
 
 document.querySelectorAll("#seg-theme button").forEach((b) => b.addEventListener("click", () => {
@@ -1865,13 +2021,14 @@ document.querySelectorAll("#seg-ignore-eos button").forEach((b) => b.addEventLis
 
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(true); });
 $("#f-stop").addEventListener("blur", () => updateCurl());
-$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(true); });
+$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(true); scheduleBudget(); });
 $("#system").addEventListener("blur", () => updateCurl());
 $("#tools-json").addEventListener("input", (e) => {
   prefs.tools = e.target.value;
   savePrefs(true);
   const res = renderToolsStatus();
-  if (res.valid && !busy) $("#hint-left").textContent = "READY";
+  if (res.valid && !busy) renderBudget();
+  scheduleBudget();
 });
 $("#tools-json").addEventListener("blur", () => updateCurl());
 $("#tools-format").addEventListener("click", () => {
@@ -1882,19 +2039,22 @@ $("#tools-format").addEventListener("click", () => {
   $("#tools-json").value = prefs.tools;
   savePrefs();
   renderToolsStatus();
+  scheduleBudget();
 });
 $("#tools-clear").addEventListener("click", () => {
   prefs.tools = "";
   $("#tools-json").value = "";
   savePrefs();
   renderToolsStatus();
-  if (!busy) $("#hint-left").textContent = "READY";
+  if (!busy) renderBudget();
+  scheduleBudget(true);
 });
 $("#resetdefaults").addEventListener("click", () => {
   Object.assign(prefs, SAMPLING_DEFAULTS);
   userEditedMaxTokens = false;
   savePrefs();
   renderFields();
+  scheduleBudget(true);
 });
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
 const mobileMQ = matchMedia("(max-width: 860px)");
@@ -2364,7 +2524,12 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
         ).join("") + `</div>`;
       }
     }
-    if (m.content) html += `<p>${esc(String(m.content)).replace(/\n/g, "<br>")}</p>`;
+    if (Array.isArray(m.attachments) && m.attachments.length) {
+      html += `<div class="msg-text-atts">${m.attachments.map((a) =>
+        `<span class="msg-text-att-chip">${esc(a.name)} · ${formatAttBytes(Number(a.size) || 0)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} TOK` : ""}</span>`
+      ).join("")}</div>`;
+    }
+    if (m.content || !html) html += `<p>${esc(String(m.content || "")).replace(/\n/g, "<br>")}</p>`;
     body.innerHTML = `${html}${live ? "" : toolsHtml(m, idx, isLatest, path)}`;
     return { el, state: null };
   }
@@ -2584,6 +2749,28 @@ function renderSoon() {
     });
   }
 }
+function stripAttachmentTextFromTreeData(data) {
+  let stripped = false;
+  const compactNodes = {};
+  for (const [id, n] of Object.entries(data.nodes || {})) {
+    if (Array.isArray(n.attachments) && n.attachments.some((a) => a && typeof a.text === "string")) {
+      stripped = true;
+      compactNodes[id] = Object.assign({}, n, {
+        attachments: n.attachments.map(({ text, ...meta }) => Object.assign({}, meta, { textOmitted: true })),
+      });
+    } else {
+      compactNodes[id] = n;
+    }
+  }
+  if (!stripped) return null;
+  const compactData = Object.assign({}, data, { nodes: compactNodes });
+  let bytes = 0;
+  try {
+    const raw = JSON.stringify(compactData);
+    bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+  } catch {}
+  return { data: compactData, bytes };
+}
 function save() {
   transcriptDirty = true;
   const { data, bytes } = serializeTree(tree);
@@ -2592,7 +2779,16 @@ function save() {
   persistQueue = persistQueue.then(async () => {
     try {
       const db = await idbOpen();
-      await idbPut(db, IDB_KEY, data);
+      try {
+        await idbPut(db, IDB_KEY, data);
+      } catch (putErr) {
+        const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
+        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
+        if (!compact) throw putErr;
+        await idbPut(db, IDB_KEY, compact.data);
+        storageState.bytes = compact.bytes;
+        showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
+      }
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
@@ -2629,10 +2825,12 @@ function commitInlineEdit(nodeId, sendAfter) {
   if (!node || !ta) return;
   const text = ta.value;
   const hasImgs = node.role === "user" && Array.isArray(node.images) && node.images.length > 0;
-  if (!text.trim() && !hasImgs) return;
+  const hasAtts = node.role === "user" && Array.isArray(node.attachments) && node.attachments.length > 0;
+  if (!text.trim() && !hasImgs && !hasAtts) return;
   if (sendAfter && node.role === "user" && (!ensureValidTools() || !validateBeforeSend())) return;
   const fields = { role: node.role, content: text };
   if (hasImgs) fields.images = node.images.slice();
+  if (hasAtts) fields.attachments = node.attachments.slice();
   if (node.role === "assistant" && node.reasoning) fields.reasoning = node.reasoning;
   addNode(node.parentId, fields);
   editingId = null;
@@ -2640,6 +2838,7 @@ function commitInlineEdit(nodeId, sendAfter) {
   render();
   renderTray();
   updateCurl();
+  scheduleBudget(true);
   if (sendAfter && node.role === "user") generate();
 }
 
@@ -2772,7 +2971,7 @@ $("#log").addEventListener("click", async (e) => {
     editingId = null;
     tree.activeLeafId = descendToLeaf(sibs[nextIdx]);
     markPathToRoot(tree.activeLeafId);
-    save(); render(); renderTray(); updateCurl(); return;
+    save(); render(); renderTray(); updateCurl(); scheduleBudget(true); return;
   }
   if (act === "edit") {
     editingId = id; render(); focusInlineEditor(id); return;
@@ -2784,7 +2983,7 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "save-send") { commitInlineEdit(id, true); return; }
   if (act === "del") {
     const idx = path.findIndex((n) => n.id === id);
-    deleteSubtree(id); save(); render(); renderTray(); updateCurl();
+    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
     const nextPath = getActivePath();
     if (!nextPath.length) { $("#input").focus(); return; }
     const targetIdx = Math.min(idx >= 0 ? idx : 0, nextPath.length - 1);
@@ -2795,7 +2994,7 @@ $("#log").addEventListener("click", async (e) => {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
     const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
-    save(); renderTray(); updateCurl();
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
     generate({ targetNode: sibling });
     $("#send").focus();
     return;
@@ -2809,7 +3008,7 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "retry") {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
-    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); generate(); return;
+    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate(); return;
   }
   if (act === "trim-retry") {
     if (i < 2) return;
@@ -2817,14 +3016,14 @@ $("#log").addEventListener("click", async (e) => {
     editingId = null;
     deleteSubtree(id);
     trimOldestTurn(true);
-    save(); render(); renderTray(); updateCurl(); generate();
+    save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate();
     return;
   }
   if (act === "dismiss") {
     const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
     if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
     else { delete node.error; delete node.errorOverflow; }
-    save(); render(); renderTray(); updateCurl();
+    save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
     return;
   }
   if (act === "tool-save" || act === "tool-submit") {
@@ -2837,7 +3036,7 @@ $("#log").addEventListener("click", async (e) => {
     const tail = toolChainTailNode(node, path);
     addNode(tail.id, { role: "tool", tool_call_id: callId, content: val });
     delete toolDrafts[key];
-    save(); render(); updateCurl();
+    save(); render(); updateCurl(); scheduleBudget(true);
     if (act === "tool-submit") generate();
     return;
   }
@@ -2855,7 +3054,7 @@ $("#log").addEventListener("click", async (e) => {
       parentId = added.id;
       delete toolDrafts[key];
     }
-    save(); render(); updateCurl(); generate();
+    save(); render(); updateCurl(); scheduleBudget(true); generate();
     return;
   }
   if (act === "tool-continue") {
@@ -2923,6 +3122,11 @@ if (chatEl) {
     if (dragDepth === 0) chatEl.classList.remove("dragover");
   });
   chatEl.addEventListener("drop", (e) => {
+    if (e.defaultPrevented) {
+      dragDepth = 0;
+      chatEl.classList.remove("dragover");
+      return;
+    }
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
     dragDepth = 0;
@@ -2931,13 +3135,338 @@ if (chatEl) {
   });
 }
 
+// ---------- text attachments & live budget ----------
+function renderAttachments() {
+  const bar = $("#text-attachments-bar");
+  const list = $("#text-attachments-list");
+  if (bar) bar.classList.toggle("visible", attachments.length > 0 || textDragDepth > 0);
+  if (!list) return;
+  list.innerHTML = attachments.map((a) => {
+    const tokStr = a.pending ? "… TOK" : `${a.exact === false ? "~" : ""}${Number(a.tokens || 0).toLocaleString()} TOK`;
+    return `<span class="text-att-chip" data-id="${a.id}"><span class="text-att-label">${esc(a.name)} · ${formatAttBytes(a.size)} · ${tokStr}</span>` +
+      `<button type="button" data-rm-text="${a.id}" aria-label="Remove ${esc(a.name)}">×</button></span>`;
+  }).join("");
+}
+if ($("#text-attachments-list")) {
+  $("#text-attachments-list").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-rm-text]");
+    if (!b || !b.dataset || b.dataset.rmText == null) return;
+    const id = Number(b.dataset.rmText);
+    attachments = attachments.filter((a) => a.id !== id);
+    renderAttachments();
+    updateCurl();
+    scheduleBudget(true);
+  });
+}
+
+async function tokenizeText(text) {
+  if (!tokenizeSupported) return { count: approxTokens(text), exact: false };
+  try {
+    const r = await apiFetch("/v1/tokenize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: text }),
+    });
+    if (r.status === 404 || r.status === 405) {
+      tokenizeSupported = false;
+      return { count: approxTokens(text), exact: false };
+    }
+    if (r.status === 401) return { count: approxTokens(text), exact: false };
+    if (!r.ok) throw new Error("tokenize error");
+    const j = await r.json();
+    if (j && j.context_max > 0) contextMax = j.context_max;
+    return { count: Number(j && j.count) || 0, exact: typeof (j && j.count) === "number" && Number.isFinite(j.count) };
+  } catch {
+    return { count: approxTokens(text), exact: false };
+  }
+}
+
+async function addTextFiles(fileList, { fromDrop = false } = {}) {
+  clearTextNotice();
+  const rejected = [];
+  let added = false;
+  for (const file of Array.from(fileList || [])) {
+    const name = file.webkitRelativePath || file.name || "untitled";
+    if (isImageFile(file)) {
+      if (fromDrop && isVisionLoaded()) continue;
+      rejected.push(`${name} is an image file (text/code files only here)`);
+      continue;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      rejected.push(`${name} exceeds ${formatAttBytes(MAX_FILE_BYTES)} limit`);
+      continue;
+    }
+    let buf;
+    try { buf = await file.arrayBuffer(); } catch { rejected.push(`${name} could not be read`); continue; }
+    const bytes = new Uint8Array(buf);
+    let hasNul = false;
+    for (let i = 0; i < bytes.length; i++) { if (bytes[i] === 0) { hasNul = true; break; } }
+    if (hasNul) {
+      rejected.push(`${name} is binary (not supported for text attachment)`);
+      continue;
+    }
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch {
+      rejected.push(`${name} is not valid UTF-8 text`);
+      continue;
+    }
+    const existing = attachments.findIndex((a) => a.name === name);
+    const entry = { id: nextAttId++, name, size: file.size, text, tokens: approxTokens(text), pending: true, exact: tokenizeSupported };
+    if (existing >= 0) attachments[existing] = entry;
+    else attachments.push(entry);
+    added = true;
+    renderAttachments();
+    tokenizeText(text).then((res) => {
+      entry.tokens = res.count;
+      entry.exact = res.exact;
+      entry.pending = false;
+      renderAttachments();
+    });
+  }
+  if (rejected.length) showTextNotice(`REJECTED · ${rejected.join(" ; ")}`);
+  if (added) { updateCurl(); scheduleBudget(true); }
+}
+
+if ($("#attach-text")) $("#attach-text").addEventListener("click", () => { if (!busy && $("#text-file-input")) $("#text-file-input").click(); });
+if ($("#text-file-input")) {
+  $("#text-file-input").addEventListener("change", (e) => {
+    if (e.target.files && e.target.files.length) addTextFiles(e.target.files, { fromDrop: false });
+    e.target.value = "";
+  });
+}
+
+const composerEl = $("#composer");
+if (composerEl) {
+  const hasDraggedNonImageFiles = (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return false;
+    if (!isVisionLoaded()) return true;
+    const items = e.dataTransfer.items;
+    if (items && items.length) {
+      let hasNonImage = false;
+      for (const it of Array.from(items)) {
+        if (it.kind === "file" && (!it.type || !String(it.type).toLowerCase().startsWith("image/"))) {
+          hasNonImage = true;
+          break;
+        }
+      }
+      return hasNonImage;
+    }
+    return true;
+  };
+  composerEl.addEventListener("dragenter", (e) => {
+    if (!hasDraggedNonImageFiles(e) || busy) return;
+    e.preventDefault();
+    textDragDepth++;
+    composerEl.classList.add("dragover");
+    renderAttachments();
+  });
+  composerEl.addEventListener("dragover", (e) => {
+    if (!hasDraggedNonImageFiles(e) || busy) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  composerEl.addEventListener("dragleave", () => {
+    if (textDragDepth > 0) textDragDepth--;
+    if (textDragDepth === 0) { composerEl.classList.remove("dragover"); renderAttachments(); }
+  });
+  composerEl.addEventListener("drop", (e) => {
+    textDragDepth = 0;
+    composerEl.classList.remove("dragover");
+    renderAttachments();
+    if (busy || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+    const files = Array.from(e.dataTransfer.files);
+    const nonImages = files.filter((f) => !isImageFile(f));
+    if (nonImages.length === 0 && isVisionLoaded()) return;
+    e.preventDefault();
+    addTextFiles(isVisionLoaded() ? nonImages : files, { fromDrop: true });
+  });
+}
+
+function estimatePayloadTokens(messages) {
+  let n = 0;
+  for (const m of messages) {
+    if (typeof m.content === "string") {
+      n += approxTokens(m.content) + 4;
+    } else if (Array.isArray(m.content)) {
+      let t = 4;
+      for (const b of m.content) {
+        if (b && b.type === "text" && typeof b.text === "string") t += approxTokens(b.text);
+      }
+      n += t;
+    } else {
+      n += 4;
+    }
+    if (typeof m.reasoning_content === "string") n += approxTokens(m.reasoning_content);
+    if (Array.isArray(m.tool_calls)) n += approxTokens(JSON.stringify(m.tool_calls));
+  }
+  const parsedTools = parseTools();
+  if (parsedTools.valid && parsedTools.tools && parsedTools.tools.length) {
+    n += approxTokens(JSON.stringify(parsedTools.tools));
+  }
+  return n;
+}
+
+function computeDraftKey() {
+  const path = getActivePath();
+  const inputVal = $("#input") ? $("#input").value : "";
+  const attSig = attachments.map((a) => `${a.id}:${a.size}:${a.name}`).join(",");
+  return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|${inputVal.length}:${inputVal.slice(0, 32)}:${inputVal.slice(-32)}|${attSig}`;
+}
+
+function isOverflow() {
+  return contextMax > 0 && budgetState.count >= contextMax;
+}
+
+function renderBudget() {
+  const prompt = budgetState.count;
+  const replyMax = Math.max(0, Number(prefs.max_tokens) || 0);
+  const hasMax = contextMax > 0;
+  const overflow = hasMax && prompt >= contextMax;
+  const headroomWarn = hasMax && !overflow && replyMax > 0 && (prompt + replyMax > contextMax);
+  const remaining = hasMax ? Math.max(0, contextMax - prompt - replyMax) : 0;
+  const replyRoom = hasMax ? Math.max(0, contextMax - prompt) : 0;
+  const modeLabel = budgetState.exact ? "EXACT BUDGET" : "EST. BUDGET";
+  const prefix = budgetState.exact ? "" : "~";
+
+  const bar = $("#budget-bar");
+  if (bar) {
+    bar.classList.toggle("overflow", overflow);
+    bar.classList.toggle("warn", headroomWarn);
+  }
+  const textEl = $("#budget-text"), remEl = $("#budget-rem"), fillEl = $("#budget-fill");
+  if (textEl && remEl) {
+    if (overflow) {
+      textEl.textContent = `OVERFLOW · PROMPT ${prefix}${prompt.toLocaleString()} / ${contextMax.toLocaleString()} TOK (+${(prompt - contextMax).toLocaleString()} OVER)`;
+      remEl.textContent = "REMOVE FILES OR TRIM PROMPT";
+    } else if (headroomWarn) {
+      textEl.textContent = `HEADROOM WARNING · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} / ${contextMax.toLocaleString()} TOK · REPLY WILL TRUNCATE`;
+      remEl.textContent = `${replyRoom.toLocaleString()} TOK FOR REPLY`;
+    } else if (hasMax) {
+      textEl.textContent = `${modeLabel} · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} / ${contextMax.toLocaleString()} TOK`;
+      remEl.textContent = `${remaining.toLocaleString()} REMAINING`;
+    } else {
+      textEl.textContent = `${modeLabel} · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} TOK`;
+      remEl.textContent = "—";
+    }
+  }
+  if (fillEl) {
+    const pct = hasMax ? Math.min(100, ((prompt + replyMax) / contextMax) * 100) : 0;
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+  }
+
+  const ctxEl = $("#ctx"), ctxMaxEl = $("#ctxmax");
+  if (ctxEl) ctxEl.textContent = `${prefix}${prompt.toLocaleString()}`;
+  if (ctxMaxEl) ctxMaxEl.textContent = hasMax ? contextMax.toLocaleString() : "—";
+
+  const sendBtn = $("#send");
+  if (!busy) {
+    if (sendBtn) sendBtn.disabled = Boolean(validateStagedForSend()) || overflow;
+    const nc = $("#newchat");
+    const confirmArmed = nc && nc.dataset.confirm === "true";
+    const toolsOk = parseTools().valid;
+    if (!authRequired && !confirmArmed && toolsOk) {
+      $("#hint-left").textContent = overflow ? "PROMPT EXCEEDS CONTEXT LIMIT" : headroomWarn ? "REPLY WILL TRUNCATE EARLY" : "READY";
+    }
+  }
+}
+
+function runBudget() {
+  const draftKey = computeDraftKey();
+  const messages = buildMessagesPayload(null, { includeDraft: true });
+  if (!messages.length) {
+    budgetState = { count: 0, exact: tokenizeSupported, pending: false };
+    budgetDirty = false;
+    lastBudgetDraftKey = draftKey;
+    activeBudgetPromise = null;
+    activeBudgetKey = "";
+    renderBudget();
+    return Promise.resolve();
+  }
+  const fallbackCount = estimatePayloadTokens(messages);
+  if (!tokenizeSupported) {
+    budgetState = { count: fallbackCount, exact: false, pending: false };
+    budgetDirty = false;
+    lastBudgetDraftKey = draftKey;
+    activeBudgetPromise = null;
+    activeBudgetKey = "";
+    renderBudget();
+    return Promise.resolve();
+  }
+  if (budgetCtrl) budgetCtrl.abort();
+  const c = new AbortController();
+  budgetCtrl = c;
+  budgetState.pending = true;
+  activeBudgetKey = draftKey;
+  const p = (async () => {
+    try {
+      const payload = {
+        messages,
+        chat_template_kwargs: { thinking_mode: prefs.mode, drop_thinking: Boolean(prefs.drop_thinking) },
+        reasoning_effort: prefs.effort,
+      };
+      const parsedTools = parseTools();
+      if (parsedTools.valid && parsedTools.tools && parsedTools.tools.length) payload.tools = parsedTools.tools;
+      const r = await apiFetch("/v1/tokenize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: c.signal,
+      });
+      if (c.signal.aborted) return;
+      if (r.status === 404 || r.status === 405) {
+        tokenizeSupported = false;
+        budgetState = { count: fallbackCount, exact: false, pending: false };
+        budgetDirty = false;
+        lastBudgetDraftKey = draftKey;
+        renderBudget();
+        return;
+      }
+      if (!r.ok) throw new Error("tokenize failed");
+      const j = await r.json();
+      if (c.signal.aborted) return;
+      if (j && j.context_max > 0) contextMax = j.context_max;
+      tokenizeSupported = true;
+      const exactCount = j && typeof j.count === "number" && Number.isFinite(j.count) ? j.count : fallbackCount;
+      const exactFlag = Boolean(j && typeof j.count === "number" && Number.isFinite(j.count));
+      budgetState = { count: exactCount, exact: exactFlag, pending: false };
+      budgetDirty = false;
+      lastBudgetDraftKey = draftKey;
+      renderBudget();
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      budgetState = { count: fallbackCount, exact: false, pending: false };
+      budgetDirty = false;
+      lastBudgetDraftKey = draftKey;
+      renderBudget();
+    } finally {
+      if (budgetCtrl === c) {
+        budgetCtrl = null;
+        if (activeBudgetPromise === p) {
+          activeBudgetPromise = null;
+          activeBudgetKey = "";
+        }
+      }
+    }
+  })();
+  activeBudgetPromise = p;
+  return p;
+}
+
+function scheduleBudget(immediate = false) {
+  if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
+  if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
+  budgetDirty = true;
+  if (immediate) runBudget();
+  else budgetTimer = setTimeout(() => { budgetTimer = null; runBudget(); }, 250);
+}
+
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
   if (b) resetNewchatConfirm();
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
-  $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  $("#hint-left").textContent = b ? "GENERATING" : (isOverflow() ? "PROMPT EXCEEDS CONTEXT LIMIT" : "READY");
   $("#newchat").disabled = b;
   document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
@@ -2948,6 +3477,7 @@ function setBusy(b) {
   const warnTrim = $("#warn-trim");
   if (warnTrim) warnTrim.disabled = b || tree.rootIds.length === 0;
   syncComposerState();
+  if (!b) renderBudget();
 }
 function validateBeforeSend() {
   if (prefs.output_format === "json_schema") {
@@ -2961,18 +3491,23 @@ function validateBeforeSend() {
   setComposerError("");
   return true;
 }
-function serializeUserMessage(m) {
-  const validImgs = Array.isArray(m.images)
-    ? m.images.filter((img) => img && safeImageUrl(img.dataUrl))
-    : [];
-  if (validImgs.length) {
-    const blocks = validImgs.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }));
-    if (m.content) blocks.push({ type: "text", text: m.content });
-    return { role: "user", content: blocks };
+function serializeUserMessage(mOrText, atts) {
+  if (mOrText && typeof mOrText === "object") {
+    const m = mOrText;
+    const text = serializeUserText(m.content || "", m.attachments);
+    const validImgs = Array.isArray(m.images)
+      ? m.images.filter((img) => img && safeImageUrl(img.dataUrl))
+      : [];
+    if (validImgs.length) {
+      const blocks = validImgs.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }));
+      if (text) blocks.push({ type: "text", text });
+      return { role: "user", content: blocks };
+    }
+    return { role: "user", content: text };
   }
-  return { role: "user", content: m.content || "" };
+  return serializeUserText(mOrText, atts);
 }
-function buildMessagesPayload(extraImages, { continueNode = null, excludeId = null } = {}) {
+function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null } = {}) {
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   const parsedTools = parseTools();
@@ -2986,7 +3521,9 @@ function buildMessagesPayload(extraImages, { continueNode = null, excludeId = nu
       if (m.reasoning) msg.reasoning_content = m.reasoning;
       out.push(msg);
     } else if (m.role === "user") {
-      if (m.content || (Array.isArray(m.images) && m.images.length)) out.push(serializeUserMessage(m));
+      if (m.content || (Array.isArray(m.images) && m.images.length) || (Array.isArray(m.attachments) && m.attachments.length)) {
+        out.push(serializeUserMessage(m));
+      }
     } else if (m.role === "tool") {
       out.push({ role: "tool", tool_call_id: m.tool_call_id || "", content: String(m.content ?? "") });
     } else if (m.role === "assistant") {
@@ -3009,8 +3546,15 @@ function buildMessagesPayload(extraImages, { continueNode = null, excludeId = nu
       out.push(msg);
     }
   }
-  if (Array.isArray(extraImages) && extraImages.length) {
-    out.push(serializeUserMessage({ role: "user", content: ($("#input") && $("#input").value) || "", images: extraImages }));
+  if (includeDraft) {
+    const draftText = ($("#input") && $("#input").value) || "";
+    if (draftText.trim() || attachments.length) {
+      out.push(serializeUserMessage({ role: "user", content: draftText, attachments }));
+    } else if (out.length === 1 && out[0].role === "system") {
+      out.push({ role: "user", content: "" });
+    }
+  } else if (Array.isArray(extraImages) && extraImages.length) {
+    out.push(serializeUserMessage({ role: "user", content: ($("#input") && $("#input").value) || "", images: extraImages, attachments }));
   }
   return out;
 }
@@ -3023,8 +3567,11 @@ function buildBody(opts = {}) {
   const out = buildMessagesPayload(null, { continueNode, excludeId });
   if (forCurl) {
     const draft = $("#input") ? $("#input").value : "";
-    if (draft.trim() || staged.length) out.push(serializeUserMessage({ role: "user", content: draft, images: staged }));
-    else if (!out.some((m) => m.role === "user")) out.push({ role: "user", content: "hi" });
+    if (draft.trim() || staged.length || attachments.length) {
+      out.push(serializeUserMessage({ role: "user", content: draft, images: staged, attachments }));
+    } else if (!out.some((m) => m.role === "user")) {
+      out.push({ role: "user", content: "hi" });
+    }
   }
   const kw = continueNode
     ? { thinking_mode: prefs.mode, drop_thinking: Boolean(prefs.drop_thinking), add_generation_prompt: false }
@@ -3198,27 +3745,47 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       if (!a.tool_calls.length) delete a.tool_calls;
     }
     activeGenId = null;
-    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats();
+    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats(); scheduleBudget(true);
   }
 }
-$("#composer").addEventListener("submit", (e) => {
+$("#composer").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
+  if (submitChecking) return;
   if (!ensureValidTools()) return;
   const text = $("#input").value;
-  if (!text.trim() && !staged.length) return;
+  if (!text.trim() && !staged.length && !attachments.length) return;
   if (!validateBeforeSend()) return;
   const blocked = validateStagedForSend();
   if (blocked) { setAttachError(blocked, { fromValidation: true }); syncComposerState(); return; }
+  if (contextMax > 0) {
+    const key = computeDraftKey();
+    if (budgetDirty || budgetState.pending || budgetTimer !== null || key !== lastBudgetDraftKey) {
+      submitChecking = true;
+      try {
+        if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
+        if (activeBudgetPromise && activeBudgetKey === key) await activeBudgetPromise;
+        else await runBudget();
+      } finally {
+        submitChecking = false;
+      }
+      if (busy) return;
+    }
+  }
+  if (isOverflow()) return;
   resetNewchatConfirm();
   const wasEditing = Boolean(editingId);
   editingId = null;
   if (wasEditing) render();
   const uFields = { role: "user", content: text };
   if (staged.length) uFields.images = staged.slice();
+  if (attachments.length) {
+    uFields.attachments = attachments.map(({ name, size, text: t, tokens, exact }) => ({ name, size, text: t, tokens, exact }));
+  }
   const u = addNode(tree.activeLeafId, uFields);
   appendMessage(u, getActivePath().length - 1, false, true);
-  $("#input").value = ""; staged = []; setAttachError(""); autosize(); renderTray(); save(); updateCurl(); generate();
+  $("#input").value = ""; staged = []; attachments = []; setAttachError(""); clearTextNotice();
+  autosize(); renderTray(); renderAttachments(); save(); updateCurl(); scheduleBudget(true); generate();
 });
 const input = $("#input");
 const newchat = $("#newchat");
@@ -3230,14 +3797,14 @@ function resetNewchatConfirm() {
   delete newchat.dataset.confirm;
   newchat.textContent = "NEW";
   newchat.removeAttribute("aria-label");
-  if (!busy) $("#hint-left").textContent = "READY";
+  if (!busy) renderBudget();
 }
 function autosize() {
   input.style.height = "auto";
   const cap = shortViewport.matches ? Math.min(innerHeight * 0.25, 88) : innerHeight * 0.4;
   input.style.height = Math.min(input.scrollHeight, cap) + "px";
 }
-input.addEventListener("input", () => { autosize(); scheduleCurlUpdate(); });
+input.addEventListener("input", () => { autosize(); scheduleCurlUpdate(); scheduleBudget(); });
 input.addEventListener("blur", () => updateCurl());
 if (typeof window !== "undefined") window.addEventListener("resize", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
@@ -3257,7 +3824,9 @@ document.addEventListener("keydown", (e) => {
 });
 newchat.addEventListener("click", () => {
   if (busy) return;
-  if (tree.rootIds.length === 0 && staged.length === 0) { resetNewchatConfirm(); setAttachError(""); input.focus(); return; }
+  if (tree.rootIds.length === 0 && staged.length === 0 && attachments.length === 0) {
+    resetNewchatConfirm(); setAttachError(""); clearTextNotice(); input.focus(); return;
+  }
   if (newchat.dataset.confirm !== "true") {
     newchat.dataset.confirm = "true";
     newchat.textContent = "CLEAR?";
@@ -3268,7 +3837,8 @@ newchat.addEventListener("click", () => {
   }
   resetNewchatConfirm();
   for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
-  tree = emptyTree(); editingId = null; staged = []; setAttachError(""); save(); render(); renderTray(); updateCurl(); input.focus();
+  tree = emptyTree(); editingId = null; staged = []; attachments = []; $("#input").value = "";
+  setAttachError(""); clearTextNotice(); save(); render(); renderTray(); renderAttachments(); autosize(); updateCurl(); scheduleBudget(true); input.focus();
 });
 
 // ---------- engine status ----------
@@ -3385,6 +3955,7 @@ async function refreshStats() {
     const modelName = typeof s.model === "string" && s.model ? s.model : "";
     $("#model").textContent = modelName || "—";
     $("#model").title = modelName;
+    if (isNum(s.context_max) && s.context_max > 0) contextMax = Math.round(s.context_max);
     $("#ctx").textContent = isNum(s.context_used) ? Math.round(s.context_used).toLocaleString() : "—";
     $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
 
@@ -3498,6 +4069,7 @@ async function refreshStats() {
       setText("#d-comp", "—");
       if (alertEl) alertEl.hidden = true;
     }
+    renderBudget();
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
   }
@@ -3594,12 +4166,17 @@ async function loadProps() {
       }
     }
     if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
-    if (typeof p.n_ctx === "number" && p.n_ctx > 0 && $("#ctxmax").textContent === "—")
-      $("#ctxmax").textContent = p.n_ctx.toLocaleString();
+    if (typeof p.n_ctx === "number" && p.n_ctx > 0) {
+      contextMax = p.n_ctx;
+      if ($("#ctxmax").textContent === "—") $("#ctxmax").textContent = p.n_ctx.toLocaleString();
+    }
+    if (typeof p.tokenize === "boolean") tokenizeSupported = p.tokenize;
     const visionChanged = applyVisionProps(p);
     renderApiBox();
     renderCapabilities();
     renderTelemetryProps(p);
+    renderBudget();
+    scheduleBudget(true);
     if (visionChanged) {
       attachErrDismissed = false;
       renderTray();
@@ -3639,7 +4216,7 @@ document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click
   b._copyTimer = setTimeout(() => { delete b.dataset.copyState; }, 900);
 }));
 
-setSettingsOpen(!mobileMQ.matches); renderFields(); renderStorageBar(); initStorage(); if (!getActivePath().length) render(); renderTray(); loadProps(); refreshStats(); autosize(); input.focus();
+setSettingsOpen(!mobileMQ.matches); renderFields(); renderStorageBar(); initStorage(); if (!getActivePath().length) render(); renderTray(); renderAttachments(); renderBudget(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>
