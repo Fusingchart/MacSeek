@@ -7,9 +7,11 @@ namespace ms::sample {
 
 SamplingPlan plan_sampling(const server::GenParams& p, bool gpu_sampling_enabled) {
   const bool has_cpu_penalties = !p.logit_bias.empty() || p.ignore_eos ||
-                                 (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) ||
-                                 p.presence_penalty != 0.0 || p.frequency_penalty != 0.0;
-  const bool is_greedy = p.temperature <= 0.0 || p.top_k == 1;
+                                 (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
+                                  p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1)) ||
+                                 (std::isfinite(p.presence_penalty) && p.presence_penalty != 0.0) ||
+                                 (std::isfinite(p.frequency_penalty) && p.frequency_penalty != 0.0);
+  const bool is_greedy = !std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1;
   if (has_cpu_penalties) return SamplingPlan{SamplingMode::CpuLogits, 0};
   if (is_greedy) return SamplingPlan{SamplingMode::GpuGreedy, 0};
   if (!gpu_sampling_enabled || p.top_k > 64) return SamplingPlan{SamplingMode::CpuLogits, 0};
@@ -31,7 +33,7 @@ TopKPrepared prepare_topk(const ds41::TopKOut& tk, int vocab, const server::GenP
   TopKPrepared out;
   const int K = tk.k;
   if (K <= 0 || K > 64 || vocab <= 0) return out;
-  if (K == 1 || p.temperature <= 0.0) {
+  if (K == 1 || !std::isfinite(p.temperature) || p.temperature < 1e-5) {
     out.exact = true;
     out.keep = 1;
     out.pr[0] = 1.0;
@@ -122,7 +124,7 @@ bool try_sample_from_topk(const ds41::TopKOut& tk, int vocab, const server::GenP
                           std::mt19937_64& rng, int32_t* out_tok) {
   const TopKPrepared prep = prepare_topk(tk, vocab, p);
   if (!prep.exact) return false;
-  if (prep.keep <= 1 || p.temperature <= 0.0) {
+  if (prep.keep <= 1 || !std::isfinite(p.temperature) || p.temperature < 1e-5) {
     *out_tok = (int32_t)tk.ids[0];
     return true;
   }
@@ -148,7 +150,7 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
   for (int i = 1; i < vocab; i++) {
     if (lg[i] > lg[best]) best = i;
   }
-  if (p.temperature <= 0.0 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
+  if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
 
   const double inv_t = 1.0 / p.temperature;
   const float mx = lg[best];
@@ -205,6 +207,7 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
       pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t);
       z += pr[i];
     }
+    if (!(z > 0.0) || !std::isfinite(z)) return cand[0].second;
     for (auto& x : pr) x /= z;
     int keep = K;
     if (p.min_p > 0.0) {
@@ -222,6 +225,7 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
     }
     double tot = 0.0;
     for (int i = 0; i < keep; i++) tot += pr[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return cand[0].second;
     double r = std::uniform_real_distribution<double>(0.0, tot)(rng), acc = 0.0;
     for (int i = 0; i < keep; i++) {
       acc += pr[i];
@@ -309,11 +313,14 @@ void CpuSampler::begin_request(const std::vector<int32_t>& hist, const server::G
   }
   gen_active_.clear();
 
-  track_rep_ = (p.repetition_penalty != 1.0 && p.repeat_last_n != 0);
-  track_gen_ = (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0);
+  track_rep_ = std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
+               p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1);
+  const double pres = std::isfinite(p.presence_penalty) ? p.presence_penalty : 0.0;
+  const double freq = std::isfinite(p.frequency_penalty) ? p.frequency_penalty : 0.0;
+  track_gen_ = (pres != 0.0 || freq != 0.0);
 
   if (track_rep_ && !hist.empty()) {
-    const size_t n = p.repeat_last_n < 0 ? hist.size() : std::min(hist.size(), (size_t)p.repeat_last_n);
+    const size_t n = p.repeat_last_n == -1 ? hist.size() : std::min(hist.size(), (size_t)p.repeat_last_n);
     const size_t start = hist.size() - n;
     for (size_t i = start; i < hist.size(); i++) {
       const int32_t id = hist[i];
@@ -371,7 +378,8 @@ void CpuSampler::apply_penalties(float* lg, int vocab, const server::GenParams& 
     }
   }
   // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) {
+  if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
+      p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1)) {
     const float rp = (float)p.repetition_penalty;
     for (int32_t id : rep_active_) {
       if (id >= 0 && id < vocab) {
@@ -380,11 +388,13 @@ void CpuSampler::apply_penalties(float* lg, int vocab, const server::GenParams& 
     }
   }
   // presence / frequency penalties (OpenAI): over the tokens generated in this request
-  if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
+  const double pres = std::isfinite(p.presence_penalty) ? p.presence_penalty : 0.0;
+  const double freq = std::isfinite(p.frequency_penalty) ? p.frequency_penalty : 0.0;
+  if (pres != 0.0 || freq != 0.0) {
     for (int32_t id : gen_active_) {
       if (id >= 0 && id < vocab) {
         const uint32_t c = gen_cnt_[id];
-        lg[id] -= (float)(p.frequency_penalty * c + p.presence_penalty);
+        lg[id] -= (float)(freq * c + pres);
       }
     }
   }

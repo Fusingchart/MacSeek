@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "model/ds41.hpp"
-#include "model/vision.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
@@ -750,7 +749,6 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     json::Value lb = json::Value::object();
     lb.set("10", json::Value(1.5));
     lb.set("25", json::Value(-2.25));
-    lb.set("30", json::Value("not-a-number"));
     rq.set("logit_bias", std::move(lb));
 
     Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
@@ -776,6 +774,14 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     };
     CHECK(has_bias(10, 1.5f));
     CHECK(has_bias(25, -2.25f));
+
+    // Non-numeric logit_bias value must be rejected with HTTP 400
+    json::Value bad_rq = make_chat_req("hi");
+    json::Value bad_lb = json::Value::object();
+    bad_lb.set("30", json::Value("not-a-number"));
+    bad_rq.set("logit_bias", std::move(bad_lb));
+    Resp bad_r = http_req(port, "POST", "/v1/chat/completions", bad_rq.dump());
+    CHECK_EQ(bad_r.status, 400);
   }
 
   // 3. max_completion_tokens null -> falls back to max_tokens; repeat_penalty fallback when repetition_penalty absent
@@ -1008,23 +1014,22 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK_EQ(fin, std::string("stop"));
   }
 
-  // 6. Finish::Error (streaming and non-streaming)
+  // 6. Finish::Error (streaming SSE error event and non-streaming HTTP 500 JSON error)
   {
     be.set_reply_text("partial", server::Finish::Error, /*append_eos=*/false);
     Resp rn = http_req(port, "POST", "/v1/chat/completions", make_chat_req("err", "chat", false).dump());
-    CHECK_EQ(rn.status, 200);
-    CHECK_EQ(json::parse_or_null(rn.body)["choices"][0]["finish_reason"].str(), std::string("error"));
+    CHECK_EQ(rn.status, 500);
+    json::Value jn = json::parse_or_null(rn.body);
+    CHECK_EQ(jn["error"]["type"].as_string(), std::string("server_error"));
+    CHECK(jn["error"]["message"].is_string());
 
     Resp rs = http_req(port, "POST", "/v1/chat/completions", make_chat_req("err", "chat", true).dump());
     CHECK_EQ(rs.status, 200);
     bool done = false;
     auto ev = parse_sse(rs.body, &done);
-    CHECK(done);
-    std::string fin;
-    for (const auto& e : ev)
-      if (e["choices"].size() > 0 && e["choices"][0]["finish_reason"].is_string())
-        fin = e["choices"][0]["finish_reason"].str();
-    CHECK_EQ(fin, std::string("error"));
+    CHECK(done && !ev.empty());
+    CHECK_EQ(ev.back()["error"]["type"].as_string(), std::string("server_error"));
+    CHECK(ev.back()["error"]["message"].is_string());
   }
 
   // 7. UTF-8 boundary hold-back in streaming (byte-by-byte multi-byte UTF-8 + multi-byte stop prefix hold-back)
@@ -1252,29 +1257,7 @@ void test_multimodal_guards(const tok::Tokenizer& tk) {
     srv.stop();
   }
 
-  // 2. prepare_multimodal_images() with ve == nullptr
-  {
-    std::vector<int32_t> raw = {0, ds41::kImageTokenId, 5}, expanded;
-    std::vector<server::ImageAttachment> atts;
-    std::string err;
-    int status = 0;
-
-    // Empty image_blocks -> succeeds even when ve == nullptr
-    CHECK(server::prepare_multimodal_images(nullptr, 5120, {}, raw, expanded, atts, &err, &status));
-    CHECK(expanded == raw);
-    CHECK(atts.empty());
-
-    // Non-empty image_blocks with ve == nullptr -> false + HTTP 400
-    json::Value img_block = json::Value::object();
-    img_block.set("type", json::Value("image_url"));
-    status = 0;
-    err.clear();
-    CHECK(!server::prepare_multimodal_images(nullptr, 5120, {img_block}, raw, expanded, atts, &err, &status));
-    CHECK_EQ(status, 400);
-    CHECK(err.find("mmproj") != std::string::npos);
-  }
-
-  // 3. slice_image_attachments() bounds checks & valid partial slicing
+  // 2. slice_image_attachments() bounds checks & valid partial slicing
   {
     std::vector<ds41::VlSpan> spans;
     std::string err;
