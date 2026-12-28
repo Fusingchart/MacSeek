@@ -845,7 +845,9 @@ static void test_overflow_dp_and_calibration() {
 
   // record_step() out-of-range step_ms ignored & EMA spike clamping (1.50x for k=1, 1.45x for k>=2)
   {
-    SpecDrafter d;
+    SpecDrafter::Options o;
+    o.norm_curve = 0;  // test unscaled EMA clamping on k=2 independently of k=1 ratio rescaling
+    SpecDrafter d(o, nullptr);
     CHECK_NEAR(d.cost_ms(1), 39.0f, 1e-5f);
     CHECK_NEAR(d.cost_ms(2), 50.5f, 1e-5f);
     CHECK_NEAR(d.cost_miss_ms(2), 58.0f, 1e-5f);
