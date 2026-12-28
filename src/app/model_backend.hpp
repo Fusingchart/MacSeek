@@ -30,6 +30,7 @@ class ModelBackend : public server::Backend {
   server::GenStats last_stats() const override;
   std::string status_json() const override;
   int max_context() const override { return max_ctx_; }
+  server::BackendCapabilities capabilities() const override;
 
  private:
   int32_t sample(std::vector<float>& lg, const server::GenParams& p, const std::vector<int32_t>& gen);
@@ -46,6 +47,7 @@ class ModelBackend : public server::Backend {
     uint64_t lo = 0, hi = 0;
   };
   std::vector<int32_t> hist_;                // tokens in the live sequence state
+  std::atomic<size_t> context_used_{0};      // mirrors hist_.size() for lock-free status_json() reads
   std::vector<ImgMeta> hist_imgs_;
   std::shared_ptr<ds41::RollbackCheckpoint> ckpt_;  // O(1) rollback checkpoint at the last prompt's cut point
   std::vector<int32_t> ckpt_toks_;

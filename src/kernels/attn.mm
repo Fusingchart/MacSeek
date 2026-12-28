@@ -165,14 +165,26 @@ void init(State& s, const Options& o) {
 }
 
 std::vector<StateSpan> persistent_state(const State& s, int pos) {
+  if (pos < 0 || pos > s.opt.max_pos) return {};
   std::vector<StateSpan> v;
-  for (int L = 0; L < kLayers; L++) v.push_back({s.win[L], s.win[L].size});
+  v.reserve(kLayers + 12);
+  auto push = [&](const Buffer& buf, size_t bytes) -> bool {
+    if (bytes > buf.size) return false;
+    if (bytes > 0 && !buf.buf) return false;
+    v.push_back({buf, bytes});
+    return true;
+  };
+  for (int L = 0; L < kLayers; L++) {
+    if (!push(s.win[L], s.win[L].size)) return {};
+  }
   const int srcs[4] = {2, 8, 14, 20};
   for (int i = 0; i < 4; i++) {
-    size_t rows = (size_t)pos / ratio_of(srcs[i]);
-    v.push_back({s.ckv[i], rows * kD * 2});
-    v.push_back({s.ikey[i], rows * kID * 2});
-    v.push_back({s.cst[i], s.cst[i].size});
+    const int r = ratio_of(srcs[i]);
+    if (r <= 0) return {};
+    const size_t rows = (size_t)pos / (size_t)r;
+    if (!push(s.ckv[i], rows * kD * 2)) return {};
+    if (!push(s.ikey[i], rows * kID * 2)) return {};
+    if (!push(s.cst[i], s.cst[i].size)) return {};
   }
   return v;
 }
@@ -727,7 +739,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.win[L]); e.set_buffer(3, ckv);
     e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
     e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
-    if (lc) { e.set_buffer(11, s.dec_cnt); e.set_buffer(12, s.part); e.set_buffer(13, s.ml); }
+    if (lc) e.set_buffer(11, s.dec_cnt);
     e.dispatch_groups(kH / hg, splits, 1, hg == 16 ? 256 : 128);
     if (hook) hook(2);
     if (lc) { e.barrier(); return; }
@@ -840,7 +852,7 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
     e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
     e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
     e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
-    e.set_buffer(11, s.dec_cnt); e.set_buffer(12, s.part); e.set_buffer(13, s.ml);
+    e.set_buffer(11, s.dec_cnt);
     e.dispatch_groups(kH / hg, n, splits, hg == 16 ? 256 : 128);
     e.barrier();
     return;
@@ -859,7 +871,7 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
     e.set_buffer(0, q_t); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
     e.set_buffer(4, topk_t); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out_t);
     e.set_buffer(8, part_t); e.set_buffer(9, ml_t); e.set_value(10, a);
-    if (lc) { e.set_buffer(11, cnt_t); e.set_buffer(12, part_t); e.set_buffer(13, ml_t); }
+    if (lc) e.set_buffer(11, cnt_t);
     e.dispatch_groups(kH / hg, splits, 1, hg == 16 ? 256 : 128);
   }
   e.barrier();
