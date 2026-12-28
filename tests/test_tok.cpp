@@ -453,10 +453,112 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+static void test_read_gguf_vocab_synth() {
+  const std::string path = "/tmp/macseek_test_tok_vocab_" + std::to_string(getpid()) + ".gguf";
+  auto write_file = [&](const std::vector<uint8_t>& b) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write((const char*)b.data(), (std::streamsize)b.size());
+  };
+  auto put_raw = [](std::vector<uint8_t>& b, const void* p, size_t n) {
+    const auto* u = (const uint8_t*)p;
+    b.insert(b.end(), u, u + n);
+  };
+  auto put_u32 = [&](std::vector<uint8_t>& b, uint32_t v) { put_raw(b, &v, 4); };
+  auto put_u64 = [&](std::vector<uint8_t>& b, uint64_t v) { put_raw(b, &v, 8); };
+  auto put_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+    put_u64(b, s.size());
+    put_raw(b, s.data(), s.size());
+  };
+
+  // Valid GGUF with a nested array before tokenizer.* keys
+  {
+    std::vector<uint8_t> b;
+    put_raw(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);
+    put_u64(b, 6);
+    // nested array key (must be skipped cleanly)
+    put_str(b, "extra.nested");
+    put_u32(b, 9);   // ARR
+    put_u32(b, 9);   // ARR of ARR
+    put_u64(b, 1);
+    put_u32(b, 8);   // ARR of STR
+    put_u64(b, 2);
+    put_str(b, "x");
+    put_str(b, "y");
+    // tokenizer.ggml.model
+    put_str(b, "tokenizer.ggml.model");
+    put_u32(b, 8);
+    put_str(b, "gpt2");
+    // tokenizer.ggml.pre
+    put_str(b, "tokenizer.ggml.pre");
+    put_u32(b, 8);
+    put_str(b, "joyai-llm");
+    // tokenizer.ggml.tokens
+    put_str(b, "tokenizer.ggml.tokens");
+    put_u32(b, 9);
+    put_u32(b, 8);
+    put_u64(b, 2);
+    put_str(b, "a");
+    put_str(b, "b");
+    // tokenizer.ggml.token_type
+    put_str(b, "tokenizer.ggml.token_type");
+    put_u32(b, 9);
+    put_u32(b, 5);  // I32
+    put_u64(b, 2);
+    put_u32(b, 1);
+    put_u32(b, 3);
+    // tokenizer.ggml.add_bos_token
+    put_str(b, "tokenizer.ggml.add_bos_token");
+    put_u32(b, 7);  // BOOL
+    uint8_t one = 1;
+    put_raw(b, &one, 1);
+    write_file(b);
+
+    tok::VocabData vd;
+    std::string err;
+    CHECK(tok::read_gguf_vocab(path, vd, &err));
+    CHECK_EQ(vd.model, std::string("gpt2"));
+    CHECK_EQ(vd.pre, std::string("joyai-llm"));
+    CHECK_EQ(vd.tokens.size(), (size_t)2);
+    CHECK_EQ(vd.types.size(), (size_t)2);
+    CHECK_EQ(vd.types[1], (int32_t)3);
+    CHECK(vd.add_bos);
+  }
+
+  // Valid GGUF missing tokenizer.ggml.tokens -> returns false with err
+  {
+    std::vector<uint8_t> b;
+    put_raw(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);
+    put_u64(b, 1);
+    put_str(b, "tokenizer.ggml.model");
+    put_u32(b, 8);
+    put_str(b, "gpt2");
+    write_file(b);
+    tok::VocabData vd;
+    std::string err;
+    CHECK(!tok::read_gguf_vocab(path, vd, &err));
+    CHECK(!err.empty());
+  }
+
+  unlink(path.c_str());
+
+  // Missing file -> returns false with err
+  {
+    tok::VocabData vd;
+    std::string err;
+    CHECK(!tok::read_gguf_vocab(path, vd, &err));
+    CHECK(!err.empty());
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
+  test_read_gguf_vocab_synth();
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);
