@@ -34,8 +34,8 @@ void IoPool::submit(IoRequestPtr r) {
     r->next = 0; r->queued = true;
     q_[p].push_back(std::move(r));
   }
-  (void)n;
-  cv_.notify_one();
+  if (n > 1) cv_.notify_all();
+  else cv_.notify_one();
 }
 
 void IoPool::submit(std::vector<IoRequestPtr>& rs) {
