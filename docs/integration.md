@@ -65,6 +65,16 @@ Per layer:
 4. **Scan-resistant residency:** Token-weighted prefill LFU (`MACSEEK_PF_WEIGHTED_LFU=1`) + balanced per-layer pinning
    (`pin_layer_resident`, `MACSEEK_PF_PIN_BALANCED=1`) pins hot resident experts per layer before `prefetch(l+1)` runs.
 5. **Engram lookahead (`MACSEEK_ENGRAM_AHEAD=1`):** Fetches chunk `i+1`'s Engram rows asynchronously while chunk `i` computes.
+6. **Multimodal (VL) chunk handling (`src/model/ds41.mm`):** When `vl_spans` intersects the current chunk (`has_vl = n_vl_chunk > 0`):
+   - Intersecting image-span positions populate `P.vl_mask` (`1` = image token), `P.vl_pos`, `P.vl_emb`, and `eng_mask_u8`
+     (`0` = image token, `1` = text).
+   - `EngramHasher` receives `eng_mask_u8` so image tokens act as dead tokens blocking n-grams, and `MACSEEK_ENGRAM_AHEAD`
+     prefetch is skipped across VL chunks.
+   - `!has_vl` gates both `dec` (`dec = (n == 1) && !has_vl`) and `can_use_pre`, ensuring VL chunks always run the fresh
+     encode path rather than reusing a pre-encoded decode command buffer.
+   - In the fresh encode path: `encode_vl_embed` overwrites image-span rows in `h` right after `encode_embed`; Engram
+     layers (1, 14) pass `P.vl_mask` to `encode_engram_gate` to shut the gate on image-span tokens; and the router calls
+     `encode_router_topk_vl` with `L.bias_vl` (`exp_probs_b_vl.bias`) when present.
 
 ## State snapshot
 
