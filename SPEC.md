@@ -32,7 +32,7 @@ This file is the contract between modules. If you change an interface, update th
 Files (read-only, never copy), discovered via `$MACSEEK_MODEL`, `$MACSEEK_MODEL_DIR`, the HF hub cache, or `~/.omlx/models` (`src/core/model_path.hpp`), covering 1214 builds (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`) and the pinned 1017 baseline (`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at revision `8a6ec9cf118e785a362ea94ee123c61c70553be6`):
 - `UD-IQ1_S/DeepSeek-V4.1-Flash-{1214,1017}-UD-IQ1_S-0000{1..5}-of-00005.gguf` (or AtomicChat 1214 7-split GGUFs; arch `deepseek41`), plus optional standalone external Engram GGUF (`--engram` / `MACSEEK_ENGRAM` / `MACSEEK_ENGRAM_GGUF` / `find_engram_path`)
 - `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (arch `dflash`, native 3-layer block drafter) — superseded by the built-in zero-weight `SpecDrafter v6.2` (`src/model/spec_drafter.hpp`)
-- `mmproj-F16.gguf` (vision) — out of scope
+- `mmproj-F16.gguf` (vision) — supported by the native Metal 4 SigLIP2 ViT and 3×3 pixel-unshuffle Aligner (`src/model/vision.hpp`, `src/model/vision.mm`, `src/kernels/vision.metal`)
 
 `docs/tensors.txt` columns: name, type, dims (ggml order: dims[0] is the contiguous/input dim), nbytes, file, absolute
 byte offset of the tensor data in that file.
@@ -61,7 +61,7 @@ attn_norm, ffn_norm (RMSNorm 5120); attn_q_a [5120->1280] = wq_a; attn_q_a_norm 
 .. +4095]); attn_output_b [8192->5120] = wo_b; attn_compressor_kv [5120->512], attn_compressor_gate [5120->512] (only
 ratio>1 sources 2,8,14), attn_compressor_norm [512]; indexer.attn_q_b [1280->4096] = indexer.wq_b; indexer.proj
 [5120->32] = weights_proj; indexer.attn_k [512->128] = indexer.wk; indexer.k_norm [128]; ffn_gate_inp [5120->384]
-= gate.weight (F32); exp_probs_b.bias = gate.bias; exp_probs_b_vl.bias (vision only, ignore); ffn_{gate,up,down}_exps
+= gate.weight (F32); exp_probs_b.bias = gate.bias; exp_probs_b_vl.bias (loaded and used by `encode_router_topk_vl` for image-span tokens); ffn_{gate,up,down}_exps
 = experts w1,w3,w2 (3D, expert is the outermost dim, each expert's matrix contiguous); ffn_*_shexp = shared expert;
 hc_attn_fn [20480->24], hc_attn_base [24], hc_attn_scale [3] (same for hc_ffn_*); engram_kv [6144->25600] = wkv;
 engram_gate [5120,4] = q_weight*k_weight product (one row of 5120 per hc copy — verify orientation against the
@@ -204,9 +204,10 @@ Unified GPU budget up to `60.0 GiB` (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wi
 `sysctl vm.swapusage` before/after every run). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
 `6.15 GiB` on Unsloth 1214 / 1017 `UD-IQ1_S`); `token_embd` stays pread-on-demand. Prefill activations/scratch share a
 unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), verify scratch uses ~8.5 MB lazily, and `P.logits`
-allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. Expert slot arena = remainder,
-auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9% residency on 1214
-`UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headroom=3.0 GiB)`. Engram row cache <= 0.5 GB.
+allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. If an optional `mmproj` vision tower
+is loaded, it allocates ~1.1 GiB before expert arena sizing (`src/model/ds41.mm`) so `memguard` accounts for it. Expert
+slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9%
+residency on 1214 `UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headroom=3.0 GiB)`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels: every kernel has a CPU reference (tests/ref) and a ctest with abs/rel tolerances on random data and the
