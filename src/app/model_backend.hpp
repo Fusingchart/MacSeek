@@ -10,6 +10,7 @@
 
 #include "model/ds41.hpp"
 #include "model/spec_drafter.hpp"
+#include "sample/cpu_sampler.hpp"
 #include "server/http.hpp"
 #include "tok/tokenizer.hpp"
 
@@ -32,8 +33,6 @@ class ModelBackend : public server::Backend {
   int max_context() const override { return max_ctx_; }
 
  private:
-  int32_t sample(std::vector<float>& lg, const server::GenParams& p, const std::vector<int32_t>& gen);
-
   const tok::Tokenizer& tok_;
   std::string id_;
   std::unique_ptr<ds41::Model> m_;
@@ -53,8 +52,7 @@ class ModelBackend : public server::Backend {
   std::vector<int32_t> eog_;
   int32_t assistant_id_ = -1;
   std::mt19937_64 rng_{0x9E3779B97F4A7C15ull};
-  std::vector<std::pair<float, int32_t>> cand_;
-  std::vector<float> probs_;
+  sample::CpuSampler sampler_;
 
   mutable std::mutex smu_;
   server::GenStats last_;

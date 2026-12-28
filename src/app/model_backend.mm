@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
@@ -28,6 +27,7 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
   assistant_id_ = tok_.find_token("<｜Assistant｜>");
   for (int32_t i = 0; i < tok_.n_vocab(); i++)
     if (tok_.is_eog(i)) eog_.push_back(i);
+  sampler_ = sample::CpuSampler(m_->config().vocab, eog_);
   m_->set_progress([this](int done, int total) {
     std::lock_guard<std::mutex> g(smu_);
     pf_done_ = done; pf_total_ = total;
@@ -73,70 +73,6 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                   int* http_status) {
   return server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
                                            out_atts, err, http_status);
-}
-
-int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const std::vector<int32_t>& gen) {
-  const int V = (int)lg.size();
-  for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
-  if (p.ignore_eos) for (int32_t e : eog_) lg[e] = -INFINITY;
-  // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) {
-    const size_t n = p.repeat_last_n < 0 ? hist_.size() : std::min(hist_.size(), (size_t)p.repeat_last_n);
-    std::vector<int32_t> seen(hist_.end() - n, hist_.end());
-    std::sort(seen.begin(), seen.end());
-    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-    for (int32_t id : seen)
-      if (id >= 0 && id < V) lg[id] = lg[id] > 0 ? lg[id] / (float)p.repetition_penalty : lg[id] * (float)p.repetition_penalty;
-  }
-  // presence / frequency penalties (OpenAI): over the tokens generated in this request
-  if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
-    std::unordered_map<int32_t, int> cnt;
-    for (int32_t id : gen) cnt[id]++;
-    for (auto& [id, c] : cnt)
-      if (id >= 0 && id < V) lg[id] -= (float)(p.frequency_penalty * c + p.presence_penalty);
-  }
-  int best = 0;
-  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-  if (p.temperature <= 0.0 || p.top_k == 1) return best;
-  const float inv_t = 1.0f / (float)p.temperature;
-  const float mx = lg[best];
-  // candidates: top_k if set, else the top 4096 by logit (enough for any practical top_p / min_p); the full
-  // vocabulary only when no truncation is requested
-  const bool truncate = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
-  cand_.clear();
-  if (!truncate) {
-    probs_.resize(V);
-    double z = 0;
-    for (int i = 0; i < V; i++) { probs_[i] = std::exp((lg[i] - mx) * inv_t); z += probs_[i]; }
-    double r = std::uniform_real_distribution<double>(0, z)(rng_), acc = 0;
-    for (int i = 0; i < V; i++) { acc += probs_[i]; if (acc >= r) return i; }
-    return best;
-  }
-  int K = p.top_k > 0 ? std::min(p.top_k, V) : std::min(4096, V);
-  cand_.reserve(V);
-  for (int i = 0; i < V; i++) if (std::isfinite(lg[i])) cand_.push_back({lg[i], i});
-  K = std::min<int>(K, (int)cand_.size());
-  if (K <= 0) return best;
-  std::partial_sort(cand_.begin(), cand_.begin() + K, cand_.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  cand_.resize(K);
-  std::vector<double> pr(K);
-  double z = 0;
-  for (int i = 0; i < K; i++) { pr[i] = std::exp((cand_[i].first - mx) * inv_t); z += pr[i]; }
-  for (auto& x : pr) x /= z;
-  int keep = K;
-  if (p.min_p > 0.0) {
-    const double th = p.min_p * pr[0];
-    for (int i = 1; i < keep; i++) if (pr[i] < th) { keep = i; break; }
-  }
-  if (p.top_p < 1.0) {
-    double acc = 0;
-    for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= p.top_p) { keep = i + 1; break; } }
-  }
-  double tot = 0;
-  for (int i = 0; i < keep; i++) tot += pr[i];
-  double r = std::uniform_real_distribution<double>(0, tot)(rng_), acc = 0;
-  for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= r) return cand_[i].second; }
-  return cand_[0].second;
 }
 
 Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParams& p,
@@ -288,6 +224,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   const double pf_ms = tp.ms();
   hist_ = prompt;
   hist_imgs_ = to_img_meta(prompt.size());
+  if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
     std::lock_guard<std::mutex> g(smu_);
     last_.cached_n = (int)cached;
@@ -309,7 +246,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
   while (p.max_tokens < 0 || (int)gen.size() < p.max_tokens) {
-    int32_t t = need_cpu_logits ? sample(lg, p, gen) : next_gpu_tok;
+    int32_t t = need_cpu_logits ? sampler_.sample(lg, p, rng_) : next_gpu_tok;
     gen.push_back(t);
     const bool eog = tok_.is_eog(t);
     {
@@ -323,7 +260,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; break; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
+      int32_t evicted_rep_tok = -1;
+      if (p.repeat_last_n > 0 && hist_.size() >= (size_t)p.repeat_last_n) {
+        evicted_rep_tok = hist_[hist_.size() - (size_t)p.repeat_last_n];
+      }
       hist_.push_back(t);
+      sampler_.observe_token(t, evicted_rep_tok);
     } else if (use_spec) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];
