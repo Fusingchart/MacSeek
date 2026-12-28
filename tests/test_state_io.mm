@@ -302,7 +302,7 @@ void test_file_validation_and_rollback(attn::State& st) {
   }
   {
     ds41::Config other_cfg = cfg;
-    other_cfg.n_experts = 128;
+    other_cfg.dim = 4096;
     CHECK(ds41::state_config_fingerprint(other_cfg) != ds41::state_config_fingerprint(cfg));
     expect_pre_reject(good_bytes, other_cfg);
   }

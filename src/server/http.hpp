@@ -143,6 +143,7 @@ struct ServerConfig {
   std::string api_key;  // empty = no auth; non-empty = require Authorization: Bearer <api_key>
   std::vector<std::string> cors_origins;  // empty = omit Access-Control-Allow-Origin
   size_t max_ui_bytes = 4u << 20;
+  size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
@@ -165,6 +166,7 @@ class Server {
   bool handle(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
   bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
+  size_t prompt_byte_limit() const;
 
   const tok::Tokenizer& tok_;
   Backend& be_;
