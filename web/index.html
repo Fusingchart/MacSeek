@@ -81,16 +81,18 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 
 /* markdown */
 .body p { margin: 0 0 .8em; } .body p:last-child { margin-bottom: 0; }
-.body h1, .body h2, .body h3, .body h4 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; margin: 1.2em 0 .5em;
+.body h1, .body h2, .body h3, .body h4, .body h5, .body h6 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; margin: 1.2em 0 .5em;
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
+.body li > ul, .body li > ol { margin-bottom: 0; }
 .body code { background: #ececec; padding: 0 3px; font-size: 13px; }
 .body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
 .body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
   padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
-.body table { border-collapse: collapse; margin: 0 0 .8em; }
+.body .table-wrap { overflow-x: auto; margin: 0 0 .8em; }
+.body table { border-collapse: collapse; margin: 0; overflow-wrap: normal; }
 .body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
@@ -313,47 +315,110 @@ $("#togglesettings").addEventListener("click", (e) => {
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function inline(s) {
-  return s.replace(/`([^`\n]+)`/g, (_, c) => `<code>${c}</code>`)
+  const codes = [];
+  let tok = "\uE000";
+  while (s.includes(tok)) tok += "\uE000";
+  const protectedText = s.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/g, (_, ticks, c) => {
+    const body = ticks.length > 1 && c.length >= 2 && c.startsWith(" ") && c.endsWith(" ") && /[^ ]/.test(c) ? c.slice(1, -1) : c;
+    const idx = codes.length;
+    codes.push(`<code>${body}</code>`);
+    return `${tok}C${idx}${tok}`;
+  });
+  const formatted = protectedText
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  if (!codes.length) return formatted;
+  return formatted.replace(new RegExp(`${tok}C(\\d+)${tok}`, "g"), (_, idx) => codes[Number(idx)]);
 }
-function md(src) {
-  const out = []; const lines = src.split("\n"); let i = 0;
+const MAX_QUOTE_DEPTH = 16;
+const headingRe = /^ {0,3}(#{1,6})\s+(.*)$/;
+const hrRe = /^ {0,3}(-{3,}|\*{3,}|_{3,})\s*$/;
+const listItemRe = /^([ \t]*)([-*+]|\d+[.)])\s+(.*)$/;
+const quoteRe = /^ {0,3}> ?/;
+const isTableRow = (s) => /^ {0,3}\|.*\|\s*$/.test(s);
+const isTableSep = (s) => /^ {0,3}\|[\s:|-]+\|\s*$/.test(s) && /-/.test(s);
+const isTableStart = (lines, idx) => idx + 1 < lines.length && isTableRow(lines[idx]) && isTableSep(lines[idx + 1]);
+function matchFenceOpen(line) {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/);
+  if (!m) return null;
+  const marker = m[1], rest = m[2].trim();
+  if (marker[0] === "`" && rest.includes("`")) return null;
+  const langMatch = rest.match(/^([\w#.+-]+)/);
+  return { ch: marker[0], len: marker.length, lang: langMatch ? langMatch[1] : "" };
+}
+function md(src, depth = 0) {
+  const out = []; const lines = src.replace(/\r\n?/g, "\n").split("\n"); let i = 0;
   while (i < lines.length) {
-    let l = lines[i];
-    const fence = l.match(/^```\s*([\w+-]*)/);
+    const l = lines[i];
+    const fence = matchFenceOpen(l);
     if (fence) {
+      const closeRe = new RegExp(`^ {0,3}${fence.ch}{${fence.len},}[ \\t]*$`);
       const buf = []; i++;
-      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
-      i++;
-      out.push(`<pre>${fence[1] ? `<span class="lang">${esc(fence[1])}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
+      while (i < lines.length && !closeRe.test(lines[i])) buf.push(lines[i++]);
+      if (i < lines.length) i++;
+      out.push(`<pre>${fence.lang ? `<span class="lang">${esc(fence.lang)}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
-    const h = l.match(/^(#{1,4})\s+(.*)/);
+    const h = l.match(headingRe);
     if (h) { out.push(`<h${h[1].length}>${inline(esc(h[2]))}</h${h[1].length}>`); i++; continue; }
-    if (/^(-{3,}|\*{3,})\s*$/.test(l)) { out.push("<hr>"); i++; continue; }
-    if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
-      const ordered = /^\s*\d/.test(l); const items = [];
-      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, ""));
-      out.push(`<${ordered ? "ol" : "ul"}>${items.map((t) => `<li>${inline(esc(t))}</li>`).join("")}</${ordered ? "ol" : "ul"}>`);
+    if (hrRe.test(l)) { out.push("<hr>"); i++; continue; }
+    if (listItemRe.test(l)) {
+      const stack = [];
+      let html = "";
+      while (i < lines.length && !hrRe.test(lines[i])) {
+        const m = lines[i].match(listItemRe);
+        if (!m) break;
+        const indent = m[1].replace(/\t/g, "    ").length;
+        const tag = /^\d/.test(m[2]) ? "ol" : "ul";
+        const text = inline(esc(m[3]));
+        while (stack.length && indent < stack[stack.length - 1].indent) html += `</li></${stack.pop().tag}>`;
+        if (!stack.length || indent > stack[stack.length - 1].indent) {
+          stack.push({ tag, indent });
+          html += `<${tag}><li>${text}`;
+        } else if (stack[stack.length - 1].tag !== tag) {
+          html += `</li></${stack.pop().tag}>`;
+          stack.push({ tag, indent });
+          html += `<${tag}><li>${text}`;
+        } else {
+          html += `</li><li>${text}`;
+        }
+        i++;
+      }
+      while (stack.length) html += `</li></${stack.pop().tag}>`;
+      out.push(html);
       continue;
     }
-    if (/^>\s?/.test(l)) {
+    if (quoteRe.test(l)) {
       const buf = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^>\s?/, ""));
-      out.push(`<blockquote>${inline(esc(buf.join(" ")))}</blockquote>`); continue;
+      while (i < lines.length && quoteRe.test(lines[i])) buf.push(lines[i++].replace(quoteRe, ""));
+      const inner = depth < MAX_QUOTE_DEPTH
+        ? md(buf.join("\n"), depth + 1)
+        : `<p>${inline(esc(buf.join("\n"))).replace(/\n/g, "<br>")}</p>`;
+      out.push(`<blockquote>${inner}</blockquote>`);
+      continue;
     }
-    if (/^\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+    if (isTableStart(lines, i)) {
       const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
       const head = row(l); i += 2; const body = [];
-      while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
-      out.push(`<table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      while (i < lines.length && isTableRow(lines[i])) body.push(row(lines[i++]));
+      out.push(`<div class="table-wrap"><table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table></div>`);
       continue;
     }
     const buf = [];
-    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^```|^#{1,4}\s|^\s*([-*+]|\d+[.)])\s+|^>/.test(lines[i])) buf.push(lines[i++]);
+    do {
+      buf.push(lines[i++]);
+    } while (
+      i < lines.length &&
+      !/^\s*$/.test(lines[i]) &&
+      !matchFenceOpen(lines[i]) &&
+      !headingRe.test(lines[i]) &&
+      !hrRe.test(lines[i]) &&
+      !listItemRe.test(lines[i]) &&
+      !quoteRe.test(lines[i]) &&
+      !isTableStart(lines, i)
+    );
     out.push(`<p>${inline(esc(buf.join("\n"))).replace(/\n/g, "<br>")}</p>`);
   }
   return out.join("");
