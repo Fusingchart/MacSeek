@@ -18,7 +18,7 @@ the value the CPU wrote for the previous layer's GPU result.
 | nohs_serial (serial dispatch type) | -0.5 / -0.7 | - | no difference |
 | split_sig (encodeSignalEvent, nobody waits) | 11.6 / 11.9 | - | GPU-side cost of a signal (flush) |
 | split_presat (wait on an already-signaled value) | 3.5 / 1.7 | - | a satisfied wait is ~free |
-| **event (current)** | **44.3 / 63.4** | 0 | X 13-15 us GPU->CPU, Y 19-60 us CPU->GPU wake-up |
+| **event** | **44.3 / 63.4** | 0 | X 13-15 us GPU->CPU, Y 19-60 us CPU->GPU wake-up |
 | event_listen (MTLSharedEventListener) | 91 / 107 | 0 | dispatch-queue hop: slower |
 | event_cbsig (CPU commits a pre-encoded CB that GPU-signals go) | 91 / 95 | 0 | Y 42-58 us: slower |
 | memflag_event (GPU atomic store -> CPU polls memory) | 46 / 58 | **122** | UNSAFE: CPU sees the flag before the data |
@@ -63,9 +63,12 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 - The gap encoder needs **MTLFences**. Consecutive compute encoders over untracked buffers are not ordered by
   themselves (the probe saw encoder l+1 start before encoder l ended). The `go` wait only orders work encoded after it.
   So fence A orders the gap after the attention side, and fence B orders the routed MoE after the gap.
-- In `sgu`/`shared`, the CPU handles an all-hit layer as: ensure -> write table -> set `go` -> next-layer prediction +
-  prefetch. The prefetch is no longer on the GPU's critical path. On a miss the order stays as before: prefetch, then
-  `lease.wait()`, then `go`.
+- In `sgu`/`shared`, the CPU handles an all-hit layer as: ensure -> write table -> set `go` (and `go_dn` in Two-Phase)
+  -> next-layer prediction + prefetch. The prefetch is no longer on the GPU's critical path. On a miss with the default
+  `shared` + Two-Phase `GU-first` (`MACSEEK_DEC_TWOPHASE=1`) + late prefetch (`MACSEEK_DEC_LATE_PF=1`), the CPU runs
+  `lease.wait_gu()` -> set `go` (releasing GPU `RoutedGu`) -> prediction + prefetch in parallel with GPU `RoutedGu` ->
+  `lease.wait()` -> set `go_dn` (releasing GPU `RoutedDown`); with Two-Phase disabled, the fallback order is prefetch ->
+  `lease.wait()` -> `go`.
 - Kernels: `q::encode_moe_decode_table_part(e, a, table, MoePart::{SharedGu, AfterSharedGu, Shared, Routed})`. It
   reuses the existing `q_moe_*_t` kernels by rebasing the scratch to the shared row and setting n_routed = 0 for the
   shared-only pieces. No kernel changes.
@@ -109,7 +112,9 @@ was not built. Revisit it only if the exposed per-handshake cost after `sgu`/`sh
 
 ## Risks / notes
 
-- `shared` is not bit-identical. Gate it with the logit quality proxy, not the greedy hash.
+- `shared` is not bit-identical to `event`/`sgu` (different float summation order between shared and routed), so gate
+  it against `event`/`sgu` with the logit quality proxy, not the greedy hash; however, `shared` stays bit-exact between
+  `n=1` decode and `verify_step`.
 - If the CPU path on a hit takes longer than the gap work (a slow `ensure`, a descheduled thread), the GPU waits as it
   did before. Nothing gets worse than `event`.
 - Misses still wait for SSD I/O on the GPU (`go` is set after `lease.wait()`). The shared-expert overlap also hides
