@@ -773,6 +773,69 @@ kernel void attn_idx_score_dec2_n(device half* Qi [[buffer(0)]], device const fl
   }
 }
 
+// Optimized full-scan batched verify scorer (16 KiB TG memory -> 2 TGs/core, zero global atomics):
+// reads contiguous ikey directly as tensor<device half>, runs matmul2d(64, 64, 128) for 2 queries into T[64 * 64],
+// and reduces all 128 threads in exact h = 0..31 order (0-ULP bit-exact to attn_idx_score_dec2_n).
+// Histograms are computed separately by attn_idx_hist_u using a 16 KiB threadgroup-local histogram.
+kernel void attn_idx_score_dec2_n_opt(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
+                                      device half* ikey [[buffer(2)]], device float* scores [[buffer(3)]],
+                                      device float* bscores [[buffer(4)]],
+                                      constant AttnIdxDec2NArgs& a [[buffer(5)]],
+                                      uint tg [[threadgroup_position_in_grid]],
+                                      ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float T[64 * 64];  // 16,384 B
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
+  auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(ikey, dextents<int32_t, 2>(ATTN_ID, a.krows));
+  constexpr auto desc = matmul2d_descriptor(64, 64, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = (int(tg) * a.tiles_per_tg + tt) * 64;
+    if (k0 >= a.nvirt) break;
+    auto mB = tB.template slice<ATTN_ID, 64>(0, k0);
+    for (int q0 = 0; q0 < a.n; q0 += 2) {
+      auto mA = tA.template slice<ATTN_ID, 64>(0, q0 * ATTN_IH);
+      auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+      op.run(mA, mB, cT);
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+          auto id = cT.get_multidimensional_index(i);
+          const int col = id[0], row = id[1];
+          const int q = q0 + (row >> 5);
+          const float w = q < a.n ? wq[q * ATTN_IH + (row & 31)] : 0.0f;
+          T[row * 64 + col] = max(cT[i], 0.0f) * w;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        const int ql = t >> 6;   // 0 for t in [0..63], 1 for t in [64..127]
+        const int col = t & 63;  // key offset 0..63 within tile
+        const int q = q0 + ql;
+        if (q < a.n) {
+          float s = 0;
+          for (int h = 0; h < ATTN_IH; h++) s += T[(ql * ATTN_IH + h) * 64 + col];
+          const int key = k0 + col;
+          const int len_q = (a.start + q + 1) / a.ratio;
+          const bool valid = key < len_q;
+          const float sc = valid ? s : -INFINITY;
+          if (valid) scores[(size_t)q * a.sc_stride + key] = sc;
+          if (a.cand_src) {
+            const int nblocks_q = (len_q + 7) / 8;
+            float bm = sc;
+            bm = max(bm, simd_shuffle_xor(bm, 1));
+            bm = max(bm, simd_shuffle_xor(bm, 2));
+            bm = max(bm, simd_shuffle_xor(bm, 4));
+            const int b = key >> 3;
+            if (len_q > 0 && b == (len_q - 1) / 8) bm = INFINITY;
+            if ((col & 7) == 0 && b < nblocks_q) bscores[(size_t)q * a.bsc_stride + b] = bm;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
 // threshold bin from a 4096-bin histogram (descending): largest b0 with count(bins >= b0) >= k (or 0 if total <= k).
 // 256 threads, 16 bins each. Returns b0 and count of elements in bins > b0 via tmp.
 inline void attn_hist_threshold(device const uint* hist, int k, threadgroup uint* tmp, ushort t, ushort sg, ushort ln,
@@ -1347,6 +1410,126 @@ kernel void attn_idx_score_dec2_list_n(device half* Qi [[buffer(0)]], device con
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+  }
+}
+
+// Optimized candidate-list batched verify scorer (16 KiB TG memory -> 2 TGs/core, zero global atomics):
+// loops over two 32-key sub-tiles per 64-key tile using Kg[32 * 128] (8,192 B) + T[64 * 32] (8,192 B) = 16,384 B,
+// scoring 2 queries per matmul2d(64, 32, 128) in exact h = 0..31 order (0-ULP bit-exact to attn_idx_score_dec2_list_n).
+kernel void attn_idx_score_dec2_list_n_opt(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
+                                           device const half* ikey [[buffer(2)]], device float* scores [[buffer(3)]],
+                                           device const int* ulist [[buffer(4)]], device const uchar* utmask [[buffer(5)]],
+                                           device const int* ucount [[buffer(6)]],
+                                           constant AttnIdxDec2NArgs& a [[buffer(7)]],
+                                           uint tg [[threadgroup_position_in_grid]],
+                                           ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup half Kg[32 * ATTN_ID];  // 8,192 B
+  threadgroup float T[64 * 32];       // 8,192 B
+  const int nvirt = ucount[0] * 8;
+  const int k_first = int(tg) * a.tiles_per_tg * 64;
+  if (k_first >= nvirt) return;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 32));
+  constexpr auto desc = matmul2d_descriptor(64, 32, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  const int nblks = ucount[0];
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = k_first + tt * 64;
+    if (k0 >= nvirt) break;
+    for (int sub = 0; sub < 2; sub++) {
+      const int v0 = k0 + sub * 32;
+      if (v0 >= nvirt) break;
+      {  // 1x gather of 4 union blocks x 8 keys x 128 dims into Kg (4 threads/key, 4 uint4s/thread)
+        const int kl = t >> 2, part = t & 3, v = v0 + kl;
+        const int blk = v < nvirt ? ulist[v >> 3] : -1;
+        threadgroup uint4* dst = (threadgroup uint4*)(Kg + kl * ATTN_ID + part * 32);
+        if (blk >= 0) {
+          device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * 32);
+          for (int j = 0; j < 4; j++) dst[j] = src[j];
+        } else {
+          for (int j = 0; j < 4; j++) dst[j] = uint4(0);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      uchar sub_qmask = 0;
+      const int b0 = v0 >> 3;
+      for (int bi = 0; bi < 4; bi++) if (b0 + bi < nblks) sub_qmask |= utmask[b0 + bi];
+      for (int q0 = 0; q0 < a.n; q0 += 2) {
+        if (((sub_qmask >> q0) & 3u) == 0u) {
+          if (t < 64) {
+            const int ql0 = t >> 5, c0 = t & 31, q = q0 + ql0, v = v0 + c0;
+            if (q < a.n && v < nvirt) scores[(size_t)q * a.sc_stride + v] = -INFINITY;
+          }
+          continue;
+        }
+        auto mA = tA.template slice<ATTN_ID, 64>(0, q0 * ATTN_IH);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+        op.run(mA, tB, cT);
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+          if (cT.is_valid_element(i)) {
+            auto id = cT.get_multidimensional_index(i);
+            const int col = id[0], row = id[1];
+            const int q = q0 + (row >> 5);
+            const float w = q < a.n ? wq[q * ATTN_IH + (row & 31)] : 0.0f;
+            T[row * 32 + col] = max(cT[i], 0.0f) * w;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < 64) {
+          const int ql = t >> 5, col = t & 31;
+          const int q = q0 + ql;
+          if (q < a.n) {
+            const int v = v0 + col;
+            if (v < nvirt) {
+              const int blk = ulist[v >> 3];
+              const uchar tm = utmask[v >> 3];
+              const int pos = blk * 8 + (col & 7);
+              const int len_q = (a.start + q + 1) / a.ratio;
+              const bool valid = blk >= 0 && ((tm >> q) & 1u) != 0 && pos < len_q;
+              float sc = -INFINITY;
+              if (valid) {
+                float s = 0;
+                for (int h = 0; h < ATTN_IH; h++) s += T[(ql * ATTN_IH + h) * 32 + col];
+                sc = s;
+              }
+              scores[(size_t)q * a.sc_stride + v] = sc;
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  }
+}
+
+// 2D batched 4096-bin histogram pass for verify scoring (256 threads/TG, 16,384 B TG memory -> 2 TGs/core).
+// Uses the same mode contract as attn_topk_compact_u (mode=0: union list, mode=1: full-scan keys, mode=2: L20 blocks).
+// Skips invalid entries (attn_fkey(sc) == 0u), accumulates in threadgroup lh[4096], and flushes non-zero bins once.
+struct AttnHistUArgs { int per_tg, sc_stride, start, ratio, mode; };
+kernel void attn_idx_hist_u(device const float* scores [[buffer(0)]], device atomic_uint* hist [[buffer(1)]],
+                            device const int* ucount [[buffer(2)]], constant AttnHistUArgs& a [[buffer(3)]],
+                            uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  const int q = int(tg.y);
+  const int len_q = (a.start + q + 1) / a.ratio;
+  const int nn = a.mode == 0 ? (ucount[0] * 8) : (a.mode == 1 ? len_q : ((len_q + 7) / 8));
+  const int i0 = int(tg.x) * a.per_tg;
+  if (i0 >= nn) return;
+  const int p = a.mode == 2 ? 1 : 0;
+  device const float* sc_q = scores + (size_t)q * a.sc_stride;
+  device atomic_uint* h_q = hist + (size_t)q * 8192 + (size_t)p * 4096;
+  threadgroup atomic_uint lh[4096];  // 16,384 B
+  for (int b = t; b < 4096; b += 256) atomic_store_explicit(&lh[b], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int i1 = min(nn, i0 + a.per_tg);
+  for (int i = i0 + t; i < i1; i += 256) {
+    const uint kk = attn_fkey(sc_q[i]);
+    if (kk != 0u) atomic_fetch_add_explicit(&lh[kk >> 20], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int b = t; b < 4096; b += 256) {
+    const uint v = atomic_load_explicit(&lh[b], memory_order_relaxed);
+    if (v) atomic_fetch_add_explicit(&h_q[b], v, memory_order_relaxed);
   }
 }
 

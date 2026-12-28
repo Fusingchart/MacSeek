@@ -1833,7 +1833,10 @@ void Model::warmup_verify(int max_k) {
   d.pipeline("arch_hc_step_n");
   d.pipeline("arch_hc_post_pre_n");
   d.pipeline("attn_idx_score_dec2_n");
+  d.pipeline("attn_idx_score_dec2_n_opt");
   d.pipeline("attn_idx_score_dec2_list_n");
+  d.pipeline("attn_idx_score_dec2_list_n_opt");
+  d.pipeline("attn_idx_hist_u");
   d.pipeline("attn_dec_cand_union_n");
   d.pipeline("attn_topk_compact");
   d.pipeline("attn_topk_final");

@@ -20,6 +20,7 @@ struct TopkArgs { int n, k, list_mode; };
 struct IdxDec2Args { int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows; };
 struct IdxDec2NArgs { int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows, sc_stride, bsc_stride; };
 struct DecUnionArgs { int n, mask_words, cap, tpt, per_tg; };
+struct HistUArgs { int per_tg, sc_stride, start, ratio, mode; };
 struct CompactUArgs { int k, cap, per_tg, sc_stride, cand_stride, start, ratio, mode; };
 struct FinalUArgs { int k, sc_stride, cand_stride, start, ratio, mode; };
 struct CompactArgs { int n, k, cap, per_tg; };
@@ -318,7 +319,10 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
+  static void* p_dec2_n_opt = Device::get().pipeline("attn_idx_score_dec2_n_opt");
   static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
+  static void* p_dec2_ln_opt = Device::get().pipeline("attn_idx_score_dec2_list_n_opt");
+  static void* p_hist_u = Device::get().pipeline("attn_idx_hist_u");
   static void* p_union_n = Device::get().pipeline("attn_dec_cand_union_n");
   static void* p_comp_u = Device::get().pipeline("attn_topk_compact_u");
   static void* p_fin_u = Device::get().pipeline("attn_topk_final_u");
@@ -334,6 +338,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const size_t cand_stride = (size_t)2 * s.opt.dec_cand_cap * 8;
   const int len0 = (start + 1) / r;
   if (s.opt.dec_fast_index && len0 > 0 && n <= 8) {
+    const bool verify_idx_opt = env_int("MACSEEK_VERIFY_IDX_OPT", 1) != 0;
     // Batched candidate-list path (layers 24, 28, 32, 36): union cand_list[0..n-1] ONCE at L24, then gather each
     // 64-key union tile ONCE into Kg for all n tokens + 2D compact/final (3-4x less DRAM, 0-ULP bit-exact!).
     static const bool batch_list = env_int("MACSEEK_VERIFY_BATCH_LIST", 1) != 0;
@@ -362,12 +367,27 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
       IdxDec2NArgs a{start, n, r, nvirt_cap, tpt, 0, s.cap[sl] + kRowPad, nq2 * kIH,
                      (int)(sc_stride / 4), (int)(bsc_stride / 4)};
-      e.set_pipeline(p_dec2_ln);
-      e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
-      e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.ulist); e.set_buffer(5, utmask);
-      e.set_buffer(6, s.ucount); e.set_buffer(7, s.dec_hist); e.set_value(8, a);
-      e.dispatch_indirect(s.ucount, 16, 128);
-      e.barrier();
+      if (verify_idx_opt) {
+        e.set_pipeline(p_dec2_ln_opt);
+        e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+        e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.ulist); e.set_buffer(5, utmask);
+        e.set_buffer(6, s.ucount); e.set_value(7, a);
+        e.dispatch_indirect(s.ucount, 16, 128);
+        e.barrier();
+        HistUArgs hu{per_tg, (int)(sc_stride / 4), start, r, 0};
+        e.set_pipeline(p_hist_u);
+        e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+        e.set_buffer(2, s.ucount); e.set_value(3, hu);
+        e.dispatch_indirect(s.ucount, 32, 256);
+        e.barrier();
+      } else {
+        e.set_pipeline(p_dec2_ln);
+        e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+        e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.ulist); e.set_buffer(5, utmask);
+        e.set_buffer(6, s.ucount); e.set_buffer(7, s.dec_hist); e.set_value(8, a);
+        e.dispatch_indirect(s.ucount, 16, 128);
+        e.barrier();
+      }
       CompactUArgs cu{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 0};
       e.set_pipeline(p_comp_u);
       e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
@@ -402,14 +422,34 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
       IdxDec2NArgs a{start, n, r, nvirt_max, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad, nq2 * kIH,
                      (int)(sc_stride / 4), (int)(bsc_stride / 4)};
-      e.set_pipeline(p_dec2_n);
-      e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
-      e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.dec_bscores);
-      e.set_buffer(5, s.dec_hist); e.set_value(6, a);
-      e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
-      e.barrier();
-      // Stage 2 & 3 (2D batched across all n tokens — eliminates 16-36 per-token dispatches/step!)
       const int per_tg = 4096;
+      if (verify_idx_opt) {
+        e.set_pipeline(p_dec2_n_opt);
+        e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+        e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.dec_bscores);
+        e.set_value(5, a);
+        e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+        e.barrier();
+        HistUArgs hu0{per_tg, (int)(sc_stride / 4), start, r, 1};
+        e.set_pipeline(p_hist_u);
+        e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+        e.set_buffer(2, s.ucount); e.set_value(3, hu0);
+        e.dispatch_groups((nvirt_max + per_tg - 1) / per_tg, n, 1, 256);
+        if (cs) {
+          HistUArgs hu1{per_tg, (int)(bsc_stride / 4), start, r, 2};
+          e.set_buffer(0, s.dec_bscores); e.set_value(3, hu1);
+          e.dispatch_groups((nblocks_max + per_tg - 1) / per_tg, n, 1, 256);
+        }
+        e.barrier();
+      } else {
+        e.set_pipeline(p_dec2_n);
+        e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+        e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.dec_bscores);
+        e.set_buffer(5, s.dec_hist); e.set_value(6, a);
+        e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+        e.barrier();
+      }
+      // Stage 2 & 3 (2D batched across all n tokens — eliminates 16-36 per-token dispatches/step!)
       CompactUArgs cu0{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 1};
       e.set_pipeline(p_comp_u);
       e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
