@@ -94,7 +94,7 @@ const std::vector<CommandSpec>& commands() {
           "[options]",
           {
               {"-m", "--model", true, "GGUF", "", "Path to GGUF split 1 (sets MACSEEK_MODEL unless --echo)"},
-              {"--mmproj", "", true, "GGUF", "", "Path to multimodal vision projector GGUF (sets MACSEEK_MMPROJ)"},
+              {"--mmproj", "", true, "PATH|none", "", "Path to multimodal vision projector GGUF, or 'none' to disable (sets MACSEEK_MMPROJ)"},
               {"--spec", "", true, "K", "8", "Speculative decoding max draft K (0 disables; sets MACSEEK_SPEC)"},
               {"--host", "", true, "HOST", "127.0.0.1", "Bind address"},
               {"--port", "", true, "PORT", "8080", "Listen port"},
