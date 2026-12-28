@@ -77,16 +77,19 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
 
 int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const std::vector<int32_t>& gen) {
   const int V = (int)lg.size();
+  if (V <= 0) return 0;
   for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
-  if (p.ignore_eos) for (int32_t e : eog_) lg[e] = -INFINITY;
+  if (p.ignore_eos) for (int32_t e : eog_) if (e >= 0 && e < V) lg[e] = -INFINITY;
   // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) {
-    const size_t n = p.repeat_last_n < 0 ? hist_.size() : std::min(hist_.size(), (size_t)p.repeat_last_n);
-    std::vector<int32_t> seen(hist_.end() - n, hist_.end());
-    std::sort(seen.begin(), seen.end());
-    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-    for (int32_t id : seen)
-      if (id >= 0 && id < V) lg[id] = lg[id] > 0 ? lg[id] / (float)p.repetition_penalty : lg[id] * (float)p.repetition_penalty;
+  if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 && p.repetition_penalty != 1.0 && p.repeat_last_n > 0) {
+    const size_t n = std::min(hist_.size(), (size_t)p.repeat_last_n);
+    if (n > 0) {
+      std::vector<int32_t> seen(hist_.end() - n, hist_.end());
+      std::sort(seen.begin(), seen.end());
+      seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+      for (int32_t id : seen)
+        if (id >= 0 && id < V) lg[id] = lg[id] > 0 ? lg[id] / (float)p.repetition_penalty : lg[id] * (float)p.repetition_penalty;
+    }
   }
   // presence / frequency penalties (OpenAI): over the tokens generated in this request
   if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
@@ -97,7 +100,7 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
   }
   int best = 0;
   for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-  if (p.temperature <= 0.0 || p.top_k == 1) return best;
+  if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1) return best;
   const float inv_t = 1.0f / (float)p.temperature;
   const float mx = lg[best];
   // candidates: top_k if set, else the top 4096 by logit (enough for any practical top_p / min_p); the full
@@ -108,6 +111,7 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
     probs_.resize(V);
     double z = 0;
     for (int i = 0; i < V; i++) { probs_[i] = std::exp((lg[i] - mx) * inv_t); z += probs_[i]; }
+    if (!std::isfinite(z) || z <= 0.0) return best;
     double r = std::uniform_real_distribution<double>(0, z)(rng_), acc = 0;
     for (int i = 0; i < V; i++) { acc += probs_[i]; if (acc >= r) return i; }
     return best;
@@ -122,6 +126,7 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
   std::vector<double> pr(K);
   double z = 0;
   for (int i = 0; i < K; i++) { pr[i] = std::exp((cand_[i].first - mx) * inv_t); z += pr[i]; }
+  if (!std::isfinite(z) || z <= 0.0) return cand_[0].second;
   for (auto& x : pr) x /= z;
   int keep = K;
   if (p.min_p > 0.0) {
@@ -134,6 +139,7 @@ int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const s
   }
   double tot = 0;
   for (int i = 0; i < keep; i++) tot += pr[i];
+  if (!std::isfinite(tot) || tot <= 0.0) return cand_[0].second;
   double r = std::uniform_real_distribution<double>(0, tot)(rng_), acc = 0;
   for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= r) return cand_[i].second; }
   return cand_[0].second;
@@ -210,16 +216,17 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   const int V = m_->config().vocab;
   const bool need_cpu_logits = !p.logit_bias.empty() || p.ignore_eos ||
-                               (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) ||
+                               (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
+                                p.repetition_penalty != 1.0 && p.repeat_last_n > 0) ||
                                p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 ||
                                (p.top_k > 64);
-  const bool gpu_greedy = !need_cpu_logits && (p.temperature <= 0.0 || p.top_k == 1);
+  const bool gpu_greedy = !need_cpu_logits && (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1);
   const bool gpu_gumbel = !need_cpu_logits && !gpu_greedy && p.top_k <= 0 && p.top_p >= 1.0 && p.min_p <= 0.0;
   const bool gpu_topk = !need_cpu_logits && !gpu_greedy && !gpu_gumbel;
 
   auto sample_from_topk = [&](const ds41::TopKOut& tk) -> int32_t {
     const int K = tk.k;
-    if (K <= 1 || p.temperature <= 0.0) return (int32_t)tk.ids[0];
+    if (K <= 1 || !std::isfinite(p.temperature) || p.temperature < 1e-5) return (int32_t)tk.ids[0];
     const double inv_t = 1.0 / p.temperature;
     double pr[64];
     for (int i = 0; i < K; i++) pr[i] = std::exp((double)tk.vals[i] * inv_t - (double)tk.lse);
@@ -234,9 +241,10 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     }
     double tot = 0.0;
     for (int i = 0; i < keep; i++) tot += pr[i];
+    if (!std::isfinite(tot) || tot <= 0.0) return (int32_t)tk.ids[0];
     double r = std::uniform_real_distribution<double>(0.0, tot)(rng_), acc = 0.0;
     for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= r) return (int32_t)tk.ids[i]; }
-    return (int32_t)tk.ids[keep - 1];
+    return (int32_t)tk.ids[0];
   };
 
   std::vector<float> lg;
@@ -308,7 +316,8 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   float last_m = -1.f;
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
-  while (p.max_tokens < 0 || (int)gen.size() < p.max_tokens) {
+  const int max_tokens = std::max(0, p.max_tokens);
+  while ((int)gen.size() < max_tokens) {
     int32_t t = need_cpu_logits ? sample(lg, p, gen) : next_gpu_tok;
     gen.push_back(t);
     const bool eog = tok_.is_eog(t);
@@ -320,7 +329,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (!emit(t)) { fin = Finish::Cancelled; break; }
     if (eog) { fin = Finish::Stop; break; }
     if ((int)hist_.size() + 1 >= max_ctx_) { fin = Finish::Length; break; }
-    if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; break; }
+    if ((int)gen.size() >= max_tokens) { fin = Finish::Length; break; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
       hist_.push_back(t);
@@ -331,7 +340,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       int tier = 0;
       int k = drafter_->propose(t, in_buf, tier, pred_p);
       k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
-      if (p.max_tokens >= 0) k = std::min(k, p.max_tokens - (int)gen.size());
+      k = std::min(k, max_tokens - (int)gen.size());
       for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
       Timer tstep;
       if (k <= 1) {
@@ -361,7 +370,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
           }
           if (!emit(atok)) { fin = Finish::Cancelled; stop_burst = true; break; }
           if (aeog) { fin = Finish::Stop; stop_burst = true; break; }
-          if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; stop_burst = true; break; }
+          if ((int)gen.size() >= max_tokens) { fin = Finish::Length; stop_burst = true; break; }
           drafter_->observe_one(atok, true, out_m[j]);
         }
         if (stop_burst) break;
