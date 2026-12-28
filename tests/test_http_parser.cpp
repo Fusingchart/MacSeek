@@ -1,0 +1,465 @@
+// Standalone unit tests for strict RFC 9112 HTTP/1.1 request framing and header validation.
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "server/http.hpp"
+#include "tok/tokenizer.hpp"
+
+using namespace ms;
+
+static int g_fail = 0, g_pass = 0;
+
+#define CHECK(c)                                                                       \
+  do {                                                                                 \
+    if (c) {                                                                           \
+      g_pass++;                                                                        \
+    } else {                                                                           \
+      g_fail++;                                                                        \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                     \
+    }                                                                                  \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                                 \
+  do {                                                                                 \
+    auto _a = (a);                                                                     \
+    auto _b = (b);                                                                     \
+    if (_a == _b) {                                                                    \
+      g_pass++;                                                                        \
+    } else {                                                                           \
+      g_fail++;                                                                        \
+      fprintf(stderr, "FAIL %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b);           \
+    }                                                                                  \
+  } while (0)
+
+struct ParseResult {
+  bool ok = false;
+  int status = -1;
+  std::string err;
+  server::HttpRequest rq;
+  std::string remaining_buf;
+};
+
+static ParseResult parse_raw(const std::string& raw,
+                             size_t max_body = 64u << 20,
+                             size_t max_header_bytes = 64u << 10,
+                             size_t max_header_count = 128,
+                             size_t max_request_line_bytes = 8u << 10) {
+  int fds[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  std::thread writer([wfd = fds[1], raw]() {
+    if (!raw.empty()) server::send_all(wfd, raw.data(), raw.size());
+    ::close(wfd);
+  });
+  ParseResult res;
+  res.ok = server::read_request(fds[0], res.remaining_buf, res.rq, max_body, &res.err, &res.status,
+                                max_header_bytes, max_header_count, max_request_line_bytes);
+  ::close(fds[0]);
+  writer.join();
+  return res;
+}
+
+static void test_valid_requests() {
+  // HTTP/1.1 GET with query string, mixed-case headers, and OWS around values.
+  {
+    auto r = parse_raw("GET /v1/models?foo=bar&baz=1 HTTP/1.1\r\n"
+                       "Host:   localhost:8080 \t\r\n"
+                       "X-Custom-Token: \tvalue with spaces \t\r\n"
+                       "Empty-Val:\r\n"
+                       "\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.status, 0);
+    CHECK(r.err.empty());
+    CHECK_EQ(r.rq.method, std::string("GET"));
+    CHECK_EQ(r.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r.rq.query, std::string("foo=bar&baz=1"));
+    CHECK_EQ(r.rq.version, std::string("HTTP/1.1"));
+    CHECK_EQ(r.rq.header("host"), std::string("localhost:8080"));
+    CHECK_EQ(r.rq.header("x-custom-token"), std::string("value with spaces"));
+    CHECK_EQ(r.rq.header("empty-val"), std::string(""));
+    CHECK(r.rq.body.empty());
+  }
+
+  // HTTP/1.0 POST with body.
+  {
+    auto r = parse_raw("POST /v1/completions HTTP/1.0\r\n"
+                       "Content-Length: 11\r\n"
+                       "\r\n"
+                       "hello world");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.method, std::string("POST"));
+    CHECK_EQ(r.rq.path, std::string("/v1/completions"));
+    CHECK_EQ(r.rq.version, std::string("HTTP/1.0"));
+    CHECK_EQ(r.rq.body, std::string("hello world"));
+  }
+
+  // Content-Length: 0 and multi-digit zero values.
+  {
+    auto r0 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    CHECK(r0.ok);
+    CHECK(r0.rq.body.empty());
+
+    auto r000 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0000\r\n\r\n");
+    CHECK(r000.ok);
+    CHECK(r000.rq.body.empty());
+  }
+
+  // Zero headers is syntactically valid.
+  {
+    auto r = parse_raw("GET /health HTTP/1.0\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.path, std::string("/health"));
+    CHECK(r.rq.headers.empty());
+  }
+}
+
+static void test_keepalive_pipelining_and_eof() {
+  // Two pipelined requests in a single write, followed by clean idle keep-alive EOF.
+  int fds[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const std::string wire =
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+      "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+  server::send_all(fds[1], wire.data(), wire.size());
+  ::close(fds[1]);
+
+  std::string buf;
+  server::HttpRequest rq;
+  std::string err;
+  int status = -1;
+
+  CHECK(server::read_request(fds[0], buf, rq, 1024, &err, &status));
+  CHECK_EQ(rq.method, std::string("POST"));
+  CHECK_EQ(rq.path, std::string("/a"));
+  CHECK_EQ(rq.body, std::string("abc"));
+
+  CHECK(server::read_request(fds[0], buf, rq, 1024, &err, &status));
+  CHECK_EQ(rq.method, std::string("GET"));
+  CHECK_EQ(rq.path, std::string("/b"));
+  CHECK(rq.body.empty());
+
+  // Idle EOF: silent close (status == 0, err == "").
+  CHECK(!server::read_request(fds[0], buf, rq, 1024, &err, &status));
+  CHECK_EQ(status, 0);
+  CHECK(err.empty());
+  ::close(fds[0]);
+
+  // Valid small header followed by a large pipelined body exceeding max_header_bytes must NOT trigger 431.
+  {
+    const std::string body(512, 'x');
+    const std::string req =
+        "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 512\r\n\r\n" + body;
+    auto r = parse_raw(req, /*max_body=*/1024, /*max_header_bytes=*/64);
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.body.size(), (size_t)512);
+  }
+
+  // Connection closed mid-headers -> 400.
+  {
+    auto r = parse_raw("GET /health HTTP/1.1\r\nHost: x\r\n");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+    CHECK(!r.err.empty());
+  }
+
+  // Connection closed mid-body -> 400.
+  {
+    auto r = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 10\r\n\r\n12345");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+    CHECK(!r.err.empty());
+  }
+}
+
+static void test_framing_smuggling_and_te() {
+  // Duplicate Content-Length (same or different values) -> 400.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 10\r\n\r\nhello");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Duplicate Transfer-Encoding -> 400.
+  {
+    auto r = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+
+  // Combined Content-Length + Transfer-Encoding (both orders) -> 400.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Single Transfer-Encoding (chunked or any other coding) -> 501.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 501);
+
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 501);
+  }
+}
+
+static void test_content_length_validation() {
+  const char* bad_cls[] = {
+      "",
+      "-1",
+      "-5",
+      "+5",
+      "10abc",
+      "abc",
+      "5, 5",
+      "5 5",
+      "0x10",
+      "99999999999999999999999999999999",
+  };
+  for (const char* cl : bad_cls) {
+    std::string req = std::string("POST / HTTP/1.1\r\nContent-Length: ") + cl + "\r\n\r\n";
+    auto r = parse_raw(req);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+
+  // Oversized body -> 413.
+  {
+    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: 101\r\n\r\n", /*max_body=*/100);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 413);
+  }
+
+  // Overflow guard on body_start + clen when max_body == SIZE_MAX -> 413.
+  {
+    std::string huge = std::to_string(std::numeric_limits<size_t>::max());
+    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: " + huge + "\r\n\r\n",
+                       /*max_body=*/std::numeric_limits<size_t>::max());
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 413);
+  }
+}
+
+static void test_request_line_validation() {
+  const std::vector<std::string> bad_lines = {
+      "GET /",                       // missing version
+      "GET / HTTP/1.1 extra",        // extra space/token
+      " GET / HTTP/1.1",             // leading space
+      "GET / HTTP/1.1 ",             // trailing space
+      "GET  / HTTP/1.1",             // double space
+      "GET  HTTP/1.1",               // empty target
+      "G@T / HTTP/1.1",              // non-token method
+      "GET\t/ HTTP/1.1",             // tab instead of space
+      "GET /foo\tbar HTTP/1.1",      // tab in target
+      "GET / HTTP/2.0",              // unsupported version
+      "GET / HTTP/0.9",              // unsupported version
+      "GET / HTTP/1.1x",             // trailing char in version
+      "GET / HTTP/1.1\r",            // bare CR
+      "GET / HTTP/1.1\n",            // bare LF
+      std::string("GET /\0foo HTTP/1.1", 18),  // embedded NUL
+  };
+  for (const auto& line : bad_lines) {
+    auto r = parse_raw(line + "\r\nHost: x\r\n\r\n");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+}
+
+static void test_header_validation() {
+  const std::vector<std::string> bad_headers = {
+      "NoColonHeader",                   // missing ':'
+      "Content-Length : 0",              // space before ':'
+      "Content-Length\t: 0",             // tab before ':'
+      " Host: x",                        // leading space / obs-fold
+      "\tHost: x",                       // leading tab / obs-fold
+      ": value",                         // empty header name
+      "Bad Name: value",                 // space in header name
+      "Bad@Name: value",                 // non-token char in header name
+      "Host: x\rEvil: y",                // bare CR
+      "Host: x\nEvil: y",                // bare LF
+      std::string("Host: x\0y", 10),     // embedded NUL
+  };
+  for (const auto& hdr : bad_headers) {
+    auto r = parse_raw("GET / HTTP/1.1\r\n" + hdr + "\r\n\r\n");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+}
+
+static void test_header_caps() {
+  // Exact max_request_line_bytes accepted; +1 rejected with 431.
+  {
+    const std::string line = "GET /1234 HTTP/1.1";  // 18 bytes
+    auto ok = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size());
+    CHECK(ok.ok);
+    auto fail = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size() - 1);
+    CHECK(!fail.ok);
+    CHECK_EQ(fail.status, 431);
+  }
+
+  // Exact max_header_count accepted; +1 rejected with 431.
+  {
+    const std::string req2 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\n\r\n";
+    auto ok = parse_raw(req2, 1024, 1024, 2, 1024);
+    CHECK(ok.ok);
+    const std::string req3 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\nH3: c\r\n\r\n";
+    auto fail = parse_raw(req3, 1024, 1024, 2, 1024);
+    CHECK(!fail.ok);
+    CHECK_EQ(fail.status, 431);
+  }
+
+  // Exact max_header_bytes accepted (including split across \r\n\r and \n); +1 rejected with 431.
+  {
+    const std::string head = "GET / HTTP/1.1\r\nHost: abcd";  // 26 bytes
+    auto ok = parse_raw(head + "\r\n\r\n", 1024, head.size(), 16, 1024);
+    CHECK(ok.ok);
+
+    // Split right before final '\n' at exact max_header_bytes boundary.
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::thread writer([wfd = fds[1], head]() {
+      std::string p1 = head + "\r\n\r";
+      server::send_all(wfd, p1.data(), p1.size());
+      std::string p2 = "\n";
+      server::send_all(wfd, p2.data(), p2.size());
+      ::close(wfd);
+    });
+    std::string buf, err;
+    server::HttpRequest rq;
+    int status = -1;
+    CHECK(server::read_request(fds[0], buf, rq, 1024, &err, &status, head.size(), 16, 1024));
+    ::close(fds[0]);
+    writer.join();
+
+    // +1 byte with terminator -> 431.
+    auto fail1 = parse_raw(head + "e\r\n\r\n", 1024, head.size(), 16, 1024);
+    CHECK(!fail1.ok);
+    CHECK_EQ(fail1.status, 431);
+
+    // Oversized headers without terminator -> 431.
+    auto fail2 = parse_raw(std::string(head.size() + 16, 'A'), 1024, head.size(), 16, 1024);
+    CHECK(!fail2.ok);
+    CHECK_EQ(fail2.status, 431);
+  }
+}
+
+namespace {
+class DummyBackend : public server::Backend {
+ public:
+  std::string model_id() const override { return "dummy"; }
+  server::Finish generate(const std::vector<int32_t>&, const server::GenParams&,
+                          const std::function<bool(int32_t)>&) override {
+    return server::Finish::Stop;
+  }
+};
+}  // namespace
+
+static std::string send_raw_and_read_resp(int port, const std::string& raw) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return "";
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+  if (::connect(fd, (sockaddr*)&a, sizeof a) != 0) {
+    ::close(fd);
+    return "";
+  }
+  if (!raw.empty()) server::send_all(fd, raw.data(), raw.size());
+  ::shutdown(fd, SHUT_WR);
+  std::string out;
+  char tmp[4096];
+  ssize_t k;
+  while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0) out.append(tmp, (size_t)k);
+  ::close(fd);
+  return out;
+}
+
+static void test_server_status_mapping() {
+  tok::Tokenizer tk;
+  DummyBackend be;
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_body_bytes = 32;
+  cfg.max_header_bytes = 128;
+  cfg.max_header_count = 4;
+  cfg.max_request_line_bytes = 64;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  // Valid request -> 200 OK
+  {
+    std::string resp = send_raw_and_read_resp(port, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+  }
+
+  // Negative Content-Length -> 400 Bad Request (not 413!)
+  {
+    std::string resp = send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nContent-Length: -1\r\n\r\n");
+    CHECK(resp.find("HTTP/1.1 400 Bad Request\r\n") == 0);
+  }
+
+  // Oversized body -> 413 Payload Too Large
+  {
+    std::string resp = send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nContent-Length: 64\r\n\r\n");
+    CHECK(resp.find("HTTP/1.1 413 Payload Too Large\r\n") == 0);
+  }
+
+  // Header cap exceeded -> 431 Request Header Fields Too Large
+  {
+    std::string resp = send_raw_and_read_resp(
+        port, "GET /health HTTP/1.1\r\nH1: a\r\nH2: b\r\nH3: c\r\nH4: d\r\nH5: e\r\n\r\n");
+    CHECK(resp.find("HTTP/1.1 431 Request Header Fields Too Large\r\n") == 0);
+  }
+
+  // Transfer-Encoding -> 501 Not Implemented
+  {
+    std::string resp = send_raw_and_read_resp(
+        port, "POST /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    CHECK(resp.find("HTTP/1.1 501 Not Implemented\r\n") == 0);
+  }
+
+  // Idle connection EOF -> silent close (empty response)
+  {
+    std::string resp = send_raw_and_read_resp(port, "");
+    CHECK(resp.empty());
+  }
+
+  srv.stop();
+}
+
+int main() {
+  test_valid_requests();
+  test_keepalive_pipelining_and_eof();
+  test_framing_smuggling_and_te();
+  test_content_length_validation();
+  test_request_line_validation();
+  test_header_validation();
+  test_header_caps();
+  test_server_status_mapping();
+  fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

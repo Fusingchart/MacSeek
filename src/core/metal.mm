@@ -47,13 +47,11 @@ Device::Device() : p(new Impl) {
   if (!p->dev) { fprintf(stderr, "macseek: no Metal device\n"); abort(); }
   p->q = [p->dev newCommandQueueWithMaxCommandBufferCount:64];
   if (getenv("MACSEEK_RESIDENCY_SET") && atoi(getenv("MACSEEK_RESIDENCY_SET")) != 0) {
-    if (@available(macOS 15.0, *)) {
-      MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-      rd.initialCapacity = 64;
-      NSError* rerr = nil;
-      p->res_set = [p->dev newResidencySetWithDescriptor:rd error:&rerr];
-      if (p->res_set) [p->q addResidencySet:p->res_set];
-    }
+    MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+    rd.initialCapacity = 64;
+    NSError* rerr = nil;
+    p->res_set = [p->dev newResidencySetWithDescriptor:rd error:&rerr];
+    if (p->res_set) [p->q addResidencySet:p->res_set];
   }
   const char* env_path = getenv("MACSEEK_METALLIB");
   std::string default_metallib;
@@ -149,22 +147,17 @@ void Device::flush_shader_cache() {
 
 bool Device::add_resident(const std::vector<Buffer>& bufs) {
   if (!p->res_set) return false;
-  if (@available(macOS 15.0, *)) {
-    std::lock_guard<std::mutex> g(p->mu);
-    for (auto& b : bufs) if (b.buf) [p->res_set addAllocation:(__bridge id<MTLBuffer>)b.buf];
-    [p->res_set commit];
-    return true;
-  }
-  return false;
+  std::lock_guard<std::mutex> g(p->mu);
+  for (auto& b : bufs) if (b.buf) [p->res_set addAllocation:(__bridge id<MTLBuffer>)b.buf];
+  [p->res_set commit];
+  return true;
 }
 
 void Device::remove_resident(const std::vector<Buffer>& bufs) {
   if (!p->res_set) return;
-  if (@available(macOS 15.0, *)) {
-    std::lock_guard<std::mutex> g(p->mu);
-    for (auto& b : bufs) if (b.buf) [p->res_set removeAllocation:(__bridge id<MTLBuffer>)b.buf];
-    [p->res_set commit];
-  }
+  std::lock_guard<std::mutex> g(p->mu);
+  for (auto& b : bufs) if (b.buf) [p->res_set removeAllocation:(__bridge id<MTLBuffer>)b.buf];
+  [p->res_set commit];
 }
 
 Buffer Device::alloc(size_t bytes, const char* label, bool prefault) {
