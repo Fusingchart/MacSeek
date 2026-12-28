@@ -69,9 +69,11 @@ Supported types:
   (`nr=1..2`): on M5 Pro, `attn_q_b` hits 91.3% BW (104.8 us), `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
 - **Bit-exact multi-token verify (`q_mv_b`, `q_moe_*_b`):**
   - `q_mv_b` runs virtual-`ks` (all K-splits inside one simdgroup, zero barriers) over F32 TG-staged `x`, matching `q_mv`
-    at 0-ULP across `Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`, `F32` (`NR=2` for `nt<=4, rows>1024, t!=Q5_K`, `NR=1` otherwise).
-  - `QB_IQ1S_T` / `QB_IQ2XXS_T` provide 0-ULP `dot_b` (`0/20480` exact in `test_quant_moe`) and 4-row `RawHdr` hoisting
-    in `q_moe_down_t_r[_b]` (`-0.39 to -0.45 ms` K=4 `gpu_wait`, 0 B TG mem).
+    at 0-ULP across all 10 `matvec_exact_supported` types (`F32`, `F16`, `BF16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
+    `Q6_K`, `MXFP4`; `NR=2` for `nt<=4, rows>1024, t!=Q5_K && t!=Q4_K`, `NR=1` otherwise).
+  - 0-ULP `gu_dedup` (`encode_moe_verify_routed`, `n >= 2`) is enabled by default for `IQ1_S`, `IQ2_XXS`, `IQ2_S`,
+    `IQ3_XXS`, `IQ3_S`, `Q1_0`, `Q3_K`, `Q4_K`, and `MXFP4` (`0/20480` exact in `test_quant_moe`), with 4-row `RawHdr`
+    hoisting in `q_moe_down_t_r[_b]` for `QB_IQ1S_T` / `QB_IQ2XXS_T` (`-0.39 to -0.45 ms` K=4 `gpu_wait`, 0 B TG mem).
   - `encode_moe_verify_routed` dispatches 3-way GPU-indirect gate+up (`u1_r2` single-use, `u2_r2` 2-use with
     `#pragma clang loop unroll(disable)` + single-`Block` unpack, `uM_r1` 3+-use) with Two-Phase `phase=1/2` split for
     overlapped `GU-first` SSD loading.
@@ -90,7 +92,8 @@ Env overrides (all optional, for tuning; defaults = measured best):
 default 8, 0 = never), `MACSEEK_MM_TILE` (e.g. `128x64_b2`), `MACSEEK_MM_PREDEQ_N` (default 512, 0 = never),
 `MACSEEK_MOE_{GU,D}_{NR,KS,RSG}`.
 MoE prefill: `MACSEEK_MOEP_PATH` (1 = register-dequant kernels, default; 0 = previous threadgroup-tile kernels, with
-`MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
+`MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_LAYOUT_CHECK` (1 = run one-time `q_moe_layout_check` startup probe and fall
+back to `path = 0` on mismatch, default; 0 = skip probe), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
 grouped kernels), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
 `MACSEEK_MOEP_RD64/_RD48/_RD/_RD16` (down), format `TMxTNkTKsNSG` (instantiated set in quant_moe_prefill.metal; "0"
 turns a class off, except the 32-token one), `MACSEEK_MOEP_SKIP` (PROFILING ONLY, wrong output: bit mask 1 gather,
@@ -107,8 +110,10 @@ X4, pos(), load_x(), dot(), deq()`:
 | type | block | LPB x EPL | lane slice |
 |---|---|---|---|
 | F32/F16/BF16 | virtual 256 | 32 x 8 | two coalesced 4-vectors (elements 4s.., 128+4s..) |
+| Q4_0 | 32 / 18 B | 4 x 8 | 4 low-nibble + 4 high-nibble uint4−8 elements |
 | Q8_0 | 32 / 34 B | 4 x 8 | 8 consecutive int8 |
 | MXFP4 | 32 / 17 B | 4 x 8 | 4 low-nibble + 4 high-nibble e2m1 elements |
+| IQ4_NL | 32 / 18 B | — | Engram row dequant (`arch_engram.metal`) + CPU ref (not a `QB_*` matvec decoder) |
 | Q1_0 | 128 / 18 B | 4 x 32 | 32 consecutive 1-bit signed values |
 | Q2_K / Q3_K / Q4_K | 256 / 84, 110, 144 B | 16 x 16 | 16 elements per lane |
 | Q5_K | 256 / 176 B | 16 x 16 | 8 low-nibble + 8 high-nibble elements of one 64-chunk |
@@ -178,13 +183,14 @@ concurrently with routed down (26-28 TF incl. the dequant).
 
 | test | what | result |
 |---|---|---|
-| `test_quant_ref` | CPU dequant vs Homebrew libggml `to_float` (dlopen, test-only): 1M random elements per type for all 10 types + real rows pread from the model (IQ1_S gate/down, IQ2_XXS up/down, Q6_K, Q5_K, Q8_0, BF16, F32, IQ4_NL engram table, MXFP4 from dspark) | **bit-exact, all** |
-| `test_quant_matvec` | GPU matvec vs dequant -> double dot, 29 cases = every real shape x type (incl. head 129280 rows, wo_a block-diag, accumulate, odd rows) | max err <= 2.4e-8 x sum\|w x\| (tol 2e-5) |
-| `test_quant_matvec_n` | n = 2..16, all types, block-diag, accumulate | vs half-x ref <= 3e-8 (n<8); vs F32 <= 6e-5 |
-| `test_quant_matmul` | tensor-API matmul, 11 cases (all types, odd n, accumulate) | vs half-rounded ref <= 3e-7; vs F32 ref <= 7e-5 |
-| `test_quant_moe` | MoE decode, all 4 type combos, 0/3/6 routed, with/without shared, clamp-heavy case, 4-byte-aligned slot offsets in one arena | h err <= 5e-9, y err <= 1.4e-7 |
-| `test_quant_moe_prefill` | grouped GEMM across all routed/shared types: multi-tile expert; explicit expert sizes 1, 2, 15-17, 31-33, 47-49, 63-65, 100..300 and 600 (> 512) tokens; Zipf(0.8) top-6 of 64; with/without shared, both kernel paths (including explicit `path = 1`) and both shared paths; every case run twice -> bit-identical | vs half-emulating ref <= 1.4e-5; vs F32 ref <= 1.9e-4 |
+| `test_quant_ref` | CPU dequant vs Homebrew libggml `to_float` (dlopen, test-only): 1M random elements per type for all 19 types + real rows pread from the model (IQ1_S gate/down, IQ2_XXS up/down, Q6_K, Q5_K, Q8_0, BF16, F32, IQ4_NL engram table, MXFP4 from dspark) | **bit-exact, all** |
+| `test_quant_matvec` | GPU matvec vs dequant -> double dot, 51 cases = every real shape x type (incl. head 129280 rows, wo_a block-diag, accumulate, odd rows) | max err <= 2.4e-8 x sum\|w x\| (tol 2e-5) |
+| `test_quant_matvec_n` | 31 cases, n = 2..16, all types, block-diag, accumulate | vs half-x ref <= 3e-8 (n<8); vs F32 <= 6e-5 |
+| `test_quant_matmul` | tensor-API matmul, 26 cases (all types, odd n, accumulate) | vs half-rounded ref <= 3e-7; vs F32 ref <= 7e-5 |
+| `test_quant_moe` | MoE decode, 25 cases across all routed/shared combos, 0/3/6 routed, with/without shared, clamp-heavy case, 4-byte-aligned slot offsets in one arena | h err <= 5e-9, y err <= 1.4e-7 |
+| `test_quant_moe_prefill` | grouped GEMM, 27 cases across all routed/shared types: multi-tile expert; explicit expert sizes 1, 2, 15-17, 31-33, 47-49, 63-65, 100..300 and 600 (> 512) tokens; Zipf(0.8) top-6 of 64; with/without shared, both kernel paths (including explicit `path = 1`) and both shared paths; every case run twice -> bit-identical | vs half-emulating ref <= 1.4e-5; vs F32 ref <= 1.9e-4 |
 | `test_model_types` | pure C++ unit tests for `ms::q::*supported`, `ms::arch::{embed,engram_row}_supported`, and fail-fast `ds41::validate_gguf_types()` (including external Engram GGUF and missing/mismatched/unsupported tensors) | all pass |
+| `test_spec_drafter_portability` | pure C++ CPU unit tests for `SpecDrafter` normalized cost-curve scaling across simulated M2–M5 step times (`MACSEEK_SPEC_NORM_CURVE`) and MoE prefill layout fallback selection (`MACSEEK_MOEP_LAYOUT_CHECK` / `MACSEEK_MOEP_PATH`) | all pass (CPU); M2–M5 GPU benchmarks untested |
 
 Errors are normalized: |gpu - ref| / sum_c |w_c x_c| (per output). The half staging of the tensor-API paths
 (activations, weights, MoE H) costs ~3e-5..2e-4 of that scale vs the F32 path; the decode paths (n=1, MoE decode) are
@@ -298,7 +304,7 @@ n>=8 goes to the tile path (~2.5x n=1 for 34 MB matrices at n=8..32). Re-measure
 - MoE prefill (realistic distribution) reaches ~65% of the tensor peak: every token tile re-dequantizes the expert's
   weights (one pass per <= 64 tokens), which is not fully hidden behind the tensor work (gate/up ~20% over its MMA
   time), remainder tiles pad to 16 rows, and each of the 6 per-layer calls pays a gather + Y read/modify/write (~7 ms
-  of 97). The register path relies on the cooperative-tensor layouts dumped on M5 / macOS 27; `q_moe_layout_check` probes
+  of 97). The register path relies on the cooperative-tensor layouts dumped on M5 / macOS 26+; `q_moe_layout_check` probes
   all 12 shapes once at startup and automatically falls back to the threadgroup-tile path (`path = 0`) if the layout differs.
 - MoE prefill scratch includes 67.5 MiB (71 MB) for the shared expert's 3-matrix half weights (`gate|up|down` in `moe_prefill_scratch_bytes`).
 - `encode_matmul` / pre-dequant paths use module-owned scratch buffers guarded by barriers: correct within one command
@@ -324,4 +330,3 @@ n>=8 goes to the tile path (~2.5x n=1 for 34 MB matrices at n=8..32). Re-measure
    or half FMA (`half4` dots) for n = 5..8.
 5. Prefill matmul (`q_mm`, n < 512): use the MoE register-dequant scheme (right-input cooperative tensors, no barriers)
    instead of the uniform dequant -> barrier -> MMA loop.
-6. Persist pipelines in an MTLBinaryArchive (startup currently compiles the whole bundle; ~170 kernel variants).

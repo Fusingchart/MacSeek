@@ -41,7 +41,7 @@ size (1..max_chunk) can be mixed with decode steps; results are the same as one-
 | `out` | [n][64][512] | **output**: attention output after inverse rope (before the fp8 sim + `wo_a`) | all |
 | `c_kv`, `c_gate` | [n][512] | `attn_compressor_kv x`, `attn_compressor_gate x` (gate: ratio 2 only) | kv sources 2, 8, 14, 20 |
 | `c_norm` | [512] | `attn_compressor_norm` | kv sources |
-| `idx_wk` | bf16 [128][512] | `indexer.attn_k` raw GGUF bytes | kv sources |
+| `idx_wk` | bf16 [128][512] | `indexer.attn_k` (`ds41.mm` normalizes non-BF16 `Q8_0`/`F16`/`F32` GGUF tensors to resident `BF16` at model load; verified by `test_idx_k_quant`) | kv sources |
 | `idx_knorm` | [128] | `indexer.k_norm` | kv sources |
 | `idx_q` | [n][32][128] | `indexer.attn_q_b(qr)`, pre-rope | index sources 2,8,14,20,24,28,32,36 |
 | `idx_w` | [n][32] | `indexer.proj(x)`, **unscaled** (the 128^-0.5·32^-0.5 = 1/64 is applied here) | index sources |
@@ -128,6 +128,7 @@ Packed fp8/fp4 storage would be equally exact and 2-4x smaller (see next ideas).
 | `test_attn_200k` | decode at pos 200000 and 262143 (max) for layers {0,2,3,20,21,24} vs CPU ref: top-512 identical, out rel rms ≈ 1.7e-4; ACTQ=0 path 250-prefill + 50 decode vs ref |
 
 | `test_attn_pf_paths` | threshold-filtered merge == full merge == CPU top-k (5 key chunks, -inf holes, survivor overflow, threshold ties); at depth 40K (3 key chunks, candidate union): all prefill fast paths vs all off and each switch alone — top-k lists identical, outputs within 3e-4 rel rms (folded softmax; everything else bit-identical); pipelined block size 16 / 64 / 160 and index query-blocking 0 / 34 / 64 bit-identical; shallow chunk from position 0 (skipped all-invalid tiles) |
+| `test_idx_k_quant` | `ds41::normalize_idx_k_bf16` parity for `BF16`/`F32`/`F16`/`Q8_0` `indexer.attn_k.weight` tensors and Layer 20 (`N = 1536 > 512`) top-512 needle retrieval parity vs reference BF16 |
 
 Fallback paths (`MACSEEK_ATTN_PF_MPP=0`, `MACSEEK_ATTN_DEC_FAST=0`, `MACSEEK_ATTN_PF_UNION=0`) pass the same tests. The register
 epilogues assume a cooperative-tensor layout of `matmul2d` (probed with `bench_attn_coop_probe`); `init` verifies it with
