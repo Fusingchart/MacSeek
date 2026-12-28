@@ -798,6 +798,8 @@ constexpr int kMoeTN = 64;
 int moe_tm() { static const int v = (int)env_int("MACSEEK_MOEP_TM", 64); return v; }
 // MoE prefill kernel family: 0 = threadgroup dequant tiles (q_moe_mm_*), 1 = per-simdgroup register dequant (q_moe_r*)
 int moe_env_path() { static const int v = (int)env_int("MACSEEK_MOEP_PATH", 1); return v; }
+// Startup cooperative-tensor layout probe: 1 = probe once and fall back to path 0 on mismatch (default), 0 = skip probe
+bool moe_layout_check_enabled() { static const bool v = env_int("MACSEEK_MOEP_LAYOUT_CHECK", 1) != 0; return v; }
 struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
@@ -856,8 +858,8 @@ size_t moe_header_bytes(int total, int n, int n_exp) {
   const size_t tiles = (size_t)n_exp + total / 16 + n / 16 + 4;  // token tiles of >= 16
   return align256(24 * (size_t)(n_exp + 1) + 4 * (size_t)(n_exp + 2) + 8 * tiles);
 }
-bool probe_moe_prefill_layout() {
-  static const bool ok = [] {
+int probe_moe_prefill_layout_mismatches() {
+  static const int bad = [] {
     auto& d = Device::get();
     Buffer x = d.alloc(64 * 64 * 2, "quant.chk");
     Buffer z = d.alloc(64 * 64 * 4, "quant.chk");
@@ -871,18 +873,18 @@ bool probe_moe_prefill_layout() {
       e.dispatch_groups(1, 1, 1, 32);
       e.wait();
     }
-    int bad = 0;
-    for (int i = 0; i < 32; i++) bad += ((const int*)r.cpu())[i];
-    if (bad)
+    int mismatches = 0;
+    for (int i = 0; i < 32; i++) mismatches += ((const int*)r.cpu())[i];
+    if (mismatches)
       fprintf(stderr,
               "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
-              bad);
+              mismatches);
     d.release(x);
     d.release(z);
     d.release(r);
-    return bad == 0;
+    return mismatches;
   }();
-  return ok;
+  return bad;
 }
 }  // namespace
 
@@ -896,8 +898,8 @@ size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
 }
 
 bool moe_prefill_layout_ok() {
-  if (moe_env_path() != 1) return false;
-  return probe_moe_prefill_layout();
+  return select_moe_prefill_path(-1, moe_env_path(), moe_layout_check_enabled(),
+                                 probe_moe_prefill_layout_mismatches) == 1;
 }
 
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
@@ -929,8 +931,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   offs[ne] = (uint32_t)total;
   offs[ne + 1] = (uint32_t)(total + n);
   if (a.has_shared) { ptrs[3 * ne] = addr(a.shared.gate); ptrs[3 * ne + 1] = addr(a.shared.up); ptrs[3 * ne + 2] = addr(a.shared.down); }
-  int path = a.path >= 0 ? a.path : moe_env_path();
-  if (path == 1 && !probe_moe_prefill_layout()) path = 0;
+  int path = select_moe_prefill_path(a.path, moe_env_path(), moe_layout_check_enabled(),
+                                     probe_moe_prefill_layout_mismatches);
   // routed tile classes; kernels for gate/up use a.t_gate_up's shapes, down a.t_down's
   MoeRKern kg[kMoeTileCls], kd[kMoeTileCls];
   int cls_tm[kMoeTileCls];  // token-tile size per class (0 = off)
