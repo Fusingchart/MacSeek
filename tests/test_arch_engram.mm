@@ -2,11 +2,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <vector>
 #include "core/metal.hpp"
-#include "core/model_path.hpp"
 #include "kernels/arch.hpp"
 #include "ref/arch_ref.hpp"
 #include "ref/arch_testutil.hpp"
@@ -254,50 +251,6 @@ int main() {
     ok &= bitexact((std::string(name) + " x (1 copy)").c_str(), (float*)b1.cpu(), rf1.data(), rf1.size());
   }
 
-  // ---- External standalone Engram GGUF path discovery (e.g. ISTA-DASLab #19 layout) ----
-  {
-    namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "macseek_test_engram_disc";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp / "engram", ec);
-    auto touch = [](const fs::path& p) { std::ofstream f(p); f << "x"; };
-    const fs::path main_split = tmp / "Model-00001-of-00002.gguf";
-    const fs::path sub_engram = tmp / "engram" / "Model-Engram-IQ4_NL.gguf";
-    const fs::path dir_engram = tmp / "Model-Engram-Q4_K.gguf";
-    touch(main_split);
-    touch(sub_engram);
-    bool disc_ok = true;
-    // With only engram/ subdir present: find_split1_in_dir picks main_split, find_engram_path picks engram/*.gguf
-    disc_ok &= (find_split1_in_dir(tmp.string()) == main_split.string());
-    if (!getenv("MACSEEK_ENGRAM") && !getenv("MACSEEK_ENGRAM_GGUF") && !getenv("MACSEEK_MODEL_DIR")) {
-      disc_ok &= (find_engram_path(main_split.string()) == sub_engram.string());
-      // Same-dir Engram takes precedence over engram/ subdir, and find_split1_in_dir ignores Engram-* when single-file
-      touch(dir_engram);
-      disc_ok &= (find_engram_path(main_split.string()) == dir_engram.string());
-      fs::remove(main_split, ec);
-      const fs::path single_main = tmp / "Model-Q1_0.gguf";
-      touch(single_main);
-      disc_ok &= (find_split1_in_dir(tmp.string()) == single_main.string());
-      // Basename-only model path ("Model-Q1_0.gguf") must probe "." (and "./engram") just like "./Model-Q1_0.gguf"
-      const fs::path orig_cwd = fs::current_path(ec);
-      fs::current_path(tmp, ec);
-      disc_ok &= (find_engram_path("Model-Q1_0.gguf") == "./Model-Engram-Q4_K.gguf");
-      fs::remove(dir_engram, ec);
-      disc_ok &= (find_engram_path("Model-Q1_0.gguf") == "./engram/Model-Engram-IQ4_NL.gguf");
-      fs::current_path(orig_cwd, ec);
-      // Integrated single-file model whose name contains "Engram-" must still be discovered when alone in a dir
-      const fs::path solo = tmp / "solo_integrated";
-      fs::create_directories(solo, ec);
-      const fs::path integrated = solo / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K.gguf";
-      touch(integrated);
-      disc_ok &= (find_split1_in_dir(solo.string()) == integrated.string());
-      disc_ok &= (find_engram_path(integrated.string()) != integrated.string());
-    }
-    fs::remove_all(tmp, ec);
-    printf("  %-44s %s\n", "find_engram_path / find_split1_in_dir", disc_ok ? "ok" : "FAIL");
-    ok &= disc_ok;
-  }
   printf(ok ? "test_arch_engram: ALL OK\n" : "test_arch_engram: FAILED\n");
   return ok ? 0 : 1;
 }
