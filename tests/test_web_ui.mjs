@@ -135,6 +135,12 @@ class MockElement extends MockNode {
   getAttribute(k) {
     return this.attributes.get(k) ?? null;
   }
+  removeAttribute(k) {
+    this.attributes.delete(k);
+    if (k === "id") this.id = "";
+    if (k === "class") this.className = "";
+    if (k.startsWith("data-")) delete this.dataset[k.slice(5)];
+  }
   get innerHTML() {
     if (this._rawInnerHTML !== null && this.childNodes.length === 0) {
       return this._rawInnerHTML;
@@ -216,7 +222,7 @@ function createHarness(initialMsgs = []) {
     "log", "fields", "f-stop", "system", "resetdefaults", "greedy",
     "togglesettings", "main", "composer", "input", "send", "hint-left",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "api-base", "api-curl",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -282,7 +288,8 @@ function createHarness(initialMsgs = []) {
     },
     setInterval: () => 1,
     clearInterval: () => {},
-    setTimeout: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
     performance,
     AbortController,
     TextDecoder,
@@ -493,7 +500,7 @@ test("prefill progress updates label and bar in place and clears on first token"
   assert.equal(activeNode.querySelector(".slot-progress").innerHTML, "");
 });
 
-test("transcript actions (copy, del, edit, #newchat, Ctrl+K) keep data-i and .who .n aligned", async () => {
+test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
   const h = createHarness([
     { role: "user", content: "First" },
     { role: "assistant", content: "Second" },
@@ -525,8 +532,11 @@ test("transcript actions (copy, del, edit, #newchat, Ctrl+K) keep data-i and .wh
   assert.equal(h.log.children.length, 1);
   assert.equal(h.log.children[0].dataset.i, "0");
 
-  // Ctrl+K -> triggers #newchat and renders .empty
-  h.document.dispatchEvent({ type: "keydown", ctrlKey: true, key: "k", preventDefault() {} });
+  // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
+  h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
+  assert.equal(h.byId.get("newchat").dataset.confirm, "true");
+  assert.equal(h.api.getMsgs().length, 1);
+  h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
   assert.equal(h.api.getMsgs().length, 0);
   assert.ok(h.log.innerHTML.includes('class="empty"'));
 });
