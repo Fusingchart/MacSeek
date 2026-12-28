@@ -1,5 +1,5 @@
-// Pure-CPU tests for model, Engram, and vision mmproj path discovery (src/core/model_path.hpp,
-// src/model/vision.mm, and tools/model_path.py). No Metal / GPU device or real model files required.
+// Pure-CPU tests for model, Engram, and vision mmproj path discovery (src/core/model_path.hpp
+// and tools/model_path.py). No Metal / GPU device, Objective-C++, or real model files required.
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "core/model_path.hpp"
-#include "model/vision.hpp"
 
 namespace fs = std::filesystem;
 
@@ -300,48 +299,57 @@ bool test_find_engram_path(const EnvCwdGuard& guard, const fs::path& root) {
   unset_env_var("MACSEEK_ENGRAM");
   unset_env_var("MACSEEK_ENGRAM_GGUF");
 
-  // 2) Fallback to MACSEEK_MODEL_DIR when model_path dir & parent have no Engram
+  // 2) Fallback to MACSEEK_MODEL_DIR when model_path dir has no Engram
   ok &= check_eq("fallback to MACSEEK_MODEL_DIR", ms::find_engram_path(main_model.string()), mdir_engram.string());
 
-  // 3) Parent engram/ and parent dir beat MACSEEK_MODEL_DIR
+  // 3) Explicit MACSEEK_MODEL_DIR beats parent dir and parent/engram (unrelated sibling cannot override)
   touch(parent_nested);
-  ok &= check_eq("parent/engram beats MACSEEK_MODEL_DIR", ms::find_engram_path(main_model.string()),
-                 parent_nested.string());
   touch(parent_same);
-  ok &= check_eq("parent dir beats parent/engram", ms::find_engram_path(main_model.string()), parent_same.string());
+  ok &= check_eq("MACSEEK_MODEL_DIR beats parent", ms::find_engram_path(main_model.string()), mdir_engram.string());
 
-  // 4) model_path's engram/ and same dir beat parent and MACSEEK_MODEL_DIR
+  // 4) Without MACSEEK_MODEL_DIR, parent dir beats parent/engram
+  unset_env_var("MACSEEK_MODEL_DIR");
+  ok &= check_eq("parent dir beats parent/engram", ms::find_engram_path(main_model.string()), parent_same.string());
+  std::error_code ec;
+  fs::remove(parent_same, ec);
+  ok &= check_eq("parent/engram fallback", ms::find_engram_path(main_model.string()), parent_nested.string());
+  touch(parent_same);
+
+  // 5) model_path's engram/ and same dir beat MACSEEK_MODEL_DIR and parent
+  set_env_var("MACSEEK_MODEL_DIR", mdir.string());
   touch(sub_nested);
-  ok &= check_eq("dir/engram beats parent", ms::find_engram_path(main_model.string()), sub_nested.string());
+  ok &= check_eq("dir/engram beats MACSEEK_MODEL_DIR", ms::find_engram_path(main_model.string()), sub_nested.string());
   touch(sub_same);
   ok &= check_eq("same dir beats dir/engram", ms::find_engram_path(main_model.string()), sub_same.string());
 
-  // 5) Basename-only model_path probes "." -> "./engram" -> ".." -> "../engram"
-  std::error_code ec;
+  // 6) Basename-only model_path probes "." -> "./engram" -> MACSEEK_MODEL_DIR -> ".." -> "../engram"
   fs::current_path(sub, ec);
   ok &= check_eq("basename probes .", ms::find_engram_path("Model-Q1_0.gguf"), "./Model-Engram-Same.gguf");
   fs::remove(sub_same, ec);
   ok &= check_eq("basename probes ./engram", ms::find_engram_path("Model-Q1_0.gguf"), "./engram/Model-Engram-Nested.gguf");
   fs::remove(sub_nested, ec);
+  ok &= check_eq("basename probes MACSEEK_MODEL_DIR before ..", ms::find_engram_path("Model-Q1_0.gguf"),
+                 mdir_engram.string());
+  unset_env_var("MACSEEK_MODEL_DIR");
   ok &= check_eq("basename probes ..", ms::find_engram_path("Model-Q1_0.gguf"), "../Model-Engram-Parent.gguf");
   fs::remove(parent_same, ec);
   ok &= check_eq("basename probes ../engram", ms::find_engram_path("Model-Q1_0.gguf"),
                  "../engram/Model-Engram-ParentNested.gguf");
 
-  // 6) Relative single-component dir ("sub/Model-Q1_0.gguf") probes "sub" then "."
+  // 7) Relative single-component dir ("sub/Model-Q1_0.gguf") probes "sub" then "."
   fs::current_path(parent, ec);
   ok &= check_eq("relative subdir probes parent '.'", ms::find_engram_path("sub/Model-Q1_0.gguf"),
                  "./engram/Model-Engram-ParentNested.gguf");
   fs::current_path(guard.saved_cwd, ec);
 
-  // 7) Self-exclusion for standalone integrated *Engram*.gguf model
+  // 8) Self-exclusion for standalone integrated *Engram*.gguf model
   unset_env_var("MACSEEK_MODEL_DIR");
   const fs::path solo = root / "solo_integrated";
   const fs::path integrated = solo / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K.gguf";
   touch(integrated);
   ok &= check_eq("self-exclusion returns empty", ms::find_engram_path(integrated.string()), "");
 
-  // 8) Root-level model_path ("/Model.gguf") does not crash or emit "//", falls back to MACSEEK_MODEL_DIR
+  // 9) Root-level model_path ("/Model.gguf") does not crash or emit "//", falls back to MACSEEK_MODEL_DIR
   set_env_var("MACSEEK_MODEL_DIR", mdir.string());
   const std::string root_res = ms::find_engram_path("/Model.gguf");
   ok &= check_true("root path no double slash", root_res.rfind("//", 0) != 0);
@@ -368,43 +376,43 @@ bool test_find_mmproj_path(const EnvCwdGuard& guard, const fs::path& root) {
 
   // 1) Fallback to MACSEEK_MODEL_DIR when model_path's dir has no mmproj
   set_env_var("MACSEEK_MODEL_DIR", mdir.string());
-  ok &= check_eq("fallback to MACSEEK_MODEL_DIR", ms::ds41::find_mmproj_path(model_file.string()),
+  ok &= check_eq("fallback to MACSEEK_MODEL_DIR", ms::find_mmproj_path(model_file.string()),
                  mdir_mmproj.string());
 
   // 2) model_path's own dir takes precedence over MACSEEK_MODEL_DIR
   touch(local_mmproj);
-  ok &= check_eq("model_path dir beats MACSEEK_MODEL_DIR", ms::ds41::find_mmproj_path(model_file.string()),
+  ok &= check_eq("model_path dir beats MACSEEK_MODEL_DIR", ms::find_mmproj_path(model_file.string()),
                  local_mmproj.string());
 
   // 3) Basename-only model_path probes "." before MACSEEK_MODEL_DIR
   std::error_code ec;
   fs::current_path(model_dir, ec);
-  ok &= check_eq("basename probes . before MACSEEK_MODEL_DIR", ms::ds41::find_mmproj_path("Model-Q1_0.gguf"),
+  ok &= check_eq("basename probes . before MACSEEK_MODEL_DIR", ms::find_mmproj_path("Model-Q1_0.gguf"),
                  "./mmproj-BF16.gguf");
   fs::current_path(guard.saved_cwd, ec);
 
   // 4) Root-level model_path ("/Model.gguf") probes "/" safely without "//" and falls back to MACSEEK_MODEL_DIR
-  const std::string root_res = ms::ds41::find_mmproj_path("/Model.gguf");
+  const std::string root_res = ms::find_mmproj_path("/Model.gguf");
   ok &= check_true("root path no double slash", root_res.rfind("//", 0) != 0);
   ok &= check_eq("root path fallback to MACSEEK_MODEL_DIR", root_res, mdir_mmproj.string());
 
   // 5) Empty model_path falls back to MACSEEK_MODEL_DIR
-  ok &= check_eq("empty model_path uses MACSEEK_MODEL_DIR", ms::ds41::find_mmproj_path(""), mdir_mmproj.string());
+  ok &= check_eq("empty model_path uses MACSEEK_MODEL_DIR", ms::find_mmproj_path(""), mdir_mmproj.string());
 
   // 6) MACSEEK_MMPROJ disable tokens override everything
   for (const char* tok : {"none", "0", "off", "false", "NONE", "Off", "FALSE"}) {
     set_env_var("MACSEEK_MMPROJ", tok);
-    ok &= check_eq(tok, ms::ds41::find_mmproj_path(model_file.string()), "");
+    ok &= check_eq(tok, ms::find_mmproj_path(model_file.string()), "");
   }
 
   // 7) MACSEEK_MMPROJ explicit path (existing vs missing)
   set_env_var("MACSEEK_MMPROJ", override_mmproj.string());
-  ok &= check_eq("MACSEEK_MMPROJ existing override", ms::ds41::find_mmproj_path(model_file.string()),
+  ok &= check_eq("MACSEEK_MMPROJ existing override", ms::find_mmproj_path(model_file.string()),
                  override_mmproj.string());
   set_env_var("MACSEEK_MMPROJ", (root / "nonexistent-mmproj.gguf").string());
-  ok &= check_eq("MACSEEK_MMPROJ missing returns empty", ms::ds41::find_mmproj_path(model_file.string()), "");
+  ok &= check_eq("MACSEEK_MMPROJ missing returns empty", ms::find_mmproj_path(model_file.string()), "");
 
-  printf("  %-44s %s\n", "ds41::find_mmproj_path", ok ? "ok" : "FAIL");
+  printf("  %-44s %s\n", "find_mmproj_path", ok ? "ok" : "FAIL");
   return ok;
 }
 

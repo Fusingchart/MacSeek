@@ -138,7 +138,7 @@ inline std::string find_engram_in_dir(const std::string& dir, const std::string&
 }
 
 // Discover an external standalone Engram GGUF (e.g. ISTA-DASLab DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf)
-// next to `model_path` or in an adjacent `engram/` folder.
+// next to `model_path`, in `MACSEEK_MODEL_DIR`, or in `model_path`'s parent directory.
 inline std::string find_engram_path(const std::string& model_path) {
   if (const char* e = getenv("MACSEEK_ENGRAM"); e && *e) return e;
   if (const char* e = getenv("MACSEEK_ENGRAM_GGUF"); e && *e) return e;
@@ -150,9 +150,15 @@ inline std::string find_engram_path(const std::string& model_path) {
     if (std::string p = find_engram_in_dir(sub, model_base); !p.empty()) return p;
     return "";
   };
+  std::string dir;
   if (!model_path.empty()) {
-    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+    dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
     if (std::string p = probe(dir); !p.empty()) return p;
+  }
+  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
+    if (std::string p = probe(e); !p.empty()) return p;
+  }
+  if (!dir.empty()) {
     if (dir == ".") {
       if (std::string p = probe(".."); !p.empty()) return p;
     } else if (dir != "/") {
@@ -165,8 +171,45 @@ inline std::string find_engram_path(const std::string& model_path) {
       }
     }
   }
+  return "";
+}
+
+inline std::string find_mmproj_in_dir(const std::string& dir) {
+  if (dir.empty()) return "";
+  DIR* d = opendir(dir.c_str());
+  if (!d) return "";
+  std::vector<std::string> cands;
+  while (dirent* ent = readdir(d)) {
+    std::string n = ent->d_name;
+    std::string nl = n;
+    for (char& c : nl) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (nl.size() > 5 && nl.substr(nl.size() - 5) == ".gguf" && nl.find("mmproj") != std::string::npos) {
+      cands.push_back(n);
+    }
+  }
+  closedir(d);
+  std::sort(cands.begin(), cands.end());
+  if (cands.empty()) return "";
+  return (dir.back() == '/' ? dir : dir + "/") + cands[0];
+}
+
+// Discover mmproj*.gguf alongside `model_path` (or from $MACSEEK_MMPROJ; "none"/"0"/"off"/"false" disables).
+inline std::string find_mmproj_path(const std::string& model_path) {
+  if (const char* e = getenv("MACSEEK_MMPROJ"); e && *e) {
+    std::string env = e;
+    std::string low = env;
+    for (char& c : low) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (low == "none" || low == "0" || low == "off" || low == "false") return "";
+    struct stat st;
+    return stat(env.c_str(), &st) == 0 ? env : "";
+  }
+  if (!model_path.empty()) {
+    size_t sl = model_path.rfind('/');
+    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+    if (std::string p = find_mmproj_in_dir(dir); !p.empty()) return p;
+  }
   if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
-    if (std::string p = probe(e); !p.empty()) return p;
+    if (std::string p = find_mmproj_in_dir(e); !p.empty()) return p;
   }
   return "";
 }
