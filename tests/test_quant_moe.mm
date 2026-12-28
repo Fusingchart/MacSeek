@@ -29,6 +29,12 @@ int main() {
       {QType::IQ2_XXS, QType::IQ1_M, QType::Q5_K, 6, true, 1.f},
       {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K, 6, true, 1.f},
       {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K, 6, true, 1.f},
+      {QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0, 6, true, 1.f},
+      {QType::IQ2_S, QType::IQ2_S, QType::Q5_K, 6, true, 1.f},
+      {QType::IQ3_XXS, QType::IQ3_XXS, QType::Q8_0, 6, true, 1.f},
+      {QType::IQ3_S, QType::IQ3_S, QType::Q8_0, 6, true, 1.f},
+      {QType::Q1_0, QType::Q1_0, QType::Q5_K, 6, true, 1.f},
+      {QType::MXFP4, QType::MXFP4, QType::BF16, 6, true, 1.f},
       {QType::Q2_K, QType::Q2_K, QType::Q5_K, 6, true, 1.f},
       {QType::Q3_K, QType::Q3_K, QType::Q5_K, 6, true, 1.f},
       {QType::Q2_K, QType::Q3_K, QType::Q5_K, 6, true, 1.f},
@@ -175,8 +181,9 @@ int main() {
       dev.release(scr1); dev.release(scrn); dev.release(dummy);
     }
     // Routed MoE verify (with shared expert ids across tokens!)
-    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS, mq::QType::Q2_K, mq::QType::Q3_K, mq::QType::Q4_K, mq::QType::MXFP4}) {
-      const int NU = 8;
+    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS, mq::QType::IQ2_S, mq::QType::IQ3_XXS, mq::QType::IQ3_S,
+                         mq::QType::Q1_0, mq::QType::Q2_K, mq::QType::Q3_K, mq::QType::Q4_K, mq::QType::MXFP4}) {
+      const int NU = 9;
       std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
       size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
       ms::Buffer arena = dev.alloc((size_t)NU * (gsz * 2 + dsz) + 65536);
