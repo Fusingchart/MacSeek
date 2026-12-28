@@ -24,7 +24,7 @@ struct ModelOptions {
   std::string model_path;      // any split; "" = Gguf::default_model_path()
   std::string mmproj_path;     // optional vision projector GGUF; "" = auto-discover mmproj*.gguf next to model_path
   std::string engram_path;     // optional standalone Engram GGUF; "" = auto-discover *Engram*.gguf if absent from model
-  double arena_gb = 0;         // expert arena; 0 = auto (memguard, <= 40 GiB). env MACSEEK_ARENA_GB
+  double arena_gb = 0;         // expert arena; 0 = auto (device-aware memguard + Metal working set). env MACSEEK_ARENA_GB
   int max_chunk = 4096;        // prefill chunk (<= attn max_chunk)
   int max_logits_rows = 1024;  // rows of full logits a prefill call may return
   bool actq_out = false;       // fp8 sim of the attention output before wo_a (reference act_quant). env MACSEEK_ACTQ_OUT
