@@ -41,7 +41,7 @@ ModelOptions ModelOptions::from_env() {
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
   o.moe_group = (int)env_int("MACSEEK_MOE_GROUP", 64);
-  o.verbose = env_int("MACSEEK_VERBOSE", 1) != 0;
+  o.verbose = env_bool("MACSEEK_VERBOSE", true);
   return o;
 }
 
@@ -702,6 +702,7 @@ void Model::reset() {
   attn::reset(p_->ast);
   hasher_->reset();
   pos_ = 0;
+  kv_epoch_++;
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
@@ -1134,19 +1135,25 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // instead of 2-5x via linear()->encode_matmul's shared mm_scratch + barriers.
       const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
       q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier();
-      q::encode_matmul_h(E, L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa, n);
-      q::encode_matmul_h(E, L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv, n);
+      q::MatmulHItem grp_a[5];
+      int na = 0;
+      grp_a[na++] = {L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa};
+      grp_a[na++] = {L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv};
       if (kvsrc) {
-        q::encode_matmul_h(E, L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv, n);
-        if (L.c_gate) q::encode_matmul_h(E, L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate, n);
+        grp_a[na++] = {L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv};
+        if (L.c_gate) grp_a[na++] = {L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate};
       }
-      if (idxsrc) q::encode_matmul_h(E, L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw, n);
+      if (idxsrc) grp_a[na++] = {L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw};
+      q::encode_matmul_h_batch(E, grp_a, na, n);
       E.barrier();
       arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
       const Buffer qrn16 = P.aout.sub(0, (size_t)n * 1280 * 2);
       q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
-      q::encode_matmul_h(E, L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q, n);
-      if (idxsrc) q::encode_matmul_h(E, L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq, n);
+      q::MatmulHItem grp_b[2];
+      int nb = 0;
+      grp_b[nb++] = {L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q};
+      if (idxsrc) grp_b[nb++] = {L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq};
+      q::encode_matmul_h_batch(E, grp_b, nb, n);
       E.barrier();
     } else {
       linear(E, L.q_a, P.x, P.qa, n);
@@ -1176,10 +1183,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     } else {
       q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
+      q::MatmulHItem grp_c[8];
       for (int g = 0; g < 8; g++)
-        q::encode_matmul_h(E, L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
-                           P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
-                           P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), n, false, 32768);
+        grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
+                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), false, 32768};
+      q::encode_matmul_h_batch(E, grp_c, 8, n);
       E.barrier();
       uint32_t a4[4] = {(uint32_t)n, 8, 1024 / 4, 0};
       e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, oa_use); e->set_bytes(2, a4, sizeof a4);
@@ -2954,7 +2963,6 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
   };
 
   if (before_mutate) before_mutate();
-  attn::reset(ast);
 
   Fnv1a64 cksum;
   cksum.update(hs_buf, sizeof(hs_buf));
@@ -2975,6 +2983,7 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
     return fail_mid_load();
   }
 
+  attn::reset_tail(ast, loaded_pos);
   hs = loaded_hs;
   pos = loaded_pos;
   return true;
@@ -3018,10 +3027,10 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
   }
 
   if (before_mutate) before_mutate();
-  attn::reset(ast);
   for (size_t i = 0; i < spans.size(); i++) {
     if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
   }
+  attn::reset_tail(ast, st.pos);
   hs = loaded_hs;
   pos = st.pos;
   return true;
@@ -3036,7 +3045,10 @@ bool Model::load_state(const std::string& path) {
   int new_pos = pos_;
   if (!load_state_file(
           path, cfg_, p_->ast, hs, new_pos,
-          [&]() { p_->pre.clear(); },
+          [&]() {
+            p_->pre.clear();
+            kv_epoch_++;
+          },
           [&]() { reset(); })) {
     return false;
   }
@@ -3052,11 +3064,107 @@ std::shared_ptr<MemState> Model::snapshot() const {
 bool Model::restore(const MemState& st) {
   EngramHasher::State hs = hasher_->state();
   int new_pos = pos_;
-  if (!restore_state(st, p_->ast, hs, new_pos, [&]() { p_->pre.clear(); })) {
+  if (!restore_state(st, p_->ast, hs, new_pos, [&]() {
+        p_->pre.clear();
+        kv_epoch_++;
+      })) {
     return false;
   }
   hasher_->set_state(hs);
   pos_ = new_pos;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> checkpoint_state(const attn::State& ast, const EngramHasher::State& hs, int pos,
+                                                     uint64_t kv_epoch) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+
+  auto ckpt = std::make_shared<RollbackCheckpoint>();
+  ckpt->pos = pos;
+  ckpt->epoch = kv_epoch;
+  ckpt->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return nullptr;
+    win_bytes += ast.win[L].size;
+  }
+  ckpt->win.resize(win_bytes);
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0) memcpy(ckpt->win.data() + off, ast.win[L].cpu(), ast.win[L].size);
+    off += ast.win[L].size;
+  }
+
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return nullptr;
+    cst_bytes += ast.cst[i].size;
+  }
+  ckpt->cst.resize(cst_bytes);
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0) memcpy(ckpt->cst.data() + off, ast.cst[i].cpu(), ast.cst[i].size);
+    off += ast.cst[i].size;
+  }
+  return ckpt;
+}
+
+bool rollback_state(RollbackCheckpoint& ckpt, attn::State& ast, EngramHasher::State& hs, int& pos, uint64_t& kv_epoch,
+                    const std::function<void()>& before_mutate) {
+  if (ckpt.epoch != kv_epoch) return false;
+  if (ckpt.pos < 0 || ckpt.pos > ast.opt.max_pos || pos < ckpt.pos) return false;
+  if (ckpt.hasher.size() != sizeof(EngramHasher::State)) return false;
+
+  EngramHasher::State loaded_hs;
+  memcpy(&loaded_hs, ckpt.hasher.data(), sizeof loaded_hs);
+  if (loaded_hs.pos != (int64_t)ckpt.pos) return false;
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return false;
+    win_bytes += ast.win[L].size;
+  }
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return false;
+    cst_bytes += ast.cst[i].size;
+  }
+  if (ckpt.win.size() != win_bytes || ckpt.cst.size() != cst_bytes) return false;
+
+  if (before_mutate) before_mutate();
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0) memcpy(ast.win[L].cpu(), ckpt.win.data() + off, ast.win[L].size);
+    off += ast.win[L].size;
+  }
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0) memcpy(ast.cst[i].cpu(), ckpt.cst.data() + off, ast.cst[i].size);
+    off += ast.cst[i].size;
+  }
+  attn::reset_tail(ast, ckpt.pos);
+  hs = loaded_hs;
+  pos = ckpt.pos;
+  kv_epoch++;
+  ckpt.epoch = kv_epoch;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> Model::checkpoint() const {
+  return checkpoint_state(p_->ast, hasher_->state(), pos_, kv_epoch_);
+}
+
+bool Model::rollback(RollbackCheckpoint& ckpt) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  uint64_t new_epoch = kv_epoch_;
+  if (!rollback_state(ckpt, p_->ast, hs, new_pos, new_epoch, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
+  hasher_->set_state(hs);
+  pos_ = new_pos;
+  kv_epoch_ = new_epoch;
   return true;
 }
 

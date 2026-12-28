@@ -47,7 +47,7 @@ class Value {
 
   bool as_bool(bool d = false) const { return t_ == Type::Bool ? b_ : d; }
   double as_double(double d = 0) const { return t_ == Type::Number ? n_ : d; }
-  long long as_int(long long d = 0) const { return t_ == Type::Number ? (long long)n_ : d; }
+  long long as_int(long long d = 0) const;
   const std::string& str() const { return s_; }  // string value (empty if not a string)
   std::string as_string(const std::string& d = "") const { return t_ == Type::String ? s_ : d; }
   const std::string& num_text() const { return s_; }
@@ -57,7 +57,7 @@ class Value {
   Array& arr() { return a_; }
   size_t size() const { return t_ == Type::Array ? a_.size() : t_ == Type::Object ? o_.size() : 0; }
   const Value& operator[](size_t i) const { return a_[i]; }
-  void push_back(Value v) { if (t_ == Type::Null) t_ = Type::Array; a_.push_back(std::move(v)); }
+  void push_back(Value v) { if (t_ == Type::Null) t_ = Type::Array; if (t_ == Type::Array) a_.push_back(std::move(v)); }
 
   // objects
   const Object& obj() const { return o_; }
@@ -78,14 +78,22 @@ class Value {
   Type t_ = Type::Null;
   bool b_ = false;
   bool is_int_ = false;
+  bool has_i64_ = false;
+  int64_t i_ = 0;
   double n_ = 0;
   std::string s_;  // string value, or number text
   Array a_;
   Object o_;
 };
 
+struct ParseOptions {
+  bool allow_non_finite = false;  // allow NaN / Infinity / -Infinity (non-RFC 8259)
+  int max_depth = 128;
+  size_t max_nodes = 1000000;
+};
+
 // Parse JSON text. On error returns false and sets *err (with byte offset).
-bool parse(std::string_view text, Value& out, std::string* err = nullptr);
+bool parse(std::string_view text, Value& out, std::string* err = nullptr, const ParseOptions& opt = {});
 Value parse_or_null(std::string_view text);
 
 // Python repr() of a float, e.g. 1.0, 0.1, 1e-05, 1e+16, inf.

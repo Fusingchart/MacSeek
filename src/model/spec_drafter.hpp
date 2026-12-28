@@ -37,6 +37,7 @@ class SpecDrafter {
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
     int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
+    bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
   };
 
   enum class SyncMode { Incremental, RolledBack, FullReset };
@@ -64,7 +65,10 @@ class SpecDrafter {
     cursor_stale_ = 0;
     last_prop_pos_ = -1;
     c2_cand_ = -1;
-    for (int i = 0; i < 8; i++) last_tier_of_[i] = 0;
+    for (int i = 0; i < 8; i++) {
+      last_tier_of_[i] = 0;
+      last_raw_p_[i] = 0.0f;
+    }
   }
 
   void clear_checkpoint() {
@@ -346,6 +350,7 @@ class SpecDrafter {
     tier_used = 0;
     last_prop_pos_ = -1;
     c2_cand_ = -1;
+    for (int i = 0; i < 8; i++) last_raw_p_[i] = 0.0f;
     const int N = (int)hist_.size();
     if (N < 2) return 1;
     const bool has_cur = (hist_.back() == cur_tok);
@@ -354,9 +359,11 @@ class SpecDrafter {
 
     int32_t cand[8];
     float cp[8];
+    float raw_p[8];
     int tier_of[8] = {};
     cand[0] = cur_tok;
     cp[0] = 1.0f;
+    raw_p[0] = 1.0f;
     int max_len = 1;
 
     // 1) Occurrence-chained exact token suffix match on the last 3..16 tokens!
@@ -423,13 +430,16 @@ class SpecDrafter {
     if (best_pos >= 0 && best_L >= o_.min_suffix && best_p1 >= 0.44f) {
       const int t1 = (best_L >= 4) ? 1 : 2;
       const float cal = cal_factor(t1);
+      float r_step = best_p1;
       float p_step = std::clamp(best_p1 * cal, 0.05f, 0.98f);
       const float decay = best_L >= 6 ? 0.99f : best_L >= 5 ? 0.94f : best_L >= 4 ? 0.88f : 0.76f;
       const int cap_k = (best_L == 3) ? std::min(o_.max_k, 4) : o_.max_k;
       for (int k = 1; k < cap_k && best_pos + (k - 1) < N; k++) {
         cand[k] = hist_[best_pos + (k - 1)];
+        raw_p[k] = r_step;
         cp[k] = p_step;
         max_len = k + 1;
+        r_step *= decay;
         p_step *= decay;
       }
       tier_used = t1;
@@ -447,13 +457,16 @@ class SpecDrafter {
       }
       if (rpos >= 0 && rpos < N) {
         const float cal = cal_factor(5);
+        float r_step = 0.74f;
         float p_step = std::clamp(0.74f * cal, 0.08f, 0.92f);
         const float decay = 0.86f;
         const int cap_k = std::min(o_.max_k, 5);
         for (int k = 1; k < cap_k && rpos + (k - 1) < N; k++) {
           cand[k] = hist_[rpos + (k - 1)];
+          raw_p[k] = r_step;
           cp[k] = p_step;
           max_len = k + 1;
+          r_step *= decay;
           p_step *= decay;
         }
         tier_used = 5;
@@ -529,13 +542,16 @@ class SpecDrafter {
         if (start_k > 0) {
           const float cal = cal_factor(6);
           const float b_prior = best_bL >= 20 ? 0.86f : best_bL >= 16 ? 0.78f : 0.66f;
+          float r_step = b_prior;
           float p_step = std::clamp(b_prior * cal, 0.08f, 0.92f);
           const float decay = best_bL >= 18 ? 0.90f : 0.80f;
           const int cap_k = std::min(o_.max_k, 4);
           for (int k = 1; k < cap_k && start_k + (k - 1) < (int)toks_enc.size(); k++) {
             cand[k] = toks_enc[start_k + (k - 1)];
+            raw_p[k] = r_step;
             cp[k] = p_step;
             max_len = k + 1;
+            r_step *= decay;
             p_step *= decay;
           }
           if (max_len > 1) tier_used = 6;
@@ -556,6 +572,7 @@ class SpecDrafter {
       }
       if (ind_tok >= 0) {
         cand[1] = ind_tok;
+        raw_p[1] = p_ind;
         cp[1] = std::clamp(p_ind * cal_factor(8), 0.08f, 0.90f);
         tier_of[1] = 8;
         max_len = 2;
@@ -651,6 +668,7 @@ class SpecDrafter {
         if (tr == 0) break;
         const float p_cal = std::clamp(p_raw * cal_factor(tr), 0.02f, 0.94f);
         cand[max_len] = nxt;
+        raw_p[max_len] = p_raw;
         cp[max_len] = p_cal;
         tier_of[max_len] = tr;
         if (tier_used == 0) tier_used = tr;
@@ -686,6 +704,7 @@ class SpecDrafter {
       out_toks[i] = cand[i];
       if (out_p) out_p[i] = cp[i];
       last_tier_of_[i] = tier_of[i];
+      last_raw_p_[i] = raw_p[i];
     }
     return best_k;
   }
@@ -736,7 +755,9 @@ class SpecDrafter {
       tier_props_[tr]++;
       if (j <= hits) tier_hits_[tr]++;
       if (j <= reached) {
-        const float pj = pred_p ? pred_p[j] : 0.45f;
+        const float pj = (o_.raw_prob_cal && last_raw_p_[j] > 0.0f)
+                             ? last_raw_p_[j]
+                             : (pred_p ? pred_p[j] : 0.45f);
         tier_pred_sum_[tr] = 0.92f * tier_pred_sum_[tr] + pj;
         tier_hit_sum_[tr] = 0.92f * tier_hit_sum_[tr] + (j <= hits ? 1.0f : 0.0f);
       }
@@ -944,6 +965,7 @@ class SpecDrafter {
   int32_t last_indent_tok_ = -1;
   int32_t last_open_indent_tok_ = -1;
   mutable int last_tier_of_[8] = {};
+  mutable float last_raw_p_[8] = {};
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
