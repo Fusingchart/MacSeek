@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace ms {
@@ -39,8 +41,11 @@ struct EngramFetcher::State {
 
 EngramFetcher::EngramFetcher(const Gguf& g, const EngramOptions& o) : o_(o) {
   const TensorInfo& t = g.at("per_layer_token_embd.weight");
+  uint64_t rb = t.row_bytes();
+  if (rb == 0 || rb > std::numeric_limits<uint32_t>::max())
+    throw std::runtime_error("engram: invalid row_bytes");
   fd_ = o.nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-  base_ = t.offset; row_bytes_ = (uint32_t)t.row_bytes(); n_rows_ = (uint64_t)t.ne[1]; type_ = t.type;
+  base_ = t.offset; row_bytes_ = (uint32_t)rb; n_rows_ = (uint64_t)t.ne[1]; type_ = t.type;
   init();
 }
 
@@ -48,6 +53,7 @@ EngramFetcher::EngramFetcher(int fd, uint64_t base, uint32_t rb, uint64_t nr, co
     : fd_(fd), base_(base), n_rows_(nr), row_bytes_(rb), o_(o) { init(); }
 
 void EngramFetcher::init() {
+  if (row_bytes_ == 0) throw std::runtime_error("engram: row_bytes must be > 0");
   pool_ = std::make_unique<IoPool>(o_.threads, std::max<uint32_t>(o_.max_merge, 32768) + 16384);
   if (o_.cache_bytes >= (size_t)kWays * row_bytes_) {
     uint64_t sets = o_.cache_bytes / ((uint64_t)kWays * row_bytes_);

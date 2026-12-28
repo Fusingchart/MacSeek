@@ -453,10 +453,133 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+static void test_gguf_vocab_hardening() {
+  const char* tmp = getenv("TMPDIR");
+  std::string base = std::string(tmp ? tmp : "/tmp") + "/ms_test_tok_" + std::to_string((long long)getpid()) + "_";
+  auto write_file = [](const std::string& p, const std::vector<uint8_t>& b) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!b.empty()) out.write((const char*)b.data(), (std::streamsize)b.size());
+    return out.good();
+  };
+  auto put_raw = [](std::vector<uint8_t>& b, const void* p, size_t n) {
+    const auto* s = (const uint8_t*)p;
+    b.insert(b.end(), s, s + n);
+  };
+  auto put_u32 = [&](std::vector<uint8_t>& b, uint32_t v) { put_raw(b, &v, 4); };
+  auto put_u64 = [&](std::vector<uint8_t>& b, uint64_t v) { put_raw(b, &v, 8); };
+  auto put_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+    put_u64(b, s.size());
+    put_raw(b, s.data(), s.size());
+  };
+  auto make_hdr = [&](uint64_t nkv) {
+    std::vector<uint8_t> b;
+    put_raw(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);
+    put_u64(b, nkv);
+    return b;
+  };
+  auto expect_reject = [&](const std::string& tag, const std::vector<uint8_t>& b) {
+    std::string p = base + tag + ".gguf";
+    CHECK(write_file(p, b));
+    std::string err;
+    auto tk = tok::Tokenizer::load_from_gguf(p, &err);
+    unlink(p.c_str());
+    CHECK(!tk && !err.empty());
+  };
+
+  // 1. Empty file (rejected before mmap)
+  expect_reject("empty", {});
+
+  // 2. Truncated scalars in rd_int (U8, U16, I16, BOOL at EOF)
+  for (uint32_t t : {0u, 1u, 2u, 3u, 7u}) {
+    auto b = make_hdr(2);
+    put_str(b, "k1"); put_u32(b, t);
+    if (t == 2 || t == 3) b.push_back(0x42);  // 1 byte of 2-byte scalar
+    expect_reject("trunc_int_" + std::to_string(t), b);
+  }
+
+  // 3. Truncated float skips (F32=6, F64=12)
+  for (uint32_t t : {6u, 12u}) {
+    auto b = make_hdr(2);
+    put_str(b, "f"); put_u32(b, t);
+    b.push_back(0); b.push_back(0);  // shorter than 4 or 8 bytes
+    expect_reject("trunc_flt_" + std::to_string(t), b);
+  }
+
+  // 4. Huge string array count (must not reserve(cnt) past EOF)
+  {
+    auto b = make_hdr(1);
+    put_str(b, "tokenizer.ggml.tokens");
+    put_u32(b, 9);   // ARR
+    put_u32(b, 8);   // STR
+    put_u64(b, 1ull << 40);
+    expect_reject("huge_str_arr", b);
+  }
+
+  // 5. Huge scalar array count that would wrap kScalar[et] * cnt (4 * ((1<<62)+1) == 4)
+  {
+    auto b = make_hdr(1);
+    put_str(b, "skip_arr");
+    put_u32(b, 9);   // ARR
+    put_u32(b, 4);   // U32 (4 bytes)
+    put_u64(b, (1ull << 62) + 1);
+    put_u32(b, 0);
+    expect_reject("wrap_scalar_arr", b);
+  }
+
+  // 6. Huge token_type array count (must not resize(cnt) past EOF)
+  {
+    auto b = make_hdr(1);
+    put_str(b, "tokenizer.ggml.token_type");
+    put_u32(b, 9);   // ARR
+    put_u32(b, 5);   // I32
+    put_u64(b, 1ull << 30);
+    expect_reject("huge_toktype_arr", b);
+  }
+
+  // 7. Valid minimal synthetic GGUF vocab (256 GPT-2 byte tokens + <bos>) still loads cleanly
+  {
+    std::vector<std::string> toks;
+    toks.push_back("<bos>");
+    for (int x = 0, n = 0; x < 256; x++) {
+      bool direct = (x >= 33 && x <= 126) || (x >= 161 && x <= 172) || (x >= 174 && x <= 255);
+      uint32_t cp = direct ? (uint32_t)x : (uint32_t)(256 + n++);
+      std::string s;
+      if (cp < 0x80) s += (char)cp;
+      else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+      toks.push_back(std::move(s));
+    }
+    auto b = make_hdr(6);
+    put_str(b, "tokenizer.ggml.model"); put_u32(b, 8); put_str(b, "gpt2");
+    put_str(b, "tokenizer.ggml.pre"); put_u32(b, 8); put_str(b, "deepseek-v3");
+    put_str(b, "dummy.float"); put_u32(b, 6); float fv = 1.5f; put_raw(b, &fv, 4);
+    put_str(b, "tokenizer.ggml.bos_token_id"); put_u32(b, 4); put_u32(b, 0);
+    put_str(b, "tokenizer.ggml.tokens"); put_u32(b, 9); put_u32(b, 8); put_u64(b, toks.size());
+    for (const auto& s : toks) put_str(b, s);
+    put_str(b, "tokenizer.ggml.token_type"); put_u32(b, 9); put_u32(b, 5); put_u64(b, toks.size());
+    put_u32(b, 3);  // CONTROL for <bos>
+    for (size_t i = 1; i < toks.size(); i++) put_u32(b, 1);  // NORMAL
+    std::string p = base + "valid.gguf";
+    CHECK(write_file(p, b));
+    std::string err;
+    auto tk = tok::Tokenizer::load_from_gguf(p, &err);
+    unlink(p.c_str());
+    CHECK(tk != nullptr);
+    if (tk) {
+      CHECK_EQ(tk->n_vocab(), 257);
+      CHECK_EQ(tk->bos(), 0);
+      auto ids = tk->encode("ab");
+      CHECK(ids.size() == 2 && tk->decode(ids) == "ab");
+    }
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
+  test_gguf_vocab_hardening();
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);

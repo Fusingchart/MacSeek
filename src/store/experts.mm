@@ -17,7 +17,9 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <sstream>
 
@@ -36,17 +38,25 @@ LayerStats& LayerStats::operator+=(const LayerStats& o) {
 
 ExpertLayout ExpertLayout::from_gguf(const Gguf& g, bool nocache) {
   ExpertLayout L;
-  L.n_layers = (int)g.get_i64("deepseek41.block_count", 0);
-  L.n_experts = (int)g.get_i64("deepseek41.expert_count", 0);
+  int64_t n_layers = g.get_i64("deepseek41.block_count", 0);
+  int64_t n_experts = g.get_i64("deepseek41.expert_count", 0);
+  if (n_layers < 0 || n_layers > std::numeric_limits<int>::max() ||
+      n_experts <= 0 || n_experts > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("experts: invalid layout (n_layers=" + std::to_string(n_layers) +
+                             ", n_experts=" + std::to_string(n_experts) + ")");
+  }
+  L.n_layers = (int)n_layers;
+  L.n_experts = (int)n_experts;
   static const char* names[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
   for (int l = 0; l < L.n_layers; l++) {
     ExpertLayerLayout ll;
     for (int k = 0; k < 3; k++) {
       const TensorInfo& t = g.at("blk." + std::to_string(l) + "." + names[k] + ".weight");
-      if (t.ne[2] != L.n_experts || t.nbytes % L.n_experts) { fprintf(stderr, "experts: bad tensor %s\n", t.name.c_str()); abort(); }
+      if (t.ne[2] != L.n_experts || t.nbytes % (uint64_t)L.n_experts != 0)
+        throw std::runtime_error("experts: bad tensor " + t.name);
       ExpertMat& m = ll.mat[k];
       m.fd = nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-      m.base = t.offset; m.stride = t.nbytes / L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
+      m.base = t.offset; m.stride = t.nbytes / (uint64_t)L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
       m.file_size = g.file_size(t.split);
     }
     L.layers.push_back(ll);

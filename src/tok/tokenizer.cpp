@@ -491,6 +491,7 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
   if (fd < 0) return fail("cannot open");
   struct stat st;
   if (fstat(fd, &st) != 0) { close(fd); return fail("stat failed"); }
+  if (st.st_size <= 0) { close(fd); return fail("empty file"); }
   size_t fsize = (size_t)st.st_size;
   void* map = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
@@ -504,22 +505,22 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
   auto rd_u64 = [&]() -> uint64_t { uint64_t v = 0; if (need(8)) { memcpy(&v, p, 8); p += 8; } return v; };
   auto rd_str = [&]() -> std::string_view {
     uint64_t n = rd_u64();
-    if (!ok || !need(n)) return {};
-    std::string_view s((const char*)p, n);
-    p += n;
+    if (!ok || n > (uint64_t)(e - p)) { ok = false; return {}; }
+    std::string_view s((const char*)p, (size_t)n);
+    p += (size_t)n;
     return s;
   };
   static const size_t kScalar[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
   auto rd_int = [&](uint32_t t) -> int64_t {
     int64_t v = 0;
     switch (t) {
-      case 0: if (need(1)) v = *p; p += 1; break;
-      case 1: if (need(1)) v = (int8_t)*p; p += 1; break;
-      case 2: { uint16_t x = 0; if (need(2)) memcpy(&x, p, 2); p += 2; v = x; break; }
-      case 3: { int16_t x = 0; if (need(2)) memcpy(&x, p, 2); p += 2; v = x; break; }
+      case 0: if (need(1)) { v = *p; p += 1; } break;
+      case 1: if (need(1)) { v = (int8_t)*p; p += 1; } break;
+      case 2: { uint16_t x = 0; if (need(2)) { memcpy(&x, p, 2); p += 2; } v = x; break; }
+      case 3: { int16_t x = 0; if (need(2)) { memcpy(&x, p, 2); p += 2; } v = x; break; }
       case 4: v = rd_u32(); break;
       case 5: v = (int32_t)rd_u32(); break;
-      case 7: if (need(1)) v = *p; p += 1; break;
+      case 7: if (need(1)) { v = *p; p += 1; } break;
       case 10: v = (int64_t)rd_u64(); break;
       case 11: v = (int64_t)rd_u64(); break;
       default: ok = false;
@@ -529,7 +530,7 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
   if (!need(4) || memcmp(p, "GGUF", 4) != 0) { munmap(map, fsize); return fail("not a GGUF file"); }
   p += 4;
   uint32_t ver = rd_u32();
-  if (ver < 2) { munmap(map, fsize); return fail("unsupported GGUF version"); }
+  if (!ok || ver < 2) { munmap(map, fsize); return fail(!ok ? "truncated or malformed metadata" : "unsupported GGUF version"); }
   rd_u64();  // tensor count
   uint64_t nkv = rd_u64();
   out = VocabData();
@@ -539,6 +540,7 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
     if (!ok) break;
     if (t == 8) {
       std::string_view s = rd_str();
+      if (!ok) break;
       if (key == "tokenizer.ggml.model") out.model = s;
       else if (key == "tokenizer.ggml.pre") out.pre = s;
       else if (key == "tokenizer.chat_template") out.chat_template = s;
@@ -547,28 +549,32 @@ bool read_gguf_vocab(const std::string& path, VocabData& out, std::string* err) 
       uint64_t cnt = rd_u64();
       if (!ok) break;
       if (et == 8) {
+        if (cnt > (uint64_t)(e - p) / 8) { ok = false; break; }
         std::vector<std::string>* dst = nullptr;
         if (key == "tokenizer.ggml.tokens") dst = &out.tokens;
         else if (key == "tokenizer.ggml.merges") dst = &out.merges;
-        if (dst) dst->reserve(cnt);
+        if (dst) dst->reserve((size_t)cnt);
         for (uint64_t i = 0; i < cnt && ok; i++) {
           std::string_view s = rd_str();
-          if (dst) dst->emplace_back(s);
+          if (dst && ok) dst->emplace_back(s);
         }
       } else if (et < 13 && kScalar[et]) {
-        if (!need(kScalar[et] * cnt)) break;
+        size_t elem_sz = kScalar[et];
+        if (cnt > (uint64_t)(e - p) / elem_sz) { ok = false; break; }
         if (key == "tokenizer.ggml.token_type") {
-          out.types.resize(cnt);
-          for (uint64_t i = 0; i < cnt; i++) out.types[i] = (int32_t)rd_int(et);
+          if (et == 6 || et == 12) { ok = false; break; }
+          out.types.resize((size_t)cnt);
+          for (uint64_t i = 0; i < cnt && ok; i++) out.types[i] = (int32_t)rd_int(et);
         } else {
-          p += kScalar[et] * cnt;
+          p += (size_t)(elem_sz * cnt);
         }
       } else {
         ok = false;  // nested arrays: not present in tokenizer metadata
       }
     } else if (t < 13 && kScalar[t]) {
-      if (t == 6 || t == 12) { p += kScalar[t]; continue; }
+      if (t == 6 || t == 12) { if (need(kScalar[t])) p += kScalar[t]; continue; }
       int64_t v = rd_int(t);
+      if (!ok) break;
       if (key == "tokenizer.ggml.bos_token_id") out.bos = (int32_t)v;
       else if (key == "tokenizer.ggml.eos_token_id") out.eos = (int32_t)v;
       else if (key == "tokenizer.ggml.padding_token_id") out.pad = (int32_t)v;

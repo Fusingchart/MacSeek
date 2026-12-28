@@ -43,7 +43,7 @@ struct TensorInfo {
   uint64_t nbytes = 0;
   int split = 0;                      // index into Gguf::path()/fd()
   uint64_t offset = 0;                // ABSOLUTE byte offset of the data in that split file
-  int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
+  int64_t nelements() const;          // overflow-checked product of ne[0..3]
   uint64_t row_bytes() const;         // bytes of one ne[0]-row
 };
 
@@ -72,7 +72,7 @@ class Gguf {
   // tensors (in file order, split by split)
   const std::vector<TensorInfo>& tensors() const { return tensors_; }
   const TensorInfo* find(const std::string& name) const;
-  const TensorInfo& at(const std::string& name) const;   // aborts if missing
+  const TensorInfo& at(const std::string& name) const;   // throws std::runtime_error if missing
 
   int n_splits() const { return (int)files_.size(); }
   const std::string& path(int split) const { return files_[split].path; }

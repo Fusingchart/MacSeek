@@ -1,13 +1,19 @@
 // EngramFetcher tests: synthetic 144 B-row table (all read modes, dedupe, cache, async) + real rows from the GGUF.
 #include "store/engram.hpp"
+#include "store/experts.hpp"
+#include "store/io_pool.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -73,8 +79,79 @@ int main() {
     f.fetch_sync(rows.data(), 3, out.data());
     CHECK(check_rows(rows, out) && f.stats().cache_hits == 0 && f.stats().reads == 4, "no-cache");
   }
+  // zero row_bytes must throw std::runtime_error instead of dividing by zero
+  {
+    ms::EngramOptions o; o.threads = 1; o.cache_bytes = 1 << 20;
+    bool threw = false;
+    try {
+      ms::EngramFetcher f(fd, BASE, 0, NR, o);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw, "zero row_bytes throws");
+  }
   close(fd);
   unlink(path.c_str());
+
+  // ExpertLayout::from_gguf must reject zero n_experts or negative n_layers
+  {
+    auto make_layout_gguf = [&](const std::string& p, int64_t n_layers, int64_t n_experts) {
+      std::vector<uint8_t> b;
+      auto put = [&](const void* ptr, size_t n) { const auto* s = (const uint8_t*)ptr; b.insert(b.end(), s, s + n); };
+      auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+      auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+      auto put_i64 = [&](int64_t v) { put(&v, 8); };
+      auto put_str = [&](const std::string& s) { put_u64(s.size()); put(s.data(), s.size()); };
+      put("GGUF", 4); put_u32(3); put_u64(0); put_u64(2);
+      put_str("deepseek41.block_count"); put_u32((uint32_t)ms::KvType::I64); put_i64(n_layers);
+      put_str("deepseek41.expert_count"); put_u32((uint32_t)ms::KvType::I64); put_i64(n_experts);
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      out.write((const char*)b.data(), (std::streamsize)b.size());
+      return out.good();
+    };
+    std::string gp = std::string(tmp ? tmp : "/tmp") + "/ms_test_bad_experts_" + std::to_string((long long)getpid()) + ".gguf";
+    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {-1, 8}, {1, -4}}) {
+      CHECK(make_layout_gguf(gp, nl, ne), "write bad expert layout gguf");
+      ms::Gguf g(std::vector<std::string>{gp});
+      bool threw = false;
+      try {
+        (void)ms::ExpertLayout::from_gguf(g);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw, "ExpertLayout::from_gguf rejects n_layers=%lld n_experts=%lld", (long long)nl, (long long)ne);
+      unlink(gp.c_str());
+    }
+  }
+
+  // IoPool::run must flag short reads near EOF in r->errors without corrupting bytes_ or skipping callbacks
+  {
+    std::string sp = std::string(tmp ? tmp : "/tmp") + "/ms_test_short_read_" + std::to_string((long long)getpid()) + ".bin";
+    std::vector<uint8_t> data(100);
+    for (size_t i = 0; i < data.size(); i++) data[i] = (uint8_t)(i * 3 + 1);
+    {
+      FILE* f = fopen(sp.c_str(), "wb");
+      fwrite(data.data(), 1, data.size(), f);
+      fclose(f);
+    }
+    int sfd = open(sp.c_str(), O_RDONLY);
+    ms::IoPool pool(2, 4096);
+    std::vector<uint8_t> dst(256, 0xAA);
+    auto req = std::make_shared<ms::IoRequest>();
+    req->chunks.push_back({sfd, 60, 256, (char*)dst.data(), 0});
+    std::mutex mu; std::condition_variable cv; bool done = false; long long chunk_got = -1;
+    req->on_chunk = [&](ms::IoRequest&, size_t, const char*, long long got) { chunk_got = got; };
+    req->on_done = [&](ms::IoRequest&) { std::lock_guard<std::mutex> lk(mu); done = true; cv.notify_all(); };
+    pool.submit(req);
+    { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return done; }); }
+    CHECK(chunk_got == 40, "short read on_chunk got %lld", chunk_got);
+    CHECK(req->errors.load() == 1, "short read errors %d", req->errors.load());
+    CHECK(req->bytes.load() == 40 && pool.bytes() == 40, "short read bytes %llu / %llu",
+          (unsigned long long)req->bytes.load(), (unsigned long long)pool.bytes());
+    CHECK(memcmp(dst.data(), data.data() + 60, 40) == 0, "short read prefix bytes intact");
+    close(sfd);
+    unlink(sp.c_str());
+  }
 
   // real table: a few rows vs plain pread
   std::string mp = ms::Gguf::default_model_path();

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <regex>
 #include <stdexcept>
 
@@ -37,9 +38,26 @@ const char* type_name(GType t) { auto* i = type_info(t); return i ? i->name : "?
 uint64_t type_bytes(GType t, uint64_t n) {
   auto* i = type_info(t);
   if (!i) return 0;
-  return n / i->blck * i->bytes;
+  if (n % i->blck != 0) throw std::runtime_error("gguf: element count not divisible by block size");
+  uint64_t blocks = n / i->blck;
+  if (blocks > std::numeric_limits<uint64_t>::max() / i->bytes)
+    throw std::runtime_error("gguf: tensor byte size overflow");
+  return blocks * i->bytes;
 }
-uint64_t TensorInfo::row_bytes() const { return type_bytes(type, (uint64_t)ne[0]); }
+int64_t TensorInfo::nelements() const {
+  int64_t prod = 1;
+  for (int d = 0; d < 4; d++) {
+    if (ne[d] <= 0) throw std::runtime_error("gguf: non-positive tensor dimension");
+    if (prod > std::numeric_limits<int64_t>::max() / ne[d])
+      throw std::runtime_error("gguf: tensor element count overflow");
+    prod *= ne[d];
+  }
+  return prod;
+}
+uint64_t TensorInfo::row_bytes() const {
+  if (ne[0] <= 0) throw std::runtime_error("gguf: non-positive tensor dimension");
+  return type_bytes(type, (uint64_t)ne[0]);
+}
 
 size_t KvValue::size() const {
   if (type != KvType::ARR) return 0;
@@ -65,11 +83,11 @@ long long pread_full(int fd, void* dst, size_t len, uint64_t off) {
 // ---- buffered sequential reader over pread (headers are a few MB; no mmap) ----
 namespace {
 struct Reader {
-  int fd; uint64_t pos; std::vector<char> buf; uint64_t buf_pos = 0; size_t buf_len = 0; std::string path;
-  Reader(int fd, const std::string& p) : fd(fd), pos(0), buf(4 << 20), path(p) {}
+  int fd; uint64_t pos; uint64_t size; std::vector<char> buf; uint64_t buf_pos = 0; size_t buf_len = 0; std::string path;
+  Reader(int fd, uint64_t size, const std::string& p) : fd(fd), pos(0), size(size), buf(4 << 20), path(p) {}
+  uint64_t remaining() const { return pos <= size ? size - pos : 0; }
   [[noreturn]] void fail(const char* what) {
-    fprintf(stderr, "gguf: %s: parse error (%s) at offset %llu\n", path.c_str(), what, (unsigned long long)pos);
-    abort();
+    throw std::runtime_error("gguf: " + path + ": parse error (" + what + ") at offset " + std::to_string(pos));
   }
   void read(void* dst, size_t n) {
     char* d = (char*)dst;
@@ -87,12 +105,33 @@ struct Reader {
   template <class T> T get() { T v; read(&v, sizeof v); return v; }
   std::string str() {
     uint64_t n = get<uint64_t>();
-    if (n > (1ull << 30)) fail("string too long");
-    std::string s(n, '\0');
-    if (n) read(s.data(), n);
+    if (n > (1ull << 30) || n > remaining()) fail("string too long");
+    std::string s((size_t)n, '\0');
+    if (n) read(s.data(), (size_t)n);
     return s;
   }
 };
+
+static constexpr int kMaxArrDepth = 16;
+
+size_t min_value_bytes(KvType t) {
+  switch (t) {
+    case KvType::U8:
+    case KvType::I8:
+    case KvType::BOOL: return 1;
+    case KvType::U16:
+    case KvType::I16: return 2;
+    case KvType::U32:
+    case KvType::I32:
+    case KvType::F32: return 4;
+    case KvType::U64:
+    case KvType::I64:
+    case KvType::F64:
+    case KvType::STR: return 8;
+    case KvType::ARR: return 12;
+  }
+  return 0;
+}
 
 void read_scalar(Reader& r, KvType t, KvValue& v) {
   v.type = t;
@@ -114,19 +153,22 @@ void read_scalar(Reader& r, KvType t, KvValue& v) {
   v.f = (t == KvType::U64) ? (double)v.u : (double)v.i;
 }
 
-void read_value(Reader& r, KvType t, KvValue& v) {
+void read_value(Reader& r, KvType t, KvValue& v, int depth = 0) {
   if (t != KvType::ARR) { read_scalar(r, t, v); return; }
+  if (depth >= kMaxArrDepth) r.fail("array nesting too deep");
   v.type = KvType::ARR;
   v.arr_type = (KvType)r.get<uint32_t>();
   uint64_t n = r.get<uint64_t>();
-  if (n > (1ull << 32)) r.fail("array too long");
+  size_t elem_min = min_value_bytes(v.arr_type);
+  if (!elem_min) r.fail("bad array element type");
+  if (n > (1ull << 32) || n > r.remaining() / elem_min) r.fail("array too long");
   switch (v.arr_type) {
-    case KvType::STR: v.as.resize(n); for (uint64_t k = 0; k < n; k++) v.as[k] = r.str(); break;
-    case KvType::F32: v.af.resize(n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<float>(); break;
-    case KvType::F64: v.af.resize(n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<double>(); break;
-    case KvType::ARR: v.aa.resize(n); for (uint64_t k = 0; k < n; k++) read_value(r, KvType::ARR, v.aa[k]); break;
+    case KvType::STR: v.as.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.as[k] = r.str(); break;
+    case KvType::F32: v.af.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<float>(); break;
+    case KvType::F64: v.af.resize((size_t)n); for (uint64_t k = 0; k < n; k++) v.af[k] = r.get<double>(); break;
+    case KvType::ARR: v.aa.resize((size_t)n); for (uint64_t k = 0; k < n; k++) read_value(r, KvType::ARR, v.aa[k], depth + 1); break;
     default: {
-      v.ai.resize(n);
+      v.ai.resize((size_t)n);
       for (uint64_t k = 0; k < n; k++) { KvValue e; read_scalar(r, v.arr_type, e); v.ai[k] = e.i; }
     }
   }
@@ -157,19 +199,35 @@ std::vector<std::string> Gguf::expand_splits(const std::string& path) {
 Gguf::Gguf(const std::string& path) : Gguf(expand_splits(path)) {}
 
 Gguf::Gguf(const std::vector<std::string>& paths) {
-  files_.resize(paths.size());
-  for (size_t i = 0; i < paths.size(); i++) {
-    File& f = files_[i];
-    f.path = paths[i];
-    f.fd = open(f.path.c_str(), O_RDONLY);
-    f.fd_nc = open(f.path.c_str(), O_RDONLY);
-    if (f.fd < 0 || f.fd_nc < 0) { fprintf(stderr, "gguf: cannot open %s: %s\n", f.path.c_str(), strerror(errno)); abort(); }
-    fcntl(f.fd_nc, F_NOCACHE, 1);
-    fcntl(f.fd_nc, F_RDAHEAD, 0);
-    struct stat st; fstat(f.fd, &st); f.size = (uint64_t)st.st_size;
-    parse_file((int)i);
+  try {
+    files_.resize(paths.size());
+    for (size_t i = 0; i < paths.size(); i++) {
+      File& f = files_[i];
+      f.path = paths[i];
+      f.fd = open(f.path.c_str(), O_RDONLY);
+      f.fd_nc = open(f.path.c_str(), O_RDONLY);
+      if (f.fd < 0 || f.fd_nc < 0) {
+        int err = errno;
+        throw std::runtime_error("gguf: cannot open " + f.path + ": " + strerror(err));
+      }
+      fcntl(f.fd_nc, F_NOCACHE, 1);
+      fcntl(f.fd_nc, F_RDAHEAD, 0);
+      struct stat st;
+      if (fstat(f.fd, &st) != 0 || st.st_size < 0) {
+        int err = errno;
+        throw std::runtime_error("gguf: cannot stat " + f.path + ": " + strerror(err));
+      }
+      f.size = (uint64_t)st.st_size;
+      parse_file((int)i);
+    }
+    for (size_t i = 0; i < tensors_.size(); i++) tindex_[tensors_[i].name] = i;
+  } catch (...) {
+    for (auto& f : files_) {
+      if (f.fd >= 0) { close(f.fd); f.fd = -1; }
+      if (f.fd_nc >= 0) { close(f.fd_nc); f.fd_nc = -1; }
+    }
+    throw;
   }
-  for (size_t i = 0; i < tensors_.size(); i++) tindex_[tensors_[i].name] = i;
 }
 
 Gguf::~Gguf() {
@@ -178,7 +236,7 @@ Gguf::~Gguf() {
 
 void Gguf::parse_file(int split) {
   File& f = files_[split];
-  Reader r(f.fd, f.path);
+  Reader r(f.fd, f.size, f.path);
   char magic[4]; r.read(magic, 4);
   if (memcmp(magic, "GGUF", 4) != 0) r.fail("bad magic");
   uint32_t ver = r.get<uint32_t>();
@@ -190,7 +248,12 @@ void Gguf::parse_file(int split) {
     std::string key = r.str();
     KvType t = (KvType)r.get<uint32_t>();
     KvValue v; read_value(r, t, v);
-    if (key == "general.alignment") align = (uint32_t)v.u;
+    if (key == "general.alignment") {
+      if (v.type == KvType::ARR || !v.is_int() || v.u == 0 || v.u > std::numeric_limits<uint32_t>::max() ||
+          (v.u & (v.u - 1)) != 0)
+        r.fail("invalid general.alignment");
+      align = (uint32_t)v.u;
+    }
     if (!kv_.count(key)) { kv_order_.push_back(key); kv_.emplace(key, std::move(v)); }
   }
   if (split == 0) align_ = align;
@@ -200,18 +263,28 @@ void Gguf::parse_file(int split) {
     ti.name = r.str();
     ti.n_dims = (int)r.get<uint32_t>();
     if (ti.n_dims < 1 || ti.n_dims > 4) r.fail("bad n_dims");
-    for (int d = 0; d < ti.n_dims; d++) ti.ne[d] = (int64_t)r.get<uint64_t>();
+    for (int d = 0; d < ti.n_dims; d++) {
+      uint64_t dim = r.get<uint64_t>();
+      if (dim == 0 || dim > (uint64_t)std::numeric_limits<int64_t>::max()) r.fail("bad tensor dim");
+      ti.ne[d] = (int64_t)dim;
+    }
     ti.type = (GType)r.get<uint32_t>();
-    if (!type_info(ti.type)) r.fail("unknown tensor type");
+    const TypeInfo* info = type_info(ti.type);
+    if (!info) r.fail("unknown tensor type");
+    if ((uint64_t)ti.ne[0] % info->blck != 0) r.fail("tensor row not divisible by block size");
     ti.offset = r.get<uint64_t>();   // relative for now
     ti.split = split;
     ti.nbytes = type_bytes(ti.type, (uint64_t)ti.nelements());
     tensors_.push_back(std::move(ti));
   }
-  f.data_off = (r.pos + align - 1) / align * align;
+  uint64_t align64 = align;
+  if (r.pos > std::numeric_limits<uint64_t>::max() - (align64 - 1)) r.fail("data offset overflow");
+  f.data_off = (r.pos + (align64 - 1)) & ~(align64 - 1);
   for (size_t k = first; k < tensors_.size(); k++) {
+    if (tensors_[k].offset > std::numeric_limits<uint64_t>::max() - f.data_off) r.fail("tensor offset overflow");
     tensors_[k].offset += f.data_off;
-    if (tensors_[k].offset + tensors_[k].nbytes > f.size) r.fail("tensor data past EOF");
+    if (tensors_[k].offset > f.size || tensors_[k].nbytes > f.size - tensors_[k].offset)
+      r.fail("tensor data past EOF");
   }
 }
 
@@ -247,7 +320,7 @@ const std::vector<std::string>& Gguf::get_arr_str(const std::string& key) const 
 const TensorInfo* Gguf::find(const std::string& name) const { auto it = tindex_.find(name); return it == tindex_.end() ? nullptr : &tensors_[it->second]; }
 const TensorInfo& Gguf::at(const std::string& name) const {
   auto* t = find(name);
-  if (!t) { fprintf(stderr, "gguf: tensor '%s' not found\n", name.c_str()); abort(); }
+  if (!t) throw std::runtime_error("gguf: tensor '" + name + "' not found");
   return *t;
 }
 
