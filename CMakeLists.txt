@@ -54,6 +54,7 @@ file(GLOB_RECURSE CORE_SRCS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/core/*.cpp
   ${CMAKE_SOURCE_DIR}/src/gguf/*.cpp
   ${CMAKE_SOURCE_DIR}/src/model/*.cpp
+  ${CMAKE_SOURCE_DIR}/src/sample/*.cpp
   ${CMAKE_SOURCE_DIR}/src/tok/*.cpp
   ${CMAKE_SOURCE_DIR}/src/server/*.cpp)
 list(APPEND CORE_SRCS
@@ -75,7 +76,7 @@ if(MACSEEK_BUILD_METAL)
     ${CMAKE_SOURCE_DIR}/src/store/*.mm
     ${CMAKE_SOURCE_DIR}/src/kernels/*.cpp ${CMAKE_SOURCE_DIR}/src/kernels/*.mm
     ${CMAKE_SOURCE_DIR}/src/model/*.mm
-    ${CMAKE_SOURCE_DIR}/src/sample/*.cpp ${CMAKE_SOURCE_DIR}/src/sample/*.mm)
+    ${CMAKE_SOURCE_DIR}/src/sample/*.mm)
   list(APPEND METAL_LIB_SRCS ${CMAKE_SOURCE_DIR}/src/store/weights.cpp)
   add_library(macseek_lib STATIC ${METAL_LIB_SRCS})
   target_include_directories(macseek_lib PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -96,7 +97,7 @@ file(GLOB REF_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/ref/*.cpp)
 if(REF_SRCS)
   add_library(macseek_ref STATIC ${REF_SRCS})
   target_include_directories(macseek_ref PUBLIC ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(macseek_ref PUBLIC macseek_lib)
+  target_link_libraries(macseek_ref PUBLIC macseek_core)
 endif()
 
 file(GLOB CPU_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
