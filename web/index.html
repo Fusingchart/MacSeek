@@ -4,14 +4,40 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MACSEEK</title>
+<script>
+try {
+  const p = JSON.parse(localStorage.getItem("macseek.prefs") || "{}");
+  if (p && (p.theme === "light" || p.theme === "dark")) document.documentElement.setAttribute("data-theme", p.theme);
+} catch {}
+</script>
 <style>
 :root {
+  color-scheme: light dark;
   --ink: #000;
   --paper: #fff;
   --mute: #6b6b6b;
+  --code-bg: #ececec;
   --rule: 2px solid var(--ink);
   --hair: 1px solid var(--ink);
   --mono: "Berkeley Mono", "JetBrains Mono", "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #fff;
+    --paper: #000;
+    --mute: #9a9a9a;
+    --code-bg: #1c1c1c;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #fff;
+  --paper: #000;
+  --mute: #9a9a9a;
+  --code-bg: #1c1c1c;
 }
 * { box-sizing: border-box; border-radius: 0 !important; }
 html, body { height: 100%; margin: 0; }
@@ -30,20 +56,20 @@ header {
   text-transform: uppercase; letter-spacing: .08em; font-size: 12px;
 }
 header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
-header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; }
-header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; align-content: center; }
+header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
+header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
 header .status > span:first-child { border-left: none; }
+header .status > #model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-pressed="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
-header .acts button:hover:focus-visible, header .acts button[aria-pressed="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+header .acts button:hover, header .acts button[aria-expanded="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover:focus-visible, header .acts button[aria-expanded="true"]:focus-visible, header .acts button[data-confirm="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
 @keyframes blink { 50% { background: transparent; } }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
 
 /* ---------- layout ---------- */
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
@@ -84,6 +110,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
 .cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
+@media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
 .err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
 
 /* markdown */
@@ -92,15 +119,16 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
 .body li > ul, .body li > ol { margin-bottom: 0; }
-.body code { background: #ececec; padding: 0 3px; font-size: 13px; }
-.body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
-.body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
-  padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
+.body code { background: var(--code-bg); padding: 0 3px; font-size: 13px; }
+.body pre { border: var(--hair); margin: 0 0 .8em; }
+.body pre .lang { display: block; background: var(--ink); color: var(--paper); font-size: 10px; line-height: 1.4;
+  padding: 2px 10px; text-transform: uppercase; letter-spacing: .1em; border-bottom: var(--hair); }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
-.body .table-wrap { overflow-x: auto; margin: 0 0 .8em; }
+.body .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 .8em; }
+.body .table-wrap:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .body table { border-collapse: collapse; margin: 0; overflow-wrap: normal; }
-.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; }
+.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; overflow-wrap: normal; word-break: normal; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
 .body a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
@@ -120,7 +148,7 @@ form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(
 #send.stop:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #send.stop:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
-  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -135,13 +163,13 @@ aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field input { border: none; padding: 6px 10px; width: 100%; text-align: right; font-variant-numeric: tabular-nums; background: var(--paper); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
 .field input:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
-textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; }
+textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; background: var(--paper); }
 textarea.box:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: 11px;
   text-transform: uppercase; letter-spacing: .1em; }
 .seg button:last-child { border-right: none; }
-.seg button:hover { outline: 2px solid var(--ink); outline-offset: -4px; }
+.seg button:hover, .seg button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
 .seg button[aria-pressed="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .row-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: var(--hair); }
@@ -168,6 +196,9 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   .msg .tools button { padding: 8px 12px; }
 }
 
+@media (max-width: 1020px) {
+  header .status > span:nth-child(n+3) { display: none; }
+}
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
   main aside { display: none; }
@@ -175,13 +206,24 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   main.showsettings-mobile aside { display: block; }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
-  header .status > span:nth-child(n+3) { display: none; }
+}
+@media (max-width: 480px) {
+  .hint { padding: 4px 12px; }
+  .hint .hint-extra { display: none; }
+}
+@media (max-width: 420px) {
+  header .brand { padding: 10px 10px; letter-spacing: .12em; }
+  header .status > span { padding: 10px 8px; }
+  header .status > span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  header .status > #model { display: none; }
+  header .acts button { padding: 0 10px; letter-spacing: .06em; }
 }
 
 @media (forced-colors: active) {
   .dot { forced-color-adjust: none; background: CanvasText; }
   .dot.off { background: Canvas; outline: 1px solid CanvasText; }
   .progress i { forced-color-adjust: none; background: Highlight; }
+  header .acts button[aria-expanded="true"],
   header .acts button[aria-pressed="true"],
   .seg button[aria-pressed="true"] {
     forced-color-adjust: none;
@@ -214,6 +256,7 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
+  header .acts button[aria-expanded="true"]:focus-visible,
   header .acts button[aria-pressed="true"]:focus-visible,
   .seg button[aria-pressed="true"]:focus-visible {
     outline: 2px solid HighlightText;
@@ -233,7 +276,7 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
   </div>
   <div class="acts">
     <button type="button" id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
-    <button type="button" id="togglesettings" aria-pressed="true">SETTINGS</button>
+    <button type="button" id="togglesettings" aria-controls="settings" aria-expanded="true">SETTINGS</button>
   </div>
 </header>
 <main id="main">
@@ -242,17 +285,20 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
-      <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
+      <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
   </div>
   <aside id="settings" aria-label="Settings">
     <section>
-      <h2><span>01</span><em>MODE</em></h2>
+      <h2><span>01</span><em>MODE · THEME</em></h2>
       <div class="seg" id="seg-mode" role="group" aria-label="Thinking mode">
         <button type="button" data-v="thinking">THINK</button><button type="button" data-v="chat">CHAT</button>
       </div>
       <div class="seg" id="seg-effort" role="group" aria-label="Reasoning effort">
         <button type="button" data-v="low">LOW</button><button type="button" data-v="high">HIGH</button><button type="button" data-v="max">MAX</button>
+      </div>
+      <div class="seg" id="seg-theme" role="group" aria-label="Theme">
+        <button type="button" data-v="auto">AUTO</button><button type="button" data-v="light">LIGHT</button><button type="button" data-v="dark">DARK</button>
       </div>
     </section>
     <section>
@@ -303,13 +349,19 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
 };
 const savedPrefs = store.get("prefs", null);
 const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
 let userEditedMaxTokens = false;
 let serverProps = null;
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
+let prefs = Object.assign({ mode: "thinking", effort: "high", theme: "auto", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
+if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
+function applyTheme(t) {
+  const v = t === "light" || t === "dark" ? t : "auto";
+  if (v === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", v);
+}
 let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
 
 function currentModel() {
@@ -327,22 +379,29 @@ function renderFields() {
   });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
-  for (const seg of ["mode", "effort"])
+  applyTheme(prefs.theme);
+  for (const seg of ["mode", "effort", "theme"])
     document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === prefs[seg])));
 }
 function savePrefs() { store.set("prefs", prefs); }
-for (const seg of ["mode", "effort"])
+for (const seg of ["mode", "effort", "theme"])
   document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
 $("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
 $("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
-$("#togglesettings").addEventListener("click", (e) => {
+const mobileMQ = matchMedia("(max-width: 860px)");
+let settingsOpen = !mobileMQ.matches;
+function setSettingsOpen(open) {
+  settingsOpen = open;
   const m = $("#main");
-  if (matchMedia("(max-width: 860px)").matches) m.classList.toggle("showsettings-mobile");
-  else m.classList.toggle("nosettings");
-  e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
-});
+  m.classList.remove("nosettings", "showsettings-mobile");
+  if (mobileMQ.matches) m.classList.toggle("showsettings-mobile", open);
+  else m.classList.toggle("nosettings", !open);
+  $("#togglesettings").setAttribute("aria-expanded", String(open));
+}
+mobileMQ.addEventListener("change", () => setSettingsOpen(!mobileMQ.matches));
+$("#togglesettings").addEventListener("click", () => setSettingsOpen(!settingsOpen));
 
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -472,36 +531,222 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
-function msgHtml(m, idx, live) {
-  const who = m.role === "user" ? "USER" : "MODEL";
-  let body = "";
-  if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
-    body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
-  } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
-  }
-  const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>` : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
+function toolsHtml(role, idx) {
+  return `<div class="tools">` +
+    (role === "assistant" ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>` : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
     `<button type="button" data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+}
+function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
+function ensureThinkSlot(slots, state, openByDefault) {
+  if (slots.thinkDetails) return;
+  const details = document.createElement("details");
+  details.className = "think";
+  details.open = openByDefault;
+  state.expectedOpen = openByDefault;
+  const summary = document.createElement("summary");
+  const span = document.createElement("span");
+  span.textContent = "THINKING · 0 CH";
+  summary.appendChild(span);
+  const tbody = document.createElement("div");
+  tbody.className = "tbody";
+  const textNode = document.createTextNode("");
+  tbody.appendChild(textNode);
+  details.appendChild(summary);
+  details.appendChild(tbody);
+  summary.addEventListener("click", () => { state.userToggledThink = true; });
+  details.addEventListener("toggle", () => {
+    if (details.open !== state.expectedOpen) {
+      state.userToggledThink = true;
+      state.expectedOpen = details.open;
+    }
+  });
+  slots.think.appendChild(details);
+  slots.thinkDetails = details;
+  slots.thinkSummarySpan = span;
+  slots.thinkTextNode = textNode;
+}
+function patchProgressSlot(slots, state, m) {
+  if (m.progress != null) {
+    if (!slots.progressLabel) {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const span = document.createElement("span");
+      span.appendChild(document.createTextNode("PREFILL "));
+      const b = document.createElement("b");
+      span.appendChild(b);
+      meta.appendChild(span);
+      const prog = document.createElement("div");
+      prog.className = "progress";
+      const bar = document.createElement("i");
+      prog.appendChild(bar);
+      slots.progress.appendChild(meta);
+      slots.progress.appendChild(prog);
+      slots.progressLabel = b;
+      slots.progressBar = bar;
+    }
+    if (state.progress !== m.progress) {
+      slots.progressLabel.textContent = m.progress;
+      state.progress = m.progress;
+    }
+    const pct = m.progressPct || 0;
+    if (state.progressPct !== pct) {
+      slots.progressBar.style.width = pct + "%";
+      state.progressPct = pct;
+    }
+  } else if (slots.progressLabel) {
+    slots.progress.textContent = "";
+    slots.progressLabel = null;
+    slots.progressBar = null;
+    state.progress = null;
+    state.progressPct = null;
+  }
+}
+function createMsgNode(m, idx, live) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}`;
+  el.dataset.i = String(idx);
+  const who = document.createElement("div");
+  who.className = "who";
+  who.innerHTML = `<span class="n">${pad(idx + 1)}</span><span>${m.role === "user" ? "USER" : "MODEL"}</span>`;
+  const body = document.createElement("div");
+  body.className = "body";
+  el.appendChild(who);
+  el.appendChild(body);
+  if (m.role === "user") {
+    body.innerHTML = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>${live ? "" : toolsHtml("user", idx)}`;
+    return { el, state: null };
+  }
+  const slots = {
+    think: makeSlot("slot-think"),
+    progress: makeSlot("slot-progress"),
+    content: makeSlot("slot-content"),
+    err: makeSlot("slot-err"),
+    cursor: makeSlot("slot-cursor"),
+    meta: makeSlot("slot-meta"),
+    tools: makeSlot("slot-tools"),
+    thinkDetails: null, thinkSummarySpan: null, thinkTextNode: null,
+    progressLabel: null, progressBar: null,
+  };
+  const state = {
+    msg: m, idx, slots,
+    reasoningLen: 0, renderedContent: "",
+    progress: null, progressPct: null,
+    expectedOpen: false, userToggledThink: false, autoCollapsed: false,
+  };
+  body.append(slots.think, slots.progress, slots.content, slots.err, slots.cursor, slots.meta, slots.tools);
+  if (m.reasoning) {
+    ensureThinkSlot(slots, state, Boolean(live && !m.content));
+    slots.thinkTextNode.appendData(m.reasoning);
+    slots.thinkSummarySpan.textContent = `THINKING · ${m.reasoning.length} CH`;
+    state.reasoningLen = m.reasoning.length;
+  }
+  patchProgressSlot(slots, state, m);
+  if (m.content) {
+    slots.content.innerHTML = md(m.content);
+    state.renderedContent = m.content;
+  }
+  if (m.error) slots.err.innerHTML = `<div class="err">ERROR · ${esc(m.error)}</div>`;
+  if (live) {
+    slots.cursor.innerHTML = `<span class="cursor"></span>`;
+  } else {
+    slots.meta.innerHTML = metaHtml(m.meta);
+    slots.tools.innerHTML = toolsHtml("assistant", idx);
+  }
+  return { el, state };
+}
+let activeState = null, renderQueued = false, renderRafId = null;
+const isAtBottom = (log) => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+function cancelRenderSoon() {
+  if (renderRafId != null) { cancelAnimationFrame(renderRafId); renderRafId = null; }
+  renderQueued = false;
+}
+function patchActiveFields(state) {
+  const m = state.msg, slots = state.slots;
+  if (m.reasoning && m.reasoning.length > state.reasoningLen) {
+    ensureThinkSlot(slots, state, !m.content);
+    slots.thinkTextNode.appendData(m.reasoning.slice(state.reasoningLen));
+    state.reasoningLen = m.reasoning.length;
+    slots.thinkSummarySpan.textContent = `THINKING · ${state.reasoningLen} CH`;
+  }
+  patchProgressSlot(slots, state, m);
+  const content = m.content || "";
+  if (content !== state.renderedContent) {
+    if (content && slots.thinkDetails && !state.userToggledThink && !state.autoCollapsed) {
+      state.autoCollapsed = true;
+      state.expectedOpen = false;
+      slots.thinkDetails.open = false;
+    }
+    slots.content.innerHTML = content ? md(content) : "";
+    state.renderedContent = content;
+  }
+}
+function appendMessage(m, idx, live) {
+  const log = $("#log");
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const atBottom = isAtBottom(log);
+  const { el, state } = createMsgNode(m, idx, live);
+  log.appendChild(el);
+  if (live) activeState = state;
+  if (atBottom || live || m.role === "user") log.scrollTop = log.scrollHeight;
+}
+function patchActiveMessage() {
+  if (!activeState) return;
+  const log = $("#log");
+  const atBottom = isAtBottom(log);
+  patchActiveFields(activeState);
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+function finalizeActiveMessage() {
+  cancelRenderSoon();
+  if (!activeState) { render(); return; }
+  const log = $("#log");
+  const atBottom = isAtBottom(log);
+  const state = activeState;
+  const m = state.msg, slots = state.slots;
+  patchActiveFields(state);
+  if (slots.thinkDetails && !state.userToggledThink && slots.thinkDetails.open) {
+    state.autoCollapsed = true;
+    state.expectedOpen = false;
+    slots.thinkDetails.open = false;
+  }
+  slots.err.innerHTML = m.error ? `<div class="err">ERROR · ${esc(m.error)}</div>` : "";
+  slots.cursor.textContent = "";
+  slots.meta.innerHTML = metaHtml(m.meta);
+  slots.tools.innerHTML = toolsHtml("assistant", state.idx);
+  activeState = null;
+  if (atBottom) log.scrollTop = log.scrollHeight;
 }
 function render() {
+  cancelRenderSoon();
+  activeState = null;
   const log = $("#log");
   if (!msgs.length) {
     log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
+  const atBottom = isAtBottom(log);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const live = busy && i === msgs.length - 1 && m.role === "assistant";
+    const { el, state } = createMsgNode(m, i, live);
+    frag.appendChild(el);
+    if (live) activeState = state;
+  }
+  log.replaceChildren(frag);
   if (atBottom || busy) log.scrollTop = log.scrollHeight;
 }
-let renderQueued = false;
-function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
+function renderSoon() {
+  if (!renderQueued) {
+    renderQueued = true;
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = null;
+      renderQueued = false;
+      patchActiveMessage();
+    });
+  }
+}
 function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
 
 $("#log").addEventListener("click", async (e) => {
@@ -536,7 +781,7 @@ function buildBody() {
 }
 async function generate() {
   const a = { role: "assistant", content: "", reasoning: "" };
-  msgs.push(a); setBusy(true); render();
+  msgs.push(a); setBusy(true); appendMessage(a, msgs.length - 1, true);
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
   poll = setInterval(async () => {
@@ -582,7 +827,7 @@ async function generate() {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
@@ -590,7 +835,8 @@ $("#composer").addEventListener("submit", (e) => {
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
   resetNewchatConfirm();
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  const u = { role: "user", content: text };
+  msgs.push(u); appendMessage(u, msgs.length - 1, false); $("#input").value = ""; autosize(); save(); generate();
 });
 const input = $("#input");
 const newchat = $("#newchat");
@@ -640,6 +886,7 @@ async function refreshStats() {
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
     $("#model").textContent = s.model;
+    $("#model").title = s.model || "";
     $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
     const l = s.last || {};
     $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
@@ -703,7 +950,7 @@ async function loadProps() {
 renderApiBox();
 document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", () => navigator.clipboard.writeText(b.querySelector("code").textContent)));
 
-renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
+setSettingsOpen(!mobileMQ.matches); renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

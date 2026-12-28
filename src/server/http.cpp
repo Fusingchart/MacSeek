@@ -604,6 +604,12 @@ struct TextStream {
 
 }  // namespace
 
+size_t Server::prompt_byte_limit() const {
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0) return std::min(cfg_.max_body_bytes, (size_t)max_ctx * 32);
+  return cfg_.max_prompt_bytes;
+}
+
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   Value body;
   std::string err;
@@ -614,6 +620,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
     return send_response(fd, 400, error_json(err), keep_alive);
+  const size_t max_prompt = prompt_byte_limit();
+  if (prompt.size() > max_prompt) {
+    return send_response(fd, 413,
+                         error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                    " bytes > max " + std::to_string(max_prompt) + ")"),
+                         keep_alive);
+  }
   const bool thinking = opt.thinking_mode == "thinking";
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
@@ -673,7 +686,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
-      size_t m = ts.text.find(tc_marker, content_start);
+      const size_t scan_from =
+          std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
+      size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
         if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
         ts.emitted = m;
@@ -824,10 +839,24 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
   if (pr.is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr.str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr.str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr.str(), true, false);
   } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
     for (const Value& v : pr.arr()) ids.push_back((int32_t)v.as_int());
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr[0].str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
