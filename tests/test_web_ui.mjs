@@ -244,7 +244,7 @@ function createHarness(initialMsgs = []) {
   }
 
   const storage = new Map();
-  if (initialMsgs.length) {
+  if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
   }
 
@@ -330,7 +330,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), getTree: () => tree, addNode, loadTree, sanitizeNodeData, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -468,8 +468,7 @@ test("streaming frames mutate only the active .msg node and never replace #log.i
 
 test("manual user toggle on <details class='think'> prevents auto-collapse on first content token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
 
   // First reasoning delta opens panel by default.
@@ -507,8 +506,7 @@ test("manual user toggle on <details class='think'> prevents auto-collapse on fi
 
 test("prefill progress updates label and bar in place and clears on first token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -537,7 +535,7 @@ test("prefill progress updates label and bar in place and clears on first token"
   assert.equal(activeNode.querySelector(".slot-progress").innerHTML, "");
 });
 
-test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
+test("transcript actions (copy, inline edit, subtree del, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
   const h = createHarness([
     { role: "user", content: "First" },
     { role: "assistant", content: "Second" },
@@ -551,23 +549,28 @@ test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i an
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(h.copied, ["Second"]);
 
-  // DEL index 1 -> indices re-align to 0, 1, 2
-  const delBtn = { dataset: { act: "del", i: "1" }, closest: () => delBtn };
-  h.log.dispatchEvent({ type: "click", target: delBtn });
+  // Inline EDIT on user index 2 does not overwrite #input draft
+  h.byId.get("input").value = "Keep draft";
+  const thirdId = h.log.children[2].dataset.id;
+  const editBtn = { dataset: { act: "edit", id: thirdId, i: "2" }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.equal(h.byId.get("input").value, "Keep draft");
+  const inlineTa = h.api.findInlineEditor(thirdId);
+  assert.ok(inlineTa, "Expected inline editor textarea");
+  inlineTa.value = "Third edited";
+  const saveEditBtn = { dataset: { act: "save-edit", id: thirdId }, closest: () => saveEditBtn };
+  h.log.dispatchEvent({ type: "click", target: saveEditBtn });
   assert.equal(h.log.children.length, 3);
-  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0", "1", "2"]);
+  assert.equal(h.api.getMsgs()[2].content, "Third edited");
+
+  // DEL index 1 deletes subtree rooted at index 1, leaving only node 0
+  const delBtn = { dataset: { act: "del", id: h.log.children[1].dataset.id, i: "1" }, closest: () => delBtn };
+  h.log.dispatchEvent({ type: "click", target: delBtn });
+  assert.equal(h.log.children.length, 1);
+  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0"]);
   assert.deepEqual(h.log.children.map((n) => n.querySelector(".who").innerHTML), [
     '<span class="n">01</span><span>USER</span>',
-    '<span class="n">02</span><span>USER</span>',
-    '<span class="n">03</span><span>MODEL</span>',
   ]);
-
-  // EDIT index 1 -> populates #input and truncates msgs to [0]
-  const editBtn = { dataset: { act: "edit", i: "1" }, closest: () => editBtn };
-  h.log.dispatchEvent({ type: "click", target: editBtn });
-  assert.equal(h.byId.get("input").value, "Third");
-  assert.equal(h.log.children.length, 1);
-  assert.equal(h.log.children[0].dataset.i, "0");
 
   // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
   h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
@@ -662,17 +665,19 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
 
   // User message
   const uNode = h.log.children[0];
+  const uId = uNode.dataset.id;
   assert.equal(uNode.tagName, "ARTICLE");
   assert.equal(uNode.className, "msg user");
   assert.equal(uNode.dataset.i, "0");
   assert.equal(uNode.getAttribute("aria-label"), "User message 1");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" aria-label="Delete user message 1">DELETE</button></div>'
+    `<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><div class="tool-group"><button type="button" data-act="copy" data-i="0" data-id="${uId}" aria-label="Copy user message 1">COPY</button><button type="button" data-act="edit" data-i="0" data-id="${uId}" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" data-id="${uId}" aria-label="Delete user message 1">DELETE</button></div></div>`
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
   const aNode = h.log.children[1];
+  const aId = aNode.dataset.id;
   assert.equal(aNode.tagName, "ARTICLE");
   assert.equal(aNode.className, "msg assistant");
   assert.equal(aNode.dataset.i, "1");
@@ -685,14 +690,13 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
+    `<div class="tools"><div class="tool-group"><button type="button" class="primary" data-act="continue" data-i="1" data-id="${aId}" aria-label="Continue model message 2">CONTINUE</button><button type="button" data-act="copy" data-i="1" data-id="${aId}" aria-label="Copy model message 2">COPY</button><button type="button" data-act="edit" data-i="1" data-id="${aId}" aria-label="Edit model message 2">EDIT</button><button type="button" data-act="regen" data-i="1" data-id="${aId}" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" data-id="${aId}" aria-label="Delete model message 2">DELETE</button></div></div>`
   );
 });
 
 test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "Plan tool" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "Plan tool" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -706,11 +710,148 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Finalized card renders result form");
 
   // Populate draft and clear chat via two-step #newchat
-  h.api.toolDrafts["0:call_1"] = '{"temp":72}';
+  h.api.toolDrafts[`${a.id}:call_1`] = '{"temp":72}';
   h.byId.get("newchat").click();
-  assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
+  assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
+  // 1) Mid-think continuation (!content && reasoning)
+  const h1 = createHarness([
+    { role: "user", content: "Solve puzzle" },
+    { role: "assistant", content: "", reasoning: "Step 1...", meta: { finish: "length" } },
+  ]);
+  h1.api.prefs.mode = "thinking";
+  let sentBody1 = null;
+  h1.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody1 = JSON.parse(opts.body);
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Step 2." } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: 42" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a1 = h1.api.getMsgs()[1];
+  await h1.api.generate({ continueNode: a1 });
+  assert.equal(sentBody1.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody1.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody1.messages[1].wo_eos, true);
+  assert.equal(sentBody1.messages[1].reasoning_content, "Step 1...");
+  assert.equal(a1.reasoning, "Step 1... Step 2.");
+  assert.equal(a1.content, "Answer: 42");
+
+  // 2) Post-think continuation (content non-empty && reasoning present)
+  const h2 = createHarness([
+    { role: "user", content: "Write essay" },
+    { role: "assistant", reasoning: "Outline done", content: "Part 1", meta: { finish: "length" } },
+  ]);
+  h2.api.prefs.mode = "thinking";
+  let sentBody2 = null;
+  h2.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody2 = JSON.parse(opts.body);
+      return makeSseResponse([
+        // Server in thinking_mode="thinking" may emit continued answer tokens on reasoning_content or content
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Part 2" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: " Part 3" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a2 = h2.api.getMsgs()[1];
+  await h2.api.generate({ continueNode: a2 });
+  assert.equal(sentBody2.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody2.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody2.messages[1].wo_eos, true);
+  assert.equal(sentBody2.messages[1].reasoning_content, "Outline done");
+  assert.equal(sentBody2.messages[1].content, "Part 1");
+  assert.equal(a2.reasoning, "Outline done");
+  assert.equal(a2.content, "Part 1 Part 2 Part 3");
+});
+
+test("malicious node IDs from localStorage are sanitized and escaped without querySelector injection", () => {
+  const badId = 'n1" onclick="alert(1)';
+  const rawTree = {
+    version: 2,
+    nodes: {
+      [badId]: { id: badId, parentId: null, role: "user", content: "Hello", children: ["a1"], lastChildId: "a1" },
+      a1: { id: "a1", parentId: badId, role: "assistant", content: "Hi", children: [], lastChildId: null },
+    },
+    rootIds: [badId],
+    activeLeafId: "a1",
+  };
+  const h = createHarness(rawTree);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 2);
+  assert.notEqual(path[0].id, badId, "Unsafe node ID should be remapped on load");
+  assert.match(path[0].id, /^[A-Za-z0-9_-]+$/);
+  assert.equal(path[1].parentId, path[0].id);
+
+  // Even if an ID with quotes/special chars is forced in memory, HTML attributes are escaped and editor lookup succeeds.
+  const injectedId = 'x" data-evil="1';
+  const node = path[0];
+  const oldId = node.id;
+  delete h.api.getTree().nodes[oldId];
+  node.id = injectedId;
+  h.api.getTree().nodes[injectedId] = node;
+  h.api.getTree().rootIds[0] = injectedId;
+  path[1].parentId = injectedId;
+  h.api.render();
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes('data-evil="1"'), "Special characters in m.id must be HTML-escaped");
+  assert.ok(bodyHtml.includes(h.api.esc(injectedId)));
+
+  const editBtn = { dataset: { act: "edit", id: injectedId }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  const ta = h.api.findInlineEditor(injectedId);
+  assert.ok(ta, "Safe inline editor lookup must handle special characters without selector injection");
+});
+
+test("sanitizeNodeData and loadTree preserve tool_calls and tool_call_id fields and CSS uses theme variables", () => {
+  const rawMsgs = [
+    { role: "user", content: "Weather in SF?" },
+    {
+      role: "assistant",
+      reasoning: "Need weather tool",
+      content: "",
+      tool_calls: [{ id: "call_wx", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_wx", content: '{"temp":68}' },
+    { role: "assistant", content: "It is 68F in SF." },
+  ];
+  const h = createHarness(rawMsgs);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 4);
+  assert.equal(path[1].tool_calls.length, 1);
+  assert.equal(path[1].tool_calls[0].id, "call_wx");
+  assert.equal(path[1].tool_calls[0].function.name, "get_weather");
+  assert.equal(path[2].role, "tool");
+  assert.equal(path[2].tool_call_id, "call_wx");
+  assert.equal(path[2].content, '{"temp":68}');
+
+  // Round-trip v2 tree storage
+  const reloaded = h.api.loadTree(JSON.parse(h.storage.get("macseek.chat")));
+  const nodes = Object.values(reloaded.tree.nodes);
+  assert.equal(nodes.length, 4);
+  assert.ok(nodes.some((n) => n.role === "assistant" && Array.isArray(n.tool_calls) && n.tool_calls[0].id === "call_wx"));
+  assert.ok(nodes.some((n) => n.role === "tool" && n.tool_call_id === "call_wx"));
+
+  // Check CSS theme variables (no hardcoded hex literals outside :root blocks)
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
 });
 
 test("vision props load from /props without overwriting #hint-left or rerendering tray on refreshStats", async () => {
@@ -961,9 +1102,10 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
 
   // Existing message tools exempt data-act="copy" from disabled when busy
   h.api.render();
+  const assistantId = h.log.children[1].dataset.id;
   const assistantTools = h.log.children[1].querySelector(".slot-tools").innerHTML;
-  assert.ok(assistantTools.includes('data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button>'));
-  assert.ok(assistantTools.includes('data-act="regen" data-i="1" aria-label="Regenerate model message 2" disabled>REGEN</button>'));
+  assert.ok(assistantTools.includes(`data-act="copy" data-i="1" data-id="${assistantId}" aria-label="Copy model message 2">COPY</button>`));
+  assert.ok(assistantTools.includes(`data-act="regen" data-i="1" data-id="${assistantId}" aria-label="Regenerate model message 2" disabled>REGEN</button>`));
 
   // Clipboard API failure falls back to document.execCommand("copy")
   let execCopied = null;
