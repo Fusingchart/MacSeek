@@ -4,9 +4,14 @@
 #include "core/timer.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -19,6 +24,187 @@ static std::string dims_str(const ms::TensorInfo& t) {
   return s + "]";
 }
 
+namespace {
+struct TempFile {
+  std::string path;
+  explicit TempFile(std::string p) : path(std::move(p)) {}
+  ~TempFile() { if (!path.empty()) unlink(path.c_str()); }
+};
+
+struct GgufBuf {
+  std::vector<uint8_t> b;
+  void raw(const void* p, size_t n) { const auto* u = (const uint8_t*)p; b.insert(b.end(), u, u + n); }
+  template <class T> void put(T v) { raw(&v, sizeof v); }
+  void str(const std::string& s) { put<uint64_t>(s.size()); raw(s.data(), s.size()); }
+  void header(uint32_t ver, uint64_t nt, uint64_t nkv) { raw("GGUF", 4); put<uint32_t>(ver); put<uint64_t>(nt); put<uint64_t>(nkv); }
+  void kv_key(const std::string& k, ms::KvType t) { str(k); put<uint32_t>((uint32_t)t); }
+  bool write(const std::string& path) const {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) return false;
+    out.write((const char*)b.data(), (std::streamsize)b.size());
+    return out.good();
+  }
+};
+
+void test_read_gguf_metadata() {
+  const std::string base = "/tmp/macseek_test_gguf_meta_" + std::to_string(getpid());
+
+  // 1) Valid GGUF v3 with scalars, strings, flat arrays, nested array, and non-zero tensor count (no tensor data)
+  {
+    TempFile tf(base + "_valid.gguf");
+    GgufBuf g;
+    g.header(3, /*nt=*/5, /*nkv=*/7);
+
+    // unrequested scalar (I32)
+    g.kv_key("skip.i32", ms::KvType::I32);
+    g.put<int32_t>(-42);
+
+    // unrequested string
+    g.kv_key("skip.str", ms::KvType::STR);
+    g.str("skip-me-payload");
+
+    // unrequested nested array: ARR of ARR of STR + ARR of I32
+    g.kv_key("skip.nested", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::ARR);
+    g.put<uint64_t>(2);
+    // inner 0: ARR of STR ["a", "bb"]
+    g.put<uint32_t>((uint32_t)ms::KvType::STR);
+    g.put<uint64_t>(2);
+    g.str("a");
+    g.str("bb");
+    // inner 1: ARR of STR ["ccc"]
+    g.put<uint32_t>((uint32_t)ms::KvType::STR);
+    g.put<uint64_t>(1);
+    g.str("ccc");
+
+    // requested string
+    g.kv_key("want.str", ms::KvType::STR);
+    g.str("gpt2");
+
+    // requested bool
+    g.kv_key("want.bool", ms::KvType::BOOL);
+    g.put<uint8_t>(1);
+
+    // requested string array
+    g.kv_key("want.tokens", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::STR);
+    g.put<uint64_t>(3);
+    g.str("t0");
+    g.str("t1");
+    g.str("t2");
+
+    // requested int array
+    g.kv_key("want.ints", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::I64);
+    g.put<uint64_t>(3);
+    g.put<int64_t>(10);
+    g.put<int64_t>(-20);
+    g.put<int64_t>(3000000000LL);
+
+    CHECK(g.write(tf.path), "write valid synthetic gguf");
+
+    // Filtered read: must skip unrequested keys (including nested array) and stop before tensor table
+    std::unordered_set<std::string> filter = {"want.str", "want.bool", "want.tokens", "want.ints", "absent.key"};
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(ms::read_gguf_metadata(tf.path, &filter, kv, &err), "filtered read failed: %s", err.c_str());
+    CHECK(kv.size() == 4, "filtered kv count %zu", kv.size());
+    CHECK(!kv.count("skip.i32") && !kv.count("skip.str") && !kv.count("skip.nested"), "skipped keys leaked");
+    CHECK(kv["want.str"].type == ms::KvType::STR && kv["want.str"].s == "gpt2", "want.str");
+    CHECK(kv["want.bool"].type == ms::KvType::BOOL && kv["want.bool"].i == 1, "want.bool");
+    CHECK(kv["want.tokens"].type == ms::KvType::ARR && kv["want.tokens"].as.size() == 3 &&
+          kv["want.tokens"].as[2] == "t2", "want.tokens");
+    CHECK(kv["want.ints"].type == ms::KvType::ARR && kv["want.ints"].ai.size() == 3 &&
+          kv["want.ints"].ai[1] == -20 && kv["want.ints"].ai[2] == 3000000000LL, "want.ints");
+
+    // Unfiltered read: decodes all 7 keys including the nested array
+    std::unordered_map<std::string, ms::KvValue> all;
+    CHECK(ms::read_gguf_metadata(tf.path, nullptr, all, &err), "unfiltered read failed: %s", err.c_str());
+    CHECK(all.size() == 7, "unfiltered kv count %zu", all.size());
+    CHECK(all["skip.nested"].type == ms::KvType::ARR && all["skip.nested"].arr_type == ms::KvType::ARR &&
+          all["skip.nested"].aa.size() == 2 && all["skip.nested"].aa[0].as.size() == 2 &&
+          all["skip.nested"].aa[1].as[0] == "ccc", "nested array decode");
+  }
+
+  // 2) Missing file -> false + non-empty err, no abort
+  {
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(base + "_does_not_exist.gguf", nullptr, kv, &err), "missing file should fail");
+    CHECK(!err.empty(), "missing file should set err");
+  }
+
+  // 3) Bad magic -> false + non-empty err, no abort
+  {
+    TempFile tf(base + "_bad_magic.gguf");
+    GgufBuf g;
+    g.raw("NOPE", 4);
+    g.put<uint32_t>(3);
+    g.put<uint64_t>(0);
+    g.put<uint64_t>(0);
+    CHECK(g.write(tf.path), "write bad magic");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "bad magic should fail");
+    CHECK(!err.empty(), "bad magic should set err");
+  }
+
+  // 4) Unsupported version (< 2) -> false + non-empty err, no abort
+  {
+    TempFile tf(base + "_bad_ver.gguf");
+    GgufBuf g;
+    g.header(1, 0, 0);
+    CHECK(g.write(tf.path), "write bad version");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "v1 should fail");
+    CHECK(!err.empty(), "v1 should set err");
+  }
+
+  // 5) Truncated header -> false + non-empty err, no abort
+  {
+    TempFile tf(base + "_trunc_hdr.gguf");
+    GgufBuf g;
+    g.raw("GGUF", 4);
+    g.put<uint32_t>(3);
+    CHECK(g.write(tf.path), "write truncated header");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "truncated header should fail");
+    CHECK(!err.empty(), "truncated header should set err");
+  }
+
+  // 6) Truncated KV array -> false + non-empty err, no abort
+  {
+    TempFile tf(base + "_trunc_kv.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.kv_key("big.arr", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::U32);
+    g.put<uint64_t>(1000);  // claims 4000 bytes, none follow
+    CHECK(g.write(tf.path), "write truncated kv");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "truncated array should fail");
+    CHECK(!err.empty(), "truncated array should set err");
+  }
+
+  // 7) Unknown KV type -> false + non-empty err, no abort
+  {
+    TempFile tf(base + "_bad_type.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.str("bad.key");
+    g.put<uint32_t>(99);
+    CHECK(g.write(tf.path), "write bad kv type");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "unknown kv type should fail");
+    CHECK(!err.empty(), "unknown kv type should set err");
+  }
+}
+}  // namespace
+
 int main() {
   // type table sanity
   CHECK(ms::type_bytes(ms::GType::IQ1_S, 256) == 50, "IQ1_S size");
@@ -28,8 +214,14 @@ int main() {
   CHECK(ms::Gguf::expand_splits("/a/b-00002-of-00005.gguf").size() == 5, "expand");
   CHECK(ms::Gguf::expand_splits("/a/b.gguf").size() == 1, "expand single");
 
+  test_read_gguf_metadata();
+
   std::string path = ms::Gguf::default_model_path();
-  if (!ms::Gguf::exists(path)) { printf("test_gguf: model not found (%s), SKIP\n", path.c_str()); return 0; }
+  if (!ms::Gguf::exists(path)) {
+    printf("test_gguf: metadata unit checks %s; model not found (%s), SKIP model checks\n",
+           fails ? "FAILED" : "OK", path.c_str());
+    return fails ? 1 : 0;
+  }
   ms::Timer t;
   ms::Gguf g(path);
   double ms_parse = t.ms();

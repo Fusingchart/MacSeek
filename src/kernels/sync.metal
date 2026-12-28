@@ -5,14 +5,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Publish a monotone value to the CPU: flag = v (after all previous writes of this thread are visible).
-kernel void sync_publish(device atomic_uint* flag [[buffer(0)]], constant uint& v [[buffer(1)]],
-                         uint tid [[thread_position_in_grid]]) {
-  if (tid != 0) return;
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  atomic_store_explicit(flag, v, memory_order_relaxed);
-}
-
 struct SyncWaitArgs {
   uint want;        // wait until *go >= want
   uint max_spin;    // bound (iterations of the poll loop); on timeout stat[0]++ and the table is NOT copied
