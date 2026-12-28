@@ -59,10 +59,18 @@ main.nosettings .chat { border-right: none; }
 .msg .who .n { font-size: 22px; font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
-.msg .tools { display: flex; gap: 0; margin-top: 12px; }
+.msg .tools { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin-top: 12px; }
+.msg .tool-group { display: inline-flex; align-items: stretch; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
-.msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.msg .tools button.primary { background: var(--ink); color: var(--paper); font-weight: 700; }
+.msg .tools button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.msg .tools button:disabled { color: var(--mute); cursor: default; }
+.msg .tools .branch-pos { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px;
+  letter-spacing: .06em; margin-right: -1px; font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; user-select: none; }
+.inline-edit { display: block; width: 100%; border: var(--rule); padding: 10px 12px; background: var(--paper); color: var(--ink);
+  resize: vertical; min-height: 76px; outline: none; line-height: 1.55; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
@@ -228,7 +236,232 @@ const store = {
   set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
 };
 let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
-let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+
+// ---------- transcript tree ----------
+let idSeq = 0;
+function genId() {
+  let id;
+  do { id = "n_" + Date.now().toString(36) + "_" + (++idSeq).toString(36) + "_" + Math.random().toString(36).slice(2, 6); }
+  while (tree && tree.nodes && tree.nodes[id]);
+  return id;
+}
+function emptyTree() { return { version: 2, nodes: {}, rootIds: [], activeLeafId: null }; }
+function sanitizeNodeData(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.role !== "user" && raw.role !== "assistant") return null;
+  const n = {
+    id: typeof raw.id === "string" && raw.id ? raw.id : null,
+    parentId: typeof raw.parentId === "string" && raw.parentId ? raw.parentId : null,
+    role: raw.role,
+    content: typeof raw.content === "string" ? raw.content : "",
+    children: Array.isArray(raw.children) ? raw.children.filter((c) => typeof c === "string" && c) : [],
+    lastChildId: typeof raw.lastChildId === "string" && raw.lastChildId ? raw.lastChildId : null,
+  };
+  if (typeof raw.reasoning === "string" && raw.reasoning) n.reasoning = raw.reasoning;
+  if (raw.meta && typeof raw.meta === "object") n.meta = raw.meta;
+  if (typeof raw.error === "string" && raw.error) n.error = raw.error;
+  return n;
+}
+function loadTree(raw) {
+  if (!raw) return { tree: emptyTree(), migrated: false };
+  // Migrate legacy flat msgs array into a single linear branch
+  if (Array.isArray(raw)) {
+    const t = emptyTree();
+    let prevId = null;
+    for (const item of raw) {
+      const n = sanitizeNodeData(item);
+      if (!n) continue;
+      const id = "m_" + (++idSeq);
+      n.id = id; n.parentId = prevId; n.children = []; n.lastChildId = null;
+      t.nodes[id] = n;
+      if (prevId) {
+        t.nodes[prevId].children.push(id);
+        t.nodes[prevId].lastChildId = id;
+      } else {
+        t.rootIds.push(id);
+      }
+      prevId = id;
+    }
+    t.activeLeafId = prevId;
+    return { tree: t, migrated: true };
+  }
+  if (typeof raw !== "object" || !raw.nodes || typeof raw.nodes !== "object") return { tree: emptyTree(), migrated: false };
+  const t = emptyTree();
+  // Pass 1: copy valid nodes
+  for (const [key, val] of Object.entries(raw.nodes)) {
+    const n = sanitizeNodeData(val);
+    if (!n) continue;
+    n.id = key;
+    t.nodes[key] = n;
+  }
+  // Pass 2: validate parentId (exists & acyclic)
+  for (const n of Object.values(t.nodes)) {
+    if (n.parentId && !t.nodes[n.parentId]) n.parentId = null;
+  }
+  for (const n of Object.values(t.nodes)) {
+    const seen = new Set([n.id]);
+    let cur = n.parentId;
+    while (cur) {
+      if (seen.has(cur)) { n.parentId = null; break; }
+      seen.add(cur);
+      cur = t.nodes[cur] ? t.nodes[cur].parentId : null;
+    }
+  }
+  // Pass 3: rebuild valid ordered children & rootIds without duplicates
+  const rawRoots = Array.isArray(raw.rootIds) ? raw.rootIds : [];
+  const rootSet = new Set();
+  for (const rid of rawRoots) {
+    if (typeof rid === "string" && t.nodes[rid] && t.nodes[rid].parentId === null && !rootSet.has(rid)) {
+      rootSet.add(rid); t.rootIds.push(rid);
+    }
+  }
+  for (const n of Object.values(t.nodes)) {
+    const validChildren = [];
+    const cSet = new Set();
+    for (const cid of n.children) {
+      if (t.nodes[cid] && t.nodes[cid].parentId === n.id && !cSet.has(cid)) {
+        cSet.add(cid); validChildren.push(cid);
+      }
+    }
+    n.children = validChildren;
+  }
+  for (const n of Object.values(t.nodes)) {
+    if (n.parentId === null) {
+      if (!rootSet.has(n.id)) { rootSet.add(n.id); t.rootIds.push(n.id); }
+    } else {
+      const p = t.nodes[n.parentId];
+      if (!p.children.includes(n.id)) p.children.push(n.id);
+    }
+  }
+  for (const n of Object.values(t.nodes)) {
+    if (!n.lastChildId || !n.children.includes(n.lastChildId)) n.lastChildId = n.children.length ? n.children[n.children.length - 1] : null;
+  }
+  // Pass 4: validate activeLeafId
+  if (typeof raw.activeLeafId === "string" && t.nodes[raw.activeLeafId]) {
+    t.activeLeafId = raw.activeLeafId;
+  } else if (t.rootIds.length) {
+    let cur = t.rootIds[t.rootIds.length - 1];
+    const seen = new Set();
+    while (cur && t.nodes[cur] && !seen.has(cur)) {
+      seen.add(cur);
+      const node = t.nodes[cur];
+      const next = node.lastChildId && node.children.includes(node.lastChildId) ? node.lastChildId : node.children[node.children.length - 1];
+      if (!next) break;
+      cur = next;
+    }
+    t.activeLeafId = cur || null;
+  }
+  return { tree: t, migrated: false };
+}
+let tree = emptyTree();
+{
+  const loaded = loadTree(store.get("chat", null));
+  tree = loaded.tree;
+  if (loaded.migrated) store.set("chat", tree);
+}
+let editingId = null;
+let activeGenId = null;
+
+function getActivePath() {
+  const path = [];
+  const seen = new Set();
+  let cur = tree.activeLeafId;
+  while (cur && tree.nodes[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    path.push(tree.nodes[cur]);
+    cur = tree.nodes[cur].parentId;
+  }
+  path.reverse();
+  return path;
+}
+function getSiblings(node) {
+  if (!node) return [];
+  return node.parentId && tree.nodes[node.parentId] ? tree.nodes[node.parentId].children : tree.rootIds;
+}
+function descendToLeaf(nodeId) {
+  let cur = nodeId;
+  const seen = new Set();
+  while (cur && tree.nodes[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    const n = tree.nodes[cur];
+    if (!n.children || !n.children.length) break;
+    const next = n.lastChildId && n.children.includes(n.lastChildId) ? n.lastChildId : n.children[n.children.length - 1];
+    if (!next || !tree.nodes[next]) break;
+    cur = next;
+  }
+  return cur;
+}
+function markPathToRoot(leafId) {
+  let cur = leafId;
+  const seen = new Set();
+  while (cur && tree.nodes[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    const n = tree.nodes[cur];
+    if (n.parentId && tree.nodes[n.parentId]) tree.nodes[n.parentId].lastChildId = cur;
+    cur = n.parentId;
+  }
+}
+function addNode(parentId, fields) {
+  const id = genId();
+  const node = Object.assign({ id, parentId: parentId || null, children: [], lastChildId: null }, fields);
+  tree.nodes[id] = node;
+  if (parentId && tree.nodes[parentId]) {
+    tree.nodes[parentId].children.push(id);
+    tree.nodes[parentId].lastChildId = id;
+  } else {
+    node.parentId = null;
+    tree.rootIds.push(id);
+  }
+  tree.activeLeafId = id;
+  markPathToRoot(id);
+  return node;
+}
+function subtreeContains(rootId, targetId) {
+  if (!rootId || !targetId) return false;
+  const stack = [rootId];
+  const seen = new Set();
+  while (stack.length) {
+    const id = stack.pop();
+    if (id === targetId) return true;
+    if (seen.has(id) || !tree.nodes[id]) continue;
+    seen.add(id);
+    for (const c of tree.nodes[id].children) stack.push(c);
+  }
+  return false;
+}
+function deleteSubtree(nodeId) {
+  const node = tree.nodes[nodeId];
+  if (!node) return;
+  const parentId = node.parentId;
+  const siblings = getSiblings(node);
+  const oldIdx = siblings.indexOf(nodeId);
+  if (editingId && subtreeContains(nodeId, editingId)) editingId = null;
+  // Remove node and all descendants
+  const stack = [nodeId];
+  const seen = new Set();
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id) || !tree.nodes[id]) continue;
+    seen.add(id);
+    for (const c of tree.nodes[id].children) stack.push(c);
+    delete tree.nodes[id];
+  }
+  if (oldIdx >= 0) siblings.splice(oldIdx, 1);
+  if (parentId && tree.nodes[parentId]) {
+    const p = tree.nodes[parentId];
+    if (p.lastChildId === nodeId) p.lastChildId = siblings.length ? siblings[Math.min(oldIdx, siblings.length - 1)] : null;
+  }
+  if (siblings.length) {
+    const pick = siblings[oldIdx > 0 ? oldIdx - 1 : 0];
+    tree.activeLeafId = descendToLeaf(pick);
+    markPathToRoot(tree.activeLeafId);
+  } else if (parentId && tree.nodes[parentId]) {
+    tree.activeLeafId = parentId;
+    markPathToRoot(parentId);
+  } else {
+    tree.activeLeafId = null;
+  }
+}
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
@@ -319,45 +552,155 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
-function msgHtml(m, idx, live) {
+function branchHtml(m, disabled) {
+  const sibs = getSiblings(m);
+  if (sibs.length <= 1) return "";
+  const idx = sibs.indexOf(m.id);
+  const disPrev = disabled || idx <= 0 ? " disabled" : "";
+  const disNext = disabled || idx >= sibs.length - 1 ? " disabled" : "";
+  return `<button data-act="prev" data-id="${m.id}"${disPrev} aria-label="Previous branch">&lt;</button>` +
+    `<span class="branch-pos">${idx + 1} / ${sibs.length}</span>` +
+    `<button data-act="next" data-id="${m.id}"${disNext} aria-label="Next branch">&gt;</button>`;
+}
+function msgHtml(m, idx, live, isLatest) {
   const who = m.role === "user" ? "USER" : "MODEL";
+  const dis = busy ? " disabled" : "";
+  const isEditing = !live && editingId === m.id;
   let body = "";
-  if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
-    body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
+  let tools = "";
+  if (isEditing) {
+    body = `<textarea class="inline-edit" data-edit-id="${m.id}" rows="3">${esc(m.content || "")}</textarea>`;
+    const editBtns = m.role === "user"
+      ? `<button class="primary" data-act="save-send" data-id="${m.id}"${dis}>SAVE &amp; SEND</button>` +
+        `<button data-act="save-edit" data-id="${m.id}"${dis}>SAVE</button>` +
+        `<button data-act="cancel-edit" data-id="${m.id}"${dis}>CANCEL</button>`
+      : `<button class="primary" data-act="save-edit" data-id="${m.id}"${dis}>SAVE</button>` +
+        `<button data-act="cancel-edit" data-id="${m.id}"${dis}>CANCEL</button>`;
+    const br = branchHtml(m, busy);
+    tools = `<div class="tools"><div class="tool-group">${editBtns}</div>${br ? `<div class="tool-group">${br}</div>` : ""}</div>`;
   } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+    if (m.role === "assistant") {
+      if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
+      if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
+      body += m.content ? md(m.content) : "";
+      if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
+      if (live) body += `<span class="cursor"></span>`;
+      else body += metaHtml(m.meta);
+    } else {
+      body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+    }
+    if (!live) {
+      const br = branchHtml(m, busy);
+      const canContinue = m.role === "assistant" && isLatest && m.meta && (m.meta.finish === "length" || m.meta.finish === "stopped");
+      const btns = m.role === "assistant"
+        ? (canContinue ? `<button class="primary" data-act="continue" data-id="${m.id}"${dis}>CONTINUE</button>` : "") +
+          `<button data-act="copy" data-id="${m.id}"${dis}>COPY</button>` +
+          `<button data-act="edit" data-id="${m.id}"${dis}>EDIT</button>` +
+          `<button data-act="regen" data-id="${m.id}"${dis}>REGEN</button>` +
+          `<button data-act="del" data-id="${m.id}"${dis}>DELETE</button>`
+        : `<button data-act="copy" data-id="${m.id}"${dis}>COPY</button>` +
+          `<button data-act="edit" data-id="${m.id}"${dis}>EDIT</button>` +
+          `<button data-act="del" data-id="${m.id}"${dis}>DELETE</button>`;
+      tools = `<div class="tools"><div class="tool-group">${br}${btns}</div></div>`;
+    }
   }
-  const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+  return `<div class="msg ${m.role}" data-id="${m.id}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
 }
 function render() {
   const log = $("#log");
-  if (!msgs.length) {
+  const path = getActivePath();
+  if (!path.length) {
     log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
+  log.innerHTML = path.map((m, i) => msgHtml(m, i, busy && m.id === activeGenId, i === path.length - 1)).join("");
   if (atBottom || busy) log.scrollTop = log.scrollHeight;
 }
 let renderQueued = false;
 function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
-function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
+function save() {
+  const cleanNodes = {};
+  for (const [id, n] of Object.entries(tree.nodes)) {
+    const { progress, progressPct, ...clean } = n;
+    cleanNodes[id] = clean;
+  }
+  store.set("chat", { version: 2, nodes: cleanNodes, rootIds: tree.rootIds, activeLeafId: tree.activeLeafId });
+}
+
+function focusInlineEditor(id) {
+  const ta = document.querySelector(`.inline-edit[data-edit-id="${id}"]`);
+  if (!ta) return;
+  ta.style.height = "auto";
+  ta.style.height = Math.min(Math.max(ta.scrollHeight + 4, 76), Math.max(innerHeight * 0.4, 160)) + "px";
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+}
+function commitInlineEdit(nodeId, sendAfter) {
+  const node = tree.nodes[nodeId];
+  const ta = document.querySelector(`.inline-edit[data-edit-id="${nodeId}"]`);
+  if (!node || !ta) return;
+  const text = ta.value;
+  if (!text.trim()) return;
+  const fields = { role: node.role, content: text };
+  if (node.role === "assistant" && node.reasoning) fields.reasoning = node.reasoning;
+  addNode(node.parentId, fields);
+  editingId = null;
+  save();
+  render();
+  if (sendAfter && node.role === "user") generate();
+}
 
 $("#log").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]"); if (!b || busy) return;
-  const i = Number(b.dataset.i), act = b.dataset.act;
-  if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
-  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
-  if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+  const b = e.target.closest("button[data-act]"); if (!b || busy || b.disabled) return;
+  const id = b.dataset.id, act = b.dataset.act;
+  const node = tree.nodes[id]; if (!node) return;
+  if (act === "copy") {
+    try { await navigator.clipboard.writeText(node.content || ""); } catch {}
+    b.textContent = "COPIED"; setTimeout(() => { if (b.isConnected) b.textContent = "COPY"; }, 900);
+    return;
+  }
+  if (act === "prev" || act === "next") {
+    const sibs = getSiblings(node);
+    const idx = sibs.indexOf(id);
+    const nextIdx = act === "prev" ? idx - 1 : idx + 1;
+    if (nextIdx < 0 || nextIdx >= sibs.length) return;
+    editingId = null;
+    tree.activeLeafId = descendToLeaf(sibs[nextIdx]);
+    markPathToRoot(tree.activeLeafId);
+    save(); render(); return;
+  }
+  if (act === "edit") {
+    editingId = id; render(); focusInlineEditor(id); return;
+  }
+  if (act === "cancel-edit") {
+    editingId = null; render(); return;
+  }
+  if (act === "save-edit") { commitInlineEdit(id, false); return; }
+  if (act === "save-send") { commitInlineEdit(id, true); return; }
+  if (act === "del") { deleteSubtree(id); save(); render(); return; }
+  if (act === "regen") {
+    editingId = null;
+    const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
+    save(); render();
+    generate({ targetNode: sibling });
+    return;
+  }
+  if (act === "continue") {
+    editingId = null;
+    generate({ continueNode: node });
+  }
+});
+$("#log").addEventListener("keydown", (e) => {
+  const ta = e.target.closest(".inline-edit");
+  if (!ta || busy) return;
+  if (e.key === "Escape") { e.preventDefault(); editingId = null; render(); return; }
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    e.preventDefault();
+    const id = ta.dataset.editId;
+    const node = tree.nodes[id];
+    if (node) commitInlineEdit(id, node.role === "user");
+  }
 });
 
 // ---------- generation ----------
@@ -367,22 +710,48 @@ function setBusy(b) {
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
 }
-function buildBody() {
+function buildBody({ continueNode = null, excludeId = null } = {}) {
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
-  for (const m of msgs) if (m.content || m.role === "user") out.push({ role: m.role, content: m.content });
+  const path = getActivePath();
+  for (const m of path) {
+    if (excludeId && m.id === excludeId) continue;
+    if (continueNode && m.id === continueNode.id) {
+      out.push({ role: "assistant", content: m.content || "", wo_eos: true });
+    } else if (m.content || m.role === "user") {
+      out.push({ role: m.role, content: m.content });
+    }
+  }
+  const kw = continueNode
+    ? { thinking_mode: "chat", add_generation_prompt: false }
+    : { thinking_mode: prefs.mode };
   const body = {
     model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
-    chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
+    chat_template_kwargs: kw, reasoning_effort: prefs.effort,
   };
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
   const stop = prefs.stop.split(",").map((s) => s.trim()).filter(Boolean);
   if (stop.length) body.stop = stop;
   return body;
 }
-async function generate() {
-  const a = { role: "assistant", content: "", reasoning: "" };
-  msgs.push(a); setBusy(true); render();
+async function generate({ targetNode = null, continueNode = null } = {}) {
+  editingId = null;
+  let a;
+  let prevFinish = null;
+  if (continueNode) {
+    a = continueNode;
+    prevFinish = a.meta && a.meta.finish ? a.meta.finish : null;
+    if (a.meta) delete a.meta.finish;
+    delete a.error;
+    if (typeof a.reasoning !== "string") a.reasoning = "";
+    if (typeof a.content !== "string") a.content = "";
+  } else if (targetNode) {
+    a = targetNode;
+  } else {
+    a = addNode(tree.activeLeafId, { role: "assistant", content: "", reasoning: "" });
+  }
+  activeGenId = a.id;
+  setBusy(true); render();
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
   poll = setInterval(async () => {
@@ -395,7 +764,8 @@ async function generate() {
     } catch {}
   }, 700);
   try {
-    const r = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildBody()), signal: ctrl.signal });
+    const reqBody = continueNode ? buildBody({ continueNode: a }) : buildBody({ excludeId: a.id });
+    const r = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody), signal: ctrl.signal });
     if (!r.ok) throw new Error((await r.text()).slice(0, 300));
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -411,7 +781,7 @@ async function generate() {
           const ch = j.choices && j.choices[0];
           if (ch && ch.delta) {
             if (ch.delta.reasoning_content || ch.delta.content) { if (first == null) first = performance.now() - t0; delete a.progress; }
-            if (ch.delta.reasoning_content) a.reasoning += ch.delta.reasoning_content;
+            if (ch.delta.reasoning_content) a.reasoning = (a.reasoning || "") + ch.delta.reasoning_content;
             if (ch.delta.content) a.content += ch.delta.content;
             if (ch.delta.tool_calls) a.content += "\n```json\n" + JSON.stringify(ch.delta.tool_calls, null, 2) + "\n```";
           }
@@ -422,12 +792,17 @@ async function generate() {
       }
     }
   } catch (e) {
-    if (e.name !== "AbortError") a.error = String(e.message || e);
-    else a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    if (e.name !== "AbortError") {
+      a.error = String(e.message || e);
+      if (continueNode && prevFinish && !(a.meta && a.meta.finish)) a.meta = Object.assign(a.meta || {}, { finish: prevFinish });
+    } else {
+      a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    }
   } finally {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
+    activeGenId = null;
     setBusy(false); ctrl = null; save(); render(); refreshStats();
   }
 }
@@ -435,17 +810,22 @@ $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  editingId = null;
+  addNode(tree.activeLeafId, { role: "user", content: text });
+  $("#input").value = ""; autosize(); save(); generate();
 });
 const input = $("#input");
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && busy) ctrl && ctrl.abort();
+  if (e.key === "Escape") {
+    if (busy) ctrl && ctrl.abort();
+    else if (editingId) { editingId = null; render(); }
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+$("#newchat").addEventListener("click", () => { if (busy) return; tree = emptyTree(); editingId = null; save(); render(); input.focus(); });
 
 // ---------- engine status ----------
 async function refreshStats() {
