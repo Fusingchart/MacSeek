@@ -144,6 +144,48 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   header .status > span:nth-child(n+3) { display: none; }
 }
+
+@media (forced-colors: active) {
+  .dot { forced-color-adjust: none; background: CanvasText; }
+  .dot.off { background: Canvas; outline: 1px solid CanvasText; }
+  .progress i { forced-color-adjust: none; background: Highlight; }
+  header .acts button[aria-pressed="true"],
+  .seg button[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: CanvasText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .msg.user .who {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: CanvasText;
+    border-left: 4px solid Highlight;
+  }
+  #input:focus,
+  .field input:focus,
+  textarea.box:focus {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  header .acts button:focus-visible,
+  .seg button:focus-visible,
+  .row-btns button:focus-visible,
+  #send:focus-visible,
+  .msg .tools button:focus-visible,
+  details.think summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  header .acts button[aria-pressed="true"]:focus-visible,
+  .seg button[aria-pressed="true"]:focus-visible {
+    outline: 2px solid HighlightText;
+    outline-offset: -4px;
+  }
+}
 </style>
 </head>
 <body>
