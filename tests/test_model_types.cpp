@@ -496,10 +496,10 @@ void test_validate_gguf_types() {
     CHECK(contains(err, "14"));
   }
 
-  // 18. Unsupported non-F32 types across every raw-F32 role (norms, HC weights, sinks, router, biases, Engram gate).
+  // 18. Unsupported non-F32 types across every raw-F32 role (norms, HC weights, sinks, biases, Engram gate).
   for (const char* name : {"output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight",
                            "blk.0.attn_q_a_norm.weight", "blk.0.attn_kv_a_norm.weight", "blk.0.attn_sinks.weight",
-                           "blk.0.ffn_gate_inp.weight", "blk.0.exp_probs_b.bias", "blk.0.exp_probs_b_vl.bias",
+                           "blk.0.exp_probs_b.bias", "blk.0.exp_probs_b_vl.bias",
                            "blk.0.hc_attn_fn.weight", "blk.0.hc_attn_scale.weight", "blk.0.hc_attn_base.weight",
                            "blk.0.hc_ffn_fn.weight", "blk.0.hc_ffn_scale.weight", "blk.0.hc_ffn_base.weight",
                            "blk.1.engram_gate.weight", "blk.2.attn_compressor_norm.weight",
@@ -511,6 +511,14 @@ void test_validate_gguf_types() {
     CHECK(contains(err, name));
     CHECK(contains(err, "BF16"));
     CHECK(contains(err, "30"));
+  }
+
+  // 18b. The router may be stored as BF16 and is widened to F32 at load.
+  {
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.0.ffn_gate_inp.weight", GType::BF16);
+    std::string err;
+    CHECK(run(specs, 3, &err));
   }
 
   // 19. Missing required tensors (MoE, raw F32, and source-layer projections/norms).

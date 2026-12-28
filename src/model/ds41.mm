@@ -258,6 +258,13 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
     }
     return true;
   };
+  auto check_router = [&](const TensorInfo* t) -> bool {
+    if (t->type != GType::F32 && t->type != GType::BF16) {
+      return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                  " (supported: F32, BF16)");
+    }
+    return true;
+  };
   auto check_idx_k = [&](const TensorInfo* t) -> bool {
     if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
       return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
@@ -309,7 +316,11 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       if (!check_role(ln(l, s), true, check_linear)) return false;
     }
     for (const char* s : kReqF32) {
-      if (!check_role(ln(l, s), true, check_f32)) return false;
+      if (std::string(s) == "ffn_gate_inp.weight") {
+        if (!check_role(ln(l, s), true, check_router)) return false;
+      } else if (!check_role(ln(l, s), true, check_f32)) {
+        return false;
+      }
     }
     if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
 
@@ -454,6 +465,31 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
   }
   const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
+  {  // Some packs (e.g. ISTA-DASLab GSQ-RCO IQ2_XXS) store ffn_gate_inp as BF16; widen to F32 once at load.
+    int need = 0;
+    for (int l = 0; l < cfg_.n_layers; l++)
+      if (P.L[l].gate_inp && P.L[l].gate_inp.t == QType::BF16) need++;
+    if (need > 0) {
+      const size_t n_el = 384ull * 5120ull;
+      Buffer all = d.alloc(n_el * 4 * (size_t)need, "gate_inp_f32");
+      int slot = 0;
+      for (int l = 0; l < cfg_.n_layers; l++) {
+        W& gi = P.L[l].gate_inp;
+        if (!gi || gi.t != QType::BF16) continue;
+        if (gi.rows != 384 || gi.cols != 5120) {
+          fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d]\n", gi.rows, gi.cols);
+          abort();
+        }
+        const uint16_t* src = (const uint16_t*)gi.b.cpu();
+        uint32_t* dst = (uint32_t*)all.cpu() + (size_t)slot * n_el;
+        for (size_t i = 0; i < n_el; i++) dst[i] = ((uint32_t)src[i]) << 16;
+        gi.b = all.sub((size_t)slot * n_el * 4, n_el * 4);
+        gi.t = QType::F32;
+        slot++;
+      }
+      if (p_->weights_resident) d.add_resident({all});
+    }
+  }
   {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
     const size_t n_el = 384ull * 5120ull;
     bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
