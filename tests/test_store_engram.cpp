@@ -26,7 +26,9 @@ int main() {
     FILE* f = fopen(path.c_str(), "wb"); fwrite(b.data(), 1, b.size(), f); fclose(f);
   }
   int fd = open(path.c_str(), O_RDONLY);
+#ifdef __APPLE__
   fcntl(fd, F_NOCACHE, 1);
+#endif
   auto check_rows = [&](const std::vector<uint64_t>& rows, const std::vector<uint8_t>& out) {
     for (size_t i = 0; i < rows.size(); i++)
       for (uint32_t j = 0; j < RB; j++)
@@ -46,7 +48,8 @@ int main() {
     f.fetch_sync(rows.data(), rows.size(), out.data());
     CHECK(check_rows(rows, out), "mode %s decode rows", ms::engram_mode_name(o.mode));
     auto s1 = f.stats();
-    CHECK(s1.rows == rows.size() && s1.unique < rows.size() && s1.cache_hits == 0, "dedupe: rows %llu unique %llu", s1.rows, s1.unique);
+    CHECK(s1.rows == rows.size() && s1.unique < rows.size() && s1.cache_hits == 0, "dedupe: rows %llu unique %llu",
+          (unsigned long long)s1.rows, (unsigned long long)s1.unique);
     // same rows again: all from cache, no reads
     std::fill(out.begin(), out.end(), 0);
     f.fetch_sync(rows.data(), rows.size(), out.data());
@@ -61,7 +64,8 @@ int main() {
     CHECK(t.ready() && t.latency_ms() >= 0 && check_rows(big, bo), "mode %s batch", ms::engram_mode_name(o.mode));
     auto s3 = f.stats();
     printf("mode %-5s: decode %zu rows -> %llu unique, %llu reads; batch 20000 rows -> %llu reads, %.1f MB read, %.2f ms\n",
-           ms::engram_mode_name(o.mode), rows.size(), s1.unique, s1.reads, s3.reads - s2.reads, (s3.bytes_read - s2.bytes_read) / 1e6, t.latency_ms());
+           ms::engram_mode_name(o.mode), rows.size(), (unsigned long long)s1.unique, (unsigned long long)s1.reads,
+           (unsigned long long)(s3.reads - s2.reads), (s3.bytes_read - s2.bytes_read) / 1e6, t.latency_ms());
   }
   // no cache
   {

@@ -1,10 +1,12 @@
 // Pure-CPU unit tests for ms::IoPool: single/batch submit (empty & non-empty), cancellation, promotion,
-// queued_prefetch_requests, global tag==0 priority scheduling, on_chunk / scratch path, and error accounting.
+// queued_prefetch_requests, global tag==0 priority scheduling, on_chunk / scratch path, error accounting,
+// and parallel multi-chunk single-request worker wake-up.
 #include "store/io_pool.hpp"
 
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +66,11 @@ struct Latch {
     std::unique_lock<std::mutex> lk(mu);
     cv.wait(lk, [&] { return count <= 0; });
   }
+
+  bool wait_for_ms(int ms) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return count <= 0; });
+  }
 };
 
 struct Gate {
@@ -82,6 +89,11 @@ struct Gate {
   void wait_arrived() {
     std::unique_lock<std::mutex> lk(mu);
     cv.wait(lk, [&] { return arrived; });
+  }
+
+  bool wait_released_for_ms(int ms) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return released; });
   }
 
   void release() {
@@ -485,6 +497,139 @@ bool test_scratch_on_chunk_and_errors(const TempFile& tf) {
   return ok;
 }
 
+bool test_multi_chunk_single_request_wakeup(const TempFile& tf) {
+  bool ok = true;
+  constexpr int kWorkers = 8;
+  constexpr uint32_t kChunkLen = 256;
+  IoPool pool(kWorkers);
+
+  // 1. Deterministic warm-up barrier so every worker thread has entered run() before the test request.
+  {
+    std::vector<char> warm_buf((size_t)kWorkers * kChunkLen, 0);
+    Latch warm_arrived(kWorkers);
+    Gate warm_gate;
+    Latch warm_done(1);
+
+    auto warm = std::make_shared<IoRequest>();
+    for (int i = 0; i < kWorkers; i++) {
+      warm->chunks.push_back({tf.fd, (uint64_t)i * kChunkLen, kChunkLen, warm_buf.data() + (size_t)i * kChunkLen, 0});
+    }
+    warm->on_chunk = [&](IoRequest&, size_t, const char*, long long) {
+      warm_arrived.count_down();
+      warm_gate.wait_released_for_ms(5000);
+    };
+    warm->on_done = [&](IoRequest&) { warm_done.count_down(); };
+
+    pool.submit(warm);
+    ok &= warm_arrived.wait_for_ms(5000);
+    warm_gate.release();
+    ok &= warm_done.wait_for_ms(5000);
+  }
+
+  // 2. Single-request multi-chunk submit (n == kWorkers) wakes all workers concurrently.
+  {
+    std::vector<char> out((size_t)kWorkers * kChunkLen, 0);
+    Latch arrived(kWorkers);
+    Gate release_gate;
+    Latch done_latch(1);
+    std::atomic<int> in_flight{0}, max_concurrent{0}, gu_calls{0}, done_calls{0};
+    std::atomic<bool> timed_out{false};
+
+    auto req = std::make_shared<IoRequest>();
+    for (int i = 0; i < kWorkers; i++) {
+      uint32_t tag = (i < kWorkers / 2) ? 0u : 1u;
+      req->chunks.push_back({tf.fd, (uint64_t)i * kChunkLen, kChunkLen, out.data() + (size_t)i * kChunkLen, tag});
+    }
+    req->on_chunk = [&](IoRequest&, size_t, const char*, long long) {
+      int cur = in_flight.fetch_add(1) + 1;
+      int prev = max_concurrent.load();
+      while (cur > prev && !max_concurrent.compare_exchange_weak(prev, cur)) {}
+      arrived.count_down();
+      if (!release_gate.wait_released_for_ms(5000)) timed_out.store(true);
+      in_flight.fetch_sub(1);
+    };
+    req->on_gu_done = [&] { gu_calls++; };
+    req->on_done = [&](IoRequest&) {
+      done_calls++;
+      done_latch.count_down();
+    };
+
+    pool.submit(req);
+    const bool all_arrived = arrived.wait_for_ms(5000);
+    release_gate.release();
+    const bool completed = done_latch.wait_for_ms(5000);
+
+    ok &= all_arrived && completed && !timed_out.load();
+    ok &= max_concurrent.load() == kWorkers;
+    ok &= gu_calls.load() == 1 && done_calls.load() == 1;
+    ok &= req->bytes.load() == (uint64_t)kWorkers * kChunkLen && req->errors.load() == 0;
+    ok &= memcmp(out.data(), tf.data.data(), (size_t)kWorkers * kChunkLen) == 0;
+  }
+
+  // 3. Larger multi-chunk single request (n == 32) verifies on_chunk / on_gu_done / on_done ordering and data.
+  {
+    constexpr int kChunks = 32;
+    constexpr int kGuChunks = kChunks / 2;
+    std::vector<char> out((size_t)kChunks * kChunkLen, 0);
+    std::vector<std::atomic<int>> seen(kChunks);
+    for (int i = 0; i < kChunks; i++) seen[i].store(0);
+    Latch done_latch(1);
+    std::atomic<int> gu_chunks_done{0}, all_chunks_done{0}, gu_calls{0}, done_calls{0};
+    std::atomic<bool> gu_saw_all{false}, done_saw_all{false};
+
+    auto req = std::make_shared<IoRequest>();
+    for (int i = 0; i < kChunks; i++) {
+      uint32_t tag = (i < kGuChunks) ? 0u : 1u;
+      req->chunks.push_back({tf.fd, (uint64_t)i * kChunkLen, kChunkLen, out.data() + (size_t)i * kChunkLen, tag});
+    }
+    req->on_chunk = [&](IoRequest& r, size_t idx, const char* data, long long got) {
+      if (idx < (size_t)kChunks && got == kChunkLen && data == out.data() + idx * kChunkLen) {
+        seen[idx].fetch_add(1);
+      }
+      if (r.chunks[idx].tag == 0) gu_chunks_done.fetch_add(1, std::memory_order_acq_rel);
+      all_chunks_done.fetch_add(1, std::memory_order_acq_rel);
+    };
+    req->on_gu_done = [&] {
+      gu_calls++;
+      gu_saw_all.store(gu_chunks_done.load(std::memory_order_acquire) == kGuChunks);
+    };
+    req->on_done = [&](IoRequest&) {
+      done_calls++;
+      done_saw_all.store(all_chunks_done.load(std::memory_order_acquire) == kChunks);
+      done_latch.count_down();
+    };
+
+    pool.submit(req);
+    ok &= done_latch.wait_for_ms(5000);
+    ok &= gu_calls.load() == 1 && gu_saw_all.load();
+    ok &= done_calls.load() == 1 && done_saw_all.load();
+    ok &= req->bytes.load() == (uint64_t)kChunks * kChunkLen && req->errors.load() == 0;
+    for (int i = 0; i < kChunks; i++) ok &= seen[i].load() == 1;
+    ok &= memcmp(out.data(), tf.data.data(), (size_t)kChunks * kChunkLen) == 0;
+  }
+
+  // 4. Single-chunk (n == 1) with tag == 1 must not invoke on_gu_done.
+  {
+    std::vector<char> out(kChunkLen, 0);
+    Latch done_latch(1);
+    std::atomic<int> gu_calls{0}, done_calls{0};
+    auto req = std::make_shared<IoRequest>();
+    req->chunks.push_back({tf.fd, 512, kChunkLen, out.data(), 1});
+    req->on_gu_done = [&] { gu_calls++; };
+    req->on_done = [&](IoRequest&) {
+      done_calls++;
+      done_latch.count_down();
+    };
+    pool.submit(req);
+    ok &= done_latch.wait_for_ms(5000);
+    ok &= gu_calls.load() == 0 && done_calls.load() == 1;
+    ok &= memcmp(out.data(), tf.data.data() + 512, kChunkLen) == 0;
+  }
+
+  printf("multi_chunk_single_request_wakeup: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -495,6 +640,7 @@ int main() {
   ok &= test_promote_and_queued_prefetch(tf);
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
+  ok &= test_multi_chunk_single_request_wakeup(tf);
   printf(ok ? "test_store_io_pool: ALL OK\n" : "test_store_io_pool: FAILED\n");
   return ok ? 0 : 1;
 }

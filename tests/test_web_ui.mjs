@@ -254,6 +254,8 @@ function createHarness(initialMsgs = []) {
 
   const document = {
     documentElement: new MockElement("html"),
+    body: new MockElement("body"),
+    execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
@@ -284,6 +286,7 @@ function createHarness(initialMsgs = []) {
   });
 
   const copied = [];
+  let clipboardImpl = async (t) => copied.push(t);
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
@@ -293,7 +296,7 @@ function createHarness(initialMsgs = []) {
       setItem: (k, v) => storage.set(k, String(v)),
     },
     navigator: {
-      clipboard: { writeText: async (t) => copied.push(t) },
+      clipboard: { writeText: (t) => clipboardImpl(t) },
     },
     matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
@@ -333,6 +336,7 @@ function createHarness(initialMsgs = []) {
     byId,
     document,
     copied,
+    setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
     setFetch: (fn) => { fetchImpl = fn; },
@@ -787,4 +791,86 @@ test("web/index.html uses CSS theme variables rather than hardcoded hex colors o
     .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
     .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
   assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+});
+
+test("copy and copy-code work while busy and fall back to execCommand when clipboard rejects", async () => {
+  const h = createHarness([
+    { role: "user", content: "Show code" },
+    { role: "assistant", content: "```js\nconst a = 1;\n```" },
+  ]);
+
+  // Trigger a pending request so busy === true
+  let abortSignal = null;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      abortSignal = opts.signal;
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Follow up";
+  h.byId.get("composer").requestSubmit();
+  assert.equal(h.api.getBusy(), true);
+
+  // Message COPY works while streaming
+  const copyBtn = { dataset: { act: "copy", i: "1" }, textContent: "COPY", closest: () => copyBtn };
+  h.log.dispatchEvent({ type: "click", target: copyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(copyBtn.textContent, "COPIED");
+  assert.deepEqual(h.copied, ["```js\nconst a = 1;\n```"]);
+
+  // Code-block COPY works while streaming
+  const preEl = { querySelector: (sel) => (sel === "code" ? { textContent: "const a = 1;" } : null) };
+  const codeCopyBtn = {
+    dataset: { act: "copy-code" },
+    textContent: "COPY",
+    closest: (sel) => (sel === "button[data-act]" ? codeCopyBtn : sel === "pre" ? preEl : null),
+  };
+  h.log.dispatchEvent({ type: "click", target: codeCopyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(codeCopyBtn.textContent, "COPIED");
+  assert.equal(h.copied[1], "const a = 1;");
+
+  // Existing message tools exempt data-act="copy" from disabled when busy
+  h.api.render();
+  const assistantTools = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(assistantTools.includes('data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button>'));
+  assert.ok(assistantTools.includes('data-act="regen" data-i="1" aria-label="Regenerate model message 2" disabled>REGEN</button>'));
+
+  // Clipboard API failure falls back to document.execCommand("copy")
+  let execCopied = null;
+  h.setClipboard(async () => { throw new Error("insecure context"); });
+  const origCreate = h.document.createElement;
+  h.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.select = () => {};
+    el.setSelectionRange = () => {};
+    return el;
+  };
+  h.document.execCommand = (cmd) => {
+    if (cmd === "copy") {
+      const ta = h.document.body.children[h.document.body.children.length - 1];
+      execCopied = ta ? ta.value : null;
+      return true;
+    }
+    return false;
+  };
+  const fallbackBtn = { dataset: { act: "copy", i: "0" }, textContent: "COPY", closest: () => fallbackBtn };
+  h.log.dispatchEvent({ type: "click", target: fallbackBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fallbackBtn.textContent, "COPIED");
+  assert.equal(execCopied, "Show code");
+  assert.equal(h.document.body.children.length, 0);
+
+  // Clean up pending request
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
 });

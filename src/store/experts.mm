@@ -651,7 +651,8 @@ int ExpertCache::pin_resident(int keep_unpinned) {
       p_->policy->on_evict(pr.second, x.key);   // leaves the policy's candidate set
       unpinned--; total++; pc++;
     }
-    if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "pin_resident: class %d: %d unpinned (%d ready) -> pinned %d\n", c, unpinned + pc, ready, pc);
+    if (env_bool("MACSEEK_VERBOSE", false))
+      fprintf(stderr, "pin_resident: class %d: %d unpinned (%d ready) -> pinned %d\n", c, unpinned + pc, ready, pc);
   }
   return total;
 }
@@ -679,7 +680,7 @@ int ExpertCache::pin_resident_per_layer(int keep_per_layer, int min_per_class) {
       p_->policy->on_evict(pr.second, x.key);
       unpinned--; total++; pc++;
     }
-    if (getenv("MACSEEK_VERBOSE"))
+    if (env_bool("MACSEEK_VERBOSE", false))
       fprintf(stderr, "pin_resident_per_layer: class %d (%zu layers, keep %d): %d unpinned (%d ready) -> pinned %d\n",
               c, classes_[c].layers.size(), keep, unpinned + pc, ready, pc);
   }
