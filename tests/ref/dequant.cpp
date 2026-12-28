@@ -41,6 +41,15 @@ void dequant_row(QType t, const void* srcv, float* y, int64_t n) {
     case QType::F32: memcpy(y, s, n * 4); return;
     case QType::F16: for (int64_t i = 0; i < n; i++) y[i] = fp16_to_f32(rd16(s + 2 * i)); return;
     case QType::BF16: for (int64_t i = 0; i < n; i++) y[i] = bf16_to_f32(rd16(s + 2 * i)); return;
+    case QType::Q4_0:
+      for (int64_t b = 0; b < n / 32; b++, s += 18, y += 32) {
+        const float d = fp16_to_f32(rd16(s));
+        for (int j = 0; j < 16; j++) {
+          y[j] = ((int)(s[2 + j] & 0xF) - 8) * d;
+          y[j + 16] = ((int)(s[2 + j] >> 4) - 8) * d;
+        }
+      }
+      return;
     case QType::Q8_0:
       for (int64_t b = 0; b < n / 32; b++, s += 34) {
         const float d = fp16_to_f32(rd16(s));
@@ -316,7 +325,7 @@ std::vector<uint8_t> random_blocks(QType t, int64_t n, uint32_t seed, float scal
       case QType::F32: { float f = nd(rng) * scale * 10; memcpy(p, &f, 4); } break;
       case QType::F16: put16(p, h(nd(rng) * scale * 10)); break;
       case QType::BF16: { float f = nd(rng) * scale * 10; uint32_t u; memcpy(&u, &f, 4); put16(p, (uint16_t)(u >> 16)); } break;
-      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
+      case QType::Q4_0: case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
       case QType::IQ2_S: case QType::IQ3_XXS: case QType::IQ3_S: case QType::Q1_0:
         put16(p, h(t == QType::Q8_0 ? sc / 16 : sc)); break;
       case QType::IQ1_M: {

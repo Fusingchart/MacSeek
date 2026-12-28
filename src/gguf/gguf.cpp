@@ -375,10 +375,13 @@ Gguf::Gguf(const std::vector<std::string>& paths) {
         int err = errno;
         throw std::runtime_error("gguf: cannot open " + f.path + ": " + strerror(err));
       }
-#ifdef __APPLE__
+#ifdef F_NOCACHE
       fcntl(f.fd_nc, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
       fcntl(f.fd_nc, F_RDAHEAD, 0);
-#elif defined(__linux__)
+#endif
+#if !defined(F_NOCACHE) && defined(__linux__)
       posix_fadvise(f.fd_nc, 0, 0, POSIX_FADV_DONTNEED);
 #endif
       struct stat st;
