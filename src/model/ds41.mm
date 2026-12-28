@@ -3067,60 +3067,96 @@ bool Model::restore(const MemState& st) {
   return true;
 }
 
-std::shared_ptr<RollbackCheckpoint> Model::checkpoint() const {
+std::shared_ptr<RollbackCheckpoint> checkpoint_state(const attn::State& ast, const EngramHasher::State& hs, int pos,
+                                                     uint64_t kv_epoch) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+
   auto ckpt = std::make_shared<RollbackCheckpoint>();
-  ckpt->pos = pos_;
-  ckpt->epoch = kv_epoch_;
-  EngramHasher::State hs = hasher_->state();
+  ckpt->pos = pos;
+  ckpt->epoch = kv_epoch;
   ckpt->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
 
   size_t win_bytes = 0;
-  for (int L = 0; L < attn::kLayers; L++) win_bytes += p_->ast.win[L].size;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return nullptr;
+    win_bytes += ast.win[L].size;
+  }
   ckpt->win.resize(win_bytes);
   size_t off = 0;
   for (int L = 0; L < attn::kLayers; L++) {
-    memcpy(ckpt->win.data() + off, p_->ast.win[L].cpu(), p_->ast.win[L].size);
-    off += p_->ast.win[L].size;
+    if (ast.win[L].size > 0) memcpy(ckpt->win.data() + off, ast.win[L].cpu(), ast.win[L].size);
+    off += ast.win[L].size;
   }
 
   size_t cst_bytes = 0;
-  for (int i = 0; i < 4; i++) cst_bytes += p_->ast.cst[i].size;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return nullptr;
+    cst_bytes += ast.cst[i].size;
+  }
   ckpt->cst.resize(cst_bytes);
   off = 0;
   for (int i = 0; i < 4; i++) {
-    memcpy(ckpt->cst.data() + off, p_->ast.cst[i].cpu(), p_->ast.cst[i].size);
-    off += p_->ast.cst[i].size;
+    if (ast.cst[i].size > 0) memcpy(ckpt->cst.data() + off, ast.cst[i].cpu(), ast.cst[i].size);
+    off += ast.cst[i].size;
   }
   return ckpt;
 }
 
-bool Model::rollback(const RollbackCheckpoint& ckpt) {
-  if (ckpt.epoch != kv_epoch_) return false;
-  if (ckpt.pos < 0 || ckpt.pos > max_pos() || pos_ < ckpt.pos) return false;
+bool rollback_state(RollbackCheckpoint& ckpt, attn::State& ast, EngramHasher::State& hs, int& pos, uint64_t& kv_epoch,
+                    const std::function<void()>& before_mutate) {
+  if (ckpt.epoch != kv_epoch) return false;
+  if (ckpt.pos < 0 || ckpt.pos > ast.opt.max_pos || pos < ckpt.pos) return false;
   if (ckpt.hasher.size() != sizeof(EngramHasher::State)) return false;
 
+  EngramHasher::State loaded_hs;
+  memcpy(&loaded_hs, ckpt.hasher.data(), sizeof loaded_hs);
+  if (loaded_hs.pos != (int64_t)ckpt.pos) return false;
+
   size_t win_bytes = 0;
-  for (int L = 0; L < attn::kLayers; L++) win_bytes += p_->ast.win[L].size;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return false;
+    win_bytes += ast.win[L].size;
+  }
   size_t cst_bytes = 0;
-  for (int i = 0; i < 4; i++) cst_bytes += p_->ast.cst[i].size;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return false;
+    cst_bytes += ast.cst[i].size;
+  }
   if (ckpt.win.size() != win_bytes || ckpt.cst.size() != cst_bytes) return false;
 
-  p_->pre.clear();
+  if (before_mutate) before_mutate();
   size_t off = 0;
   for (int L = 0; L < attn::kLayers; L++) {
-    memcpy(p_->ast.win[L].cpu(), ckpt.win.data() + off, p_->ast.win[L].size);
-    off += p_->ast.win[L].size;
+    if (ast.win[L].size > 0) memcpy(ast.win[L].cpu(), ckpt.win.data() + off, ast.win[L].size);
+    off += ast.win[L].size;
   }
   off = 0;
   for (int i = 0; i < 4; i++) {
-    memcpy(p_->ast.cst[i].cpu(), ckpt.cst.data() + off, p_->ast.cst[i].size);
-    off += p_->ast.cst[i].size;
+    if (ast.cst[i].size > 0) memcpy(ast.cst[i].cpu(), ckpt.cst.data() + off, ast.cst[i].size);
+    off += ast.cst[i].size;
   }
-  attn::reset_tail(p_->ast, ckpt.pos);
-  EngramHasher::State hs;
-  memcpy(&hs, ckpt.hasher.data(), sizeof hs);
+  attn::reset_tail(ast, ckpt.pos);
+  hs = loaded_hs;
+  pos = ckpt.pos;
+  kv_epoch++;
+  ckpt.epoch = kv_epoch;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> Model::checkpoint() const {
+  return checkpoint_state(p_->ast, hasher_->state(), pos_, kv_epoch_);
+}
+
+bool Model::rollback(RollbackCheckpoint& ckpt) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  uint64_t new_epoch = kv_epoch_;
+  if (!rollback_state(ckpt, p_->ast, hs, new_pos, new_epoch, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
   hasher_->set_state(hs);
-  pos_ = ckpt.pos;
+  pos_ = new_pos;
+  kv_epoch_ = new_epoch;
   return true;
 }
 

@@ -1,8 +1,9 @@
 // Regression & unit tests for zero-copy rollback checkpoints and targeted KV tail-row zeroing:
 //   1. Tail-row zeroing & byte-count invariants (fails if full 805.65 MiB zeroing is reintroduced)
-//   2. Multi-turn thinking-mode attention-stack bit-exactness: full snapshot/restore vs zero-copy rollback
-//   3. Model-level (opt-in via --model or MACSEEK_TEST_MODEL=1): kv_epoch_ invalidation on reset/load_state/restore,
-//      non-mutation on stale rollback, and bit-exact multi-turn logits/tokens across snapshot/restore vs checkpoint/rollback.
+//   2. Branch-aliasing invalidation & repeated rollback to the same cut point (kv_epoch_ monotonicity)
+//   3. Multi-turn thinking-mode attention-stack bit-exactness: full snapshot/restore vs zero-copy rollback
+//   4. Model-level (opt-in via --model or MACSEEK_TEST_MODEL=1): kv_epoch_ invalidation on rollback/reset/load_state/restore,
+//      branch-aliasing rejection, non-mutation on stale rollback, and bit-exact multi-turn logits/tokens.
 #include "attn_test_util.hpp"
 
 #include <algorithm>
@@ -130,9 +131,123 @@ static void test_reset_and_tail_zeroing() {
   printf("  PASS (reset=5,926,912 B, tail=655,360 B, sentinels preserved)\n");
 }
 
-// 2. Verify bit-exact multi-turn thinking-mode attention outputs across full snapshot/restore vs zero-copy rollback.
+// 2. Verify branch-aliasing invalidation: ckptA@pos1 -> ckptB@pos2 -> rollback(ckptA) -> diverge -> rollback(ckptB)
+//    MUST return false without mutating live state, while repeated rollback to ckptA succeeds cleanly.
+static void test_branch_aliasing_invalidation() {
+  printf("[2] branch-aliasing kv_epoch invalidation & repeated rollback\n");
+  A::Options o;
+  o.max_pos = 1024;
+  o.max_chunk = 16;
+  o.pf_mpp = false;
+  o.pf_score_reg = false;
+  A::State st;
+  A::init(st, o);
+  A::reset(st);
+
+  auto fill_state = [&](uint8_t win_val, uint8_t cst_val, int pos, EngramHasher::State& hs) {
+    for (int L = 0; L < A::kLayers; L++) memset(st.win[L].cpu(), win_val, st.win[L].size);
+    for (int i = 0; i < 4; i++) memset(st.cst[i].cpu(), cst_val, st.cst[i].size);
+    hs.hist[0] = pos + 1;
+    hs.hist[1] = pos + 2;
+    hs.hist[2] = pos + 3;
+    hs.pos = pos;
+  };
+
+  uint64_t kv_epoch = 0;
+  EngramHasher::State hs{};
+
+  // Advance to pos1 = 100 and take ckptA
+  int pos = 100;
+  fill_state(0x11, 0x21, pos, hs);
+  auto ckptA = ds41::checkpoint_state(st, hs, pos, kv_epoch);
+  CHECK(ckptA != nullptr);
+  CHECK(ckptA->pos == 100);
+  CHECK(ckptA->epoch == 0);
+  CHECK(ckptA->bytes() == 5271552 + sizeof(EngramHasher::State));
+
+  // Advance on branch 1 to pos2 = 200 and take ckptB
+  pos = 200;
+  fill_state(0x22, 0x32, pos, hs);
+  auto ckptB = ds41::checkpoint_state(st, hs, pos, kv_epoch);
+  CHECK(ckptB != nullptr);
+  CHECK(ckptB->pos == 200);
+  CHECK(ckptB->epoch == 0);
+
+  // Roll back to ckptA: must succeed, increment kv_epoch, and refresh ckptA->epoch
+  bool mutated = false;
+  CHECK(ds41::rollback_state(*ckptA, st, hs, pos, kv_epoch, [&]() { mutated = true; }));
+  CHECK(mutated);
+  CHECK(pos == 100);
+  CHECK(hs.pos == 100 && hs.hist[0] == 101);
+  CHECK(kv_epoch == 1);
+  CHECK(ckptA->epoch == 1);
+  CHECK(all_byte(st.win[0].cpu(), st.win[0].size, 0x11));
+  CHECK(all_byte(st.cst[0].cpu(), st.cst[0].size, 0x21));
+
+  // Diverge onto branch 2 past pos2 (pos = 250) and take ckptC
+  pos = 250;
+  fill_state(0x33, 0x43, pos, hs);
+  auto ckptC = ds41::checkpoint_state(st, hs, pos, kv_epoch);
+  CHECK(ckptC != nullptr);
+  CHECK(ckptC->pos == 250);
+  CHECK(ckptC->epoch == 1);
+
+  // Attempt to roll back to ckptB (from discarded branch 1, even though pos >= ckptB->pos):
+  // MUST fail and MUST NOT mutate pos, kv_epoch, hs, or live win/cst buffers!
+  mutated = false;
+  CHECK(!ds41::rollback_state(*ckptB, st, hs, pos, kv_epoch, [&]() { mutated = true; }));
+  CHECK(!mutated);
+  CHECK(pos == 250);
+  CHECK(kv_epoch == 1);
+  CHECK(ckptB->epoch == 0);
+  CHECK(hs.pos == 250 && hs.hist[0] == 251);
+  CHECK(all_byte(st.win[0].cpu(), st.win[0].size, 0x33));
+  CHECK(all_byte(st.cst[0].cpu(), st.cst[0].size, 0x43));
+
+  // Repeated rollback to the SAME cut point ckptA MUST succeed cleanly and advance kv_epoch again
+  mutated = false;
+  CHECK(ds41::rollback_state(*ckptA, st, hs, pos, kv_epoch, [&]() { mutated = true; }));
+  CHECK(mutated);
+  CHECK(pos == 100);
+  CHECK(kv_epoch == 2);
+  CHECK(ckptA->epoch == 2);
+  CHECK(hs.pos == 100 && hs.hist[0] == 101);
+  CHECK(all_byte(st.win[0].cpu(), st.win[0].size, 0x11));
+  CHECK(all_byte(st.cst[0].cpu(), st.cst[0].size, 0x21));
+
+  // Branch 3 advances past pos3 = 250; ckptC (from discarded branch 2) MUST also be rejected
+  pos = 300;
+  fill_state(0x44, 0x54, pos, hs);
+  mutated = false;
+  CHECK(!ds41::rollback_state(*ckptC, st, hs, pos, kv_epoch, [&]() { mutated = true; }));
+  CHECK(!mutated);
+  CHECK(pos == 300 && kv_epoch == 2);
+
+  // Reject invalid rollback requests without mutating state (pos < ckpt.pos, corrupted sizes/hasher)
+  {
+    auto bad = *ckptA;
+    bad.pos = 301;
+    CHECK(!ds41::rollback_state(bad, st, hs, pos, kv_epoch));
+    CHECK(pos == 300 && kv_epoch == 2);
+  }
+  {
+    auto bad = *ckptA;
+    bad.hasher.pop_back();
+    CHECK(!ds41::rollback_state(bad, st, hs, pos, kv_epoch));
+    CHECK(pos == 300 && kv_epoch == 2);
+  }
+  {
+    auto bad = *ckptA;
+    bad.win.pop_back();
+    CHECK(!ds41::rollback_state(bad, st, hs, pos, kv_epoch));
+    CHECK(pos == 300 && kv_epoch == 2);
+  }
+  printf("  PASS (stale branch checkpoints rejected, repeated same-cut rollback succeeded)\n");
+}
+
+// 3. Verify bit-exact multi-turn thinking-mode attention outputs across full snapshot/restore vs zero-copy rollback.
 static void test_attn_stack_multiturn_bit_exact() {
-  printf("[2] attention-stack multi-turn thinking-mode bit-exactness (snapshot/restore vs zero-copy rollback)\n");
+  printf("[3] attention-stack multi-turn thinking-mode bit-exactness (snapshot/restore vs zero-copy rollback)\n");
   A::Options o;
   o.max_pos = 4096;
   o.max_chunk = 128;
@@ -244,9 +359,9 @@ static void test_attn_stack_multiturn_bit_exact() {
          rollback_out.outs.size(), rollback_out.topks.size());
 }
 
-// 3. Optional end-to-end Model test (requires GGUF model on disk; run with --model or MACSEEK_TEST_MODEL=1).
+// 4. Optional end-to-end Model test (requires GGUF model on disk; run with --model or MACSEEK_TEST_MODEL=1).
 static void test_model_epoch_and_multiturn() {
-  printf("[3] ds41::Model epoch invalidation + multi-turn bit-exactness\n");
+  printf("[4] ds41::Model epoch invalidation + branch-aliasing + multi-turn bit-exactness\n");
   ds41::Model m;
   const int V = m.config().vocab;
 
@@ -264,22 +379,40 @@ static void test_model_epoch_and_multiturn() {
   CHECK(ckpt->epoch == ep0);
   CHECK(ckpt->bytes() == 5271552 + sizeof(EngramHasher::State));
 
-  // Simulate thinking-mode generation after cut
+  // Simulate thinking-mode generation after cut and take a branch-1 checkpoint ckptB
   m.prefill(think_turn1.data(), (int)think_turn1.size());
   int32_t dec_t = m.decode(1115);
   (void)dec_t;
   CHECK(m.pos() == (int)(prefix.size() + think_turn1.size() + 1));
+  auto ckptB = m.checkpoint();
+  CHECK(ckptB->pos == m.pos());
+  CHECK(ckptB->epoch == ep0);
 
-  // Rollback path: bit-exact logits & next tokens on turn 2
+  // Rollback path: increments kv_epoch_, refreshes ckpt->epoch, bit-exact logits & next tokens on turn 2
   CHECK(m.rollback(*ckpt));
   CHECK(m.pos() == (int)prefix.size());
+  CHECK(m.kv_epoch() == ep0 + 1);
+  CHECK(ckpt->epoch == ep0 + 1);
   std::vector<float> lg_rb_pf(V), lg_rb_dec(V);
   int32_t tok_rb_0 = m.prefill(turn2.data(), (int)turn2.size(), nullptr, lg_rb_pf.data());
   int32_t tok_rb_1 = m.decode(tok_rb_0, lg_rb_dec.data());
+  CHECK(m.pos() >= ckptB->pos);
+
+  // Branch-aliasing check: ckptB from discarded branch 1 MUST be rejected without mutating state
+  const int pos_before_alias = m.pos();
+  CHECK(!m.rollback(*ckptB));
+  CHECK(m.pos() == pos_before_alias);
+
+  // Repeated rollback to the same cut point ckpt MUST succeed cleanly
+  CHECK(m.rollback(*ckpt));
+  CHECK(m.pos() == (int)prefix.size());
+  CHECK(m.kv_epoch() == ep0 + 2);
+  CHECK(ckpt->epoch == ep0 + 2);
 
   // Baseline snapshot/restore path: must increment kv_epoch_ and produce bit-exact logits & tokens
+  const uint64_t ep_before_restore = m.kv_epoch();
   CHECK(m.restore(*snap));
-  CHECK(m.kv_epoch() == ep0 + 1);
+  CHECK(m.kv_epoch() == ep_before_restore + 1);
   // Stale checkpoint must fail without mutating pos_
   const int pos_before_stale = m.pos();
   CHECK(!m.rollback(*ckpt));
@@ -325,11 +458,12 @@ int main(int argc, char** argv) {
     if (std::string(argv[i]) == "--model") run_model = true;
   }
   test_reset_and_tail_zeroing();
+  test_branch_aliasing_invalidation();
   test_attn_stack_multiturn_bit_exact();
   if (run_model) {
     test_model_epoch_and_multiturn();
   } else {
-    printf("[3] ds41::Model end-to-end test skipped (pass --model or MACSEEK_TEST_MODEL=1 to run with GGUF)\n");
+    printf("[4] ds41::Model end-to-end test skipped (pass --model or MACSEEK_TEST_MODEL=1 to run with GGUF)\n");
   }
   printf("test_rollback_checkpoint OK\n");
   return 0;

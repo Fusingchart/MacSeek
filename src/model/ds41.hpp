@@ -59,7 +59,8 @@ struct MemState {
 // Lightweight O(1) rollback checkpoint for an active conversation cut point: snapshots only the rolling window
 // rings win[0..39] (5.00 MiB), compressor partial states cst[0..3] (28 KiB), EngramHasher::State, position, and
 // kv_epoch_. Append-only ckv[0..3] and ikey[0..3] rows remain in place; rollback validates epoch == kv_epoch_ and
-// pos_ >= pos before restoring.
+// pos_ >= pos, increments kv_epoch_ (invalidating checkpoints from discarded branches), and updates ckpt.epoch to
+// the new kv_epoch_ so repeated rollbacks to the same cut point stay valid.
 struct RollbackCheckpoint {
   int pos = 0;
   uint64_t epoch = 0;
@@ -139,7 +140,7 @@ class Model {
   std::shared_ptr<MemState> snapshot() const;
   bool restore(const MemState& s);
   std::shared_ptr<RollbackCheckpoint> checkpoint() const;
-  bool rollback(const RollbackCheckpoint& ckpt);
+  bool rollback(RollbackCheckpoint& ckpt);
   uint64_t kv_epoch() const { return kv_epoch_; }
   int max_pos() const;
   // called after each prefill chunk with (tokens done, tokens total) of the current prefill() call
@@ -199,5 +200,9 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos);
 bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
                    const std::function<void()>& before_mutate = {});
+std::shared_ptr<RollbackCheckpoint> checkpoint_state(const attn::State& ast, const EngramHasher::State& hs, int pos,
+                                                     uint64_t kv_epoch);
+bool rollback_state(RollbackCheckpoint& ckpt, attn::State& ast, EngramHasher::State& hs, int& pos, uint64_t& kv_epoch,
+                    const std::function<void()>& before_mutate = {});
 
 }  // namespace ms::ds41

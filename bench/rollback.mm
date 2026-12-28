@@ -1,6 +1,6 @@
-// bench_rollback_bench: compare baseline 805.65 MiB memset + O(pos) snapshot/restore against targeted reset_tail +
+// bench_rollback: compare baseline 805.65 MiB memset + O(pos) snapshot/restore against targeted reset_tail +
 // O(1) rollback checkpoints at 1,024, 16,384, and 65,536 tokens.
-// Usage: bench_rollback_bench [--iters N] [--model]
+// Usage: bench_rollback [--iters N] [--model]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
