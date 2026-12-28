@@ -133,7 +133,8 @@ inline std::string find_engram_in_dir(const std::string& dir, const std::string&
   }
   closedir(d);
   std::sort(hits.begin(), hits.end());
-  return hits.empty() ? "" : dir + "/" + hits[0];
+  if (hits.empty()) return "";
+  return (dir.back() == '/' ? dir : dir + "/") + hits[0];
 }
 
 // Discover an external standalone Engram GGUF (e.g. ISTA-DASLab DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf)
@@ -145,24 +146,27 @@ inline std::string find_engram_path(const std::string& model_path) {
   const std::string model_base = sl == std::string::npos ? model_path : model_path.substr(sl + 1);
   auto probe = [&](const std::string& dir) -> std::string {
     if (std::string p = find_engram_in_dir(dir, model_base); !p.empty()) return p;
-    if (std::string p = find_engram_in_dir(dir + "/engram", model_base); !p.empty()) return p;
+    std::string sub = (!dir.empty() && dir.back() == '/') ? (dir + "engram") : (dir + "/engram");
+    if (std::string p = find_engram_in_dir(sub, model_base); !p.empty()) return p;
     return "";
   };
+  if (!model_path.empty()) {
+    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+    if (std::string p = probe(dir); !p.empty()) return p;
+    if (dir == ".") {
+      if (std::string p = probe(".."); !p.empty()) return p;
+    } else if (dir != "/") {
+      size_t sl2 = dir.rfind('/');
+      if (sl2 != std::string::npos) {
+        std::string parent = sl2 == 0 ? "/" : dir.substr(0, sl2);
+        if (std::string p = probe(parent); !p.empty()) return p;
+      } else if (dir != "..") {
+        if (std::string p = probe("."); !p.empty()) return p;
+      }
+    }
+  }
   if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
     if (std::string p = probe(e); !p.empty()) return p;
-  }
-  std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
-  if (std::string p = probe(dir); !p.empty()) return p;
-  if (dir == ".") {
-    if (std::string p = probe(".."); !p.empty()) return p;
-  } else {
-    size_t sl2 = dir.rfind('/');
-    if (sl2 != std::string::npos) {
-      std::string parent = sl2 == 0 ? "/" : dir.substr(0, sl2);
-      if (std::string p = probe(parent); !p.empty()) return p;
-    } else if (dir != "/" && dir != "..") {
-      if (std::string p = probe("."); !p.empty()) return p;
-    }
   }
   return "";
 }

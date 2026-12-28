@@ -260,7 +260,8 @@ std::string find_mmproj_in_dir(const std::string& dir) {
   }
   closedir(d);
   std::sort(cands.begin(), cands.end());
-  return cands.empty() ? "" : (dir + "/" + cands[0]);
+  if (cands.empty()) return "";
+  return (dir.back() == '/' ? dir : dir + "/") + cands[0];
 }
 
 struct VisPso {
@@ -320,14 +321,15 @@ std::string find_mmproj_path(const std::string& model_path) {
     if (low == "none" || low == "0" || low == "off" || low == "false") return "";
     return Gguf::exists(env) ? env : "";
   }
+  if (!model_path.empty()) {
+    size_t sl = model_path.rfind('/');
+    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+    std::string p = find_mmproj_in_dir(dir);
+    if (!p.empty()) return p;
+  }
   std::string mdir = env_str("MACSEEK_MODEL_DIR", "");
   if (!mdir.empty()) {
     std::string p = find_mmproj_in_dir(mdir);
-    if (!p.empty()) return p;
-  }
-  size_t sl = model_path.rfind('/');
-  if (sl != std::string::npos) {
-    std::string p = find_mmproj_in_dir(model_path.substr(0, sl));
     if (!p.empty()) return p;
   }
   return "";
