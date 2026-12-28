@@ -92,6 +92,11 @@ class LfuPolicy : public EvictionPolicy {
   void on_evict(int s, uint32_t) override { unlink_cold(s); slot_key_[s] = ~0u; }
   int victim(int c, bool (*ok)(const void*, int), const void* ctx) override {
     const auto& mem = members_[c];
+    // Drain the cold FIFO (unused prefetches / rejected speculative drafts) before sampling warm slots.
+    const int cold_cap = sample_ > 0 ? 8 * sample_ : (int)mem.size();
+    for (int s = chead_[c], steps = 0; s >= 0 && steps < cold_cap; s = cnext_[s], steps++) {
+      if (slot_key_[s] != ~0u && ok(ctx, s)) return s;
+    }
     int best = -1; double bc = 0; uint64_t bl = 0;
     auto consider = [&](int s) {
       if (slot_key_[s] == ~0u || !ok(ctx, s)) return false;
