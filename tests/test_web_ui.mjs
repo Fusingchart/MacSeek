@@ -215,7 +215,81 @@ class MockElement extends MockNode {
   }
 }
 
-function createHarness(initialMsgs = []) {
+function makeMockIndexedDB(opts = {}) {
+  const stores = new Map();
+  const pendingOpenResolvers = [];
+  let putError = opts.putError || null;
+  let openError = opts.openError || null;
+  const deferOpen = Boolean(opts.deferOpen);
+  if (opts.initialData !== undefined) {
+    const m = new Map();
+    m.set("active", opts.initialData);
+    stores.set("transcripts", m);
+  }
+  const api = {
+    stores,
+    setPutError(err) { putError = err; },
+    setOpenError(err) { openError = err; },
+    flushOpen() {
+      while (pendingOpenResolvers.length) pendingOpenResolvers.shift()();
+    },
+    indexedDB: {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        const complete = () => {
+          if (openError) {
+            req.error = openError;
+            if (req.onerror) req.onerror();
+            return;
+          }
+          const db = {
+            objectStoreNames: { contains: (n) => stores.has(n) },
+            createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
+            transaction: (storeName) => {
+              const map = stores.get(storeName) || new Map();
+              stores.set(storeName, map);
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              tx.objectStore = () => ({
+                get: (key) => {
+                  const greq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    greq.result = map.get(key);
+                    if (greq.onsuccess) greq.onsuccess();
+                  });
+                  return greq;
+                },
+                put: (val, key) => {
+                  const preq = { error: null, onerror: null };
+                  queueMicrotask(() => {
+                    if (putError) {
+                      preq.error = putError;
+                      tx.error = putError;
+                      if (preq.onerror) preq.onerror();
+                      return;
+                    }
+                    map.set(key, JSON.parse(JSON.stringify(val)));
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return preq;
+                },
+              });
+              return tx;
+            },
+          };
+          req.result = db;
+          if (!stores.has("transcripts") && req.onupgradeneeded) req.onupgradeneeded();
+          if (req.onsuccess) req.onsuccess();
+        };
+        if (deferOpen) pendingOpenResolvers.push(complete);
+        else queueMicrotask(complete);
+        return req;
+      },
+    },
+  };
+  return api;
+}
+
+function createHarness(initialMsgs = [], opts = {}) {
   const byId = new Map();
   const makeEl = (id, tag = "div") => {
     const el = new MockElement(tag);
@@ -232,23 +306,43 @@ function createHarness(initialMsgs = []) {
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec",
+    "sidebar-tabs", "tab-btn-settings", "tab-btn-engine", "tab-settings", "tab-engine",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec", "e-storage",
+    "e-hit-rate", "e-hit-prog", "e-hit-bar", "e-hits-misses", "e-evictions", "e-prefetch",
+    "e-residency", "e-arena", "e-slots", "e-ssd-read", "e-io-stall",
+    "e-spec-status", "e-spec-steps", "e-spec-drafts", "e-spec-acc",
     "e-pressure", "e-engram", "e-memory", "e-quant",
     "d-engram-cache", "d-engram-src", "d-engram-fetch", "d-q-rgu", "d-q-rd",
     "d-q-she", "d-dense", "d-ram", "d-comp",
+    "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
+    "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
     "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
   }
+  const tabSettingsBtn = byId.get("tab-btn-settings");
+  tabSettingsBtn.setAttribute("role", "tab");
+  tabSettingsBtn.dataset.tab = "settings";
+  tabSettingsBtn.setAttribute("aria-selected", "true");
+  tabSettingsBtn.setAttribute("tabindex", "0");
+  const tabEngineBtn = byId.get("tab-btn-engine");
+  tabEngineBtn.setAttribute("role", "tab");
+  tabEngineBtn.dataset.tab = "engine";
+  tabEngineBtn.setAttribute("aria-selected", "false");
+  tabEngineBtn.setAttribute("tabindex", "-1");
+  byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
+  byId.get("tab-engine").hidden = true;
+  byId.get("storage-bar").hidden = true;
+  byId.get("storage-warn").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
 
   const storage = new Map();
-  if (initialMsgs.length) {
+  if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
   }
 
@@ -274,7 +368,12 @@ function createHarness(initialMsgs = []) {
       }
       return null;
     },
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => {
+      if (sel === "#sidebar-tabs button[role='tab']" || sel === "#sidebar-tabs button") {
+        return [byId.get("tab-btn-settings"), byId.get("tab-btn-engine")];
+      }
+      return [];
+    },
     addEventListener: (type, fn) => {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
@@ -300,7 +399,9 @@ function createHarness(initialMsgs = []) {
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
     },
+    indexedDB: opts.indexedDB,
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
@@ -327,6 +428,7 @@ function createHarness(initialMsgs = []) {
     performance,
     AbortController,
     TextDecoder,
+    TextEncoder,
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -334,7 +436,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, renderTray, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -472,8 +574,7 @@ test("streaming frames mutate only the active .msg node and never replace #log.i
 
 test("manual user toggle on <details class='think'> prevents auto-collapse on first content token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
 
   // First reasoning delta opens panel by default.
@@ -511,8 +612,7 @@ test("manual user toggle on <details class='think'> prevents auto-collapse on fi
 
 test("prefill progress updates label and bar in place and clears on first token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -541,7 +641,7 @@ test("prefill progress updates label and bar in place and clears on first token"
   assert.equal(activeNode.querySelector(".slot-progress").innerHTML, "");
 });
 
-test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
+test("transcript actions (copy, inline edit, subtree del, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
   const h = createHarness([
     { role: "user", content: "First" },
     { role: "assistant", content: "Second" },
@@ -555,23 +655,28 @@ test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i an
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(h.copied, ["Second"]);
 
-  // DEL index 1 -> indices re-align to 0, 1, 2
-  const delBtn = { dataset: { act: "del", i: "1" }, closest: () => delBtn };
-  h.log.dispatchEvent({ type: "click", target: delBtn });
+  // Inline EDIT on user index 2 does not overwrite #input draft
+  h.byId.get("input").value = "Keep draft";
+  const thirdId = h.log.children[2].dataset.id;
+  const editBtn = { dataset: { act: "edit", id: thirdId, i: "2" }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.equal(h.byId.get("input").value, "Keep draft");
+  const inlineTa = h.api.findInlineEditor(thirdId);
+  assert.ok(inlineTa, "Expected inline editor textarea");
+  inlineTa.value = "Third edited";
+  const saveEditBtn = { dataset: { act: "save-edit", id: thirdId }, closest: () => saveEditBtn };
+  h.log.dispatchEvent({ type: "click", target: saveEditBtn });
   assert.equal(h.log.children.length, 3);
-  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0", "1", "2"]);
+  assert.equal(h.api.getMsgs()[2].content, "Third edited");
+
+  // DEL index 1 deletes subtree rooted at index 1, leaving only node 0
+  const delBtn = { dataset: { act: "del", id: h.log.children[1].dataset.id, i: "1" }, closest: () => delBtn };
+  h.log.dispatchEvent({ type: "click", target: delBtn });
+  assert.equal(h.log.children.length, 1);
+  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0"]);
   assert.deepEqual(h.log.children.map((n) => n.querySelector(".who").innerHTML), [
     '<span class="n">01</span><span>USER</span>',
-    '<span class="n">02</span><span>USER</span>',
-    '<span class="n">03</span><span>MODEL</span>',
   ]);
-
-  // EDIT index 1 -> populates #input and truncates msgs to [0]
-  const editBtn = { dataset: { act: "edit", i: "1" }, closest: () => editBtn };
-  h.log.dispatchEvent({ type: "click", target: editBtn });
-  assert.equal(h.byId.get("input").value, "Third");
-  assert.equal(h.log.children.length, 1);
-  assert.equal(h.log.children[0].dataset.i, "0");
 
   // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
   h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
@@ -666,17 +771,19 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
 
   // User message
   const uNode = h.log.children[0];
+  const uId = uNode.dataset.id;
   assert.equal(uNode.tagName, "ARTICLE");
   assert.equal(uNode.className, "msg user");
   assert.equal(uNode.dataset.i, "0");
   assert.equal(uNode.getAttribute("aria-label"), "User message 1");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" aria-label="Delete user message 1">DELETE</button></div>'
+    `<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><div class="tool-group"><button type="button" data-act="copy" data-i="0" data-id="${uId}" aria-label="Copy user message 1">COPY</button><button type="button" data-act="edit" data-i="0" data-id="${uId}" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" data-id="${uId}" aria-label="Delete user message 1">DELETE</button></div></div>`
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
   const aNode = h.log.children[1];
+  const aId = aNode.dataset.id;
   assert.equal(aNode.tagName, "ARTICLE");
   assert.equal(aNode.className, "msg assistant");
   assert.equal(aNode.dataset.i, "1");
@@ -684,19 +791,21 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-think").querySelector("summary").textContent, "THINKING · 21 CH");
   assert.equal(aNode.querySelector(".slot-think").querySelector(".tbody").textContent, "Check <tags> & quotes");
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
-  assert.equal(aNode.querySelector(".slot-err").innerHTML, '<div class="err">ERROR · timeout &lt;500&gt;</div>');
+  assert.equal(
+    aNode.querySelector(".slot-err").innerHTML,
+    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="retry" data-i="1">RETRY</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
+  );
   assert.equal(aNode.querySelector(".slot-cursor").innerHTML, "");
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
+    `<div class="tools"><div class="tool-group"><button type="button" class="primary" data-act="continue" data-i="1" data-id="${aId}" aria-label="Continue model message 2">CONTINUE</button><button type="button" data-act="copy" data-i="1" data-id="${aId}" aria-label="Copy model message 2">COPY</button><button type="button" data-act="edit" data-i="1" data-id="${aId}" aria-label="Edit model message 2">EDIT</button><button type="button" data-act="regen" data-i="1" data-id="${aId}" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" data-id="${aId}" aria-label="Delete model message 2">DELETE</button></div></div>`
   );
 });
 
 test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "Plan tool" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "Plan tool" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -710,9 +819,9 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Finalized card renders result form");
 
   // Populate draft and clear chat via two-step #newchat
-  h.api.toolDrafts["0:call_1"] = '{"temp":72}';
+  h.api.toolDrafts[`${a.id}:call_1`] = '{"temp":72}';
   h.byId.get("newchat").click();
-  assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
+  assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
 });
@@ -819,6 +928,399 @@ test("loadProps renders both BackendCapabilities and Engram/quant telemetry", as
   assert.equal(h.byId.get("e-quant").textContent, "IQ1_S+ / IQ4_NL · EXT");
   assert.equal(h.byId.get("d-engram-cache").textContent, "512 MIB · EXACT · 16T");
   assert.equal(h.byId.get("d-dense").textContent, "6.00 GIB · WIRED (MLOCK)");
+});
+
+test("sidebar tabs support roving-tabindex ArrowLeft/ArrowRight/Home/End navigation", () => {
+  const h = createHarness();
+  const tabList = h.byId.get("sidebar-tabs");
+  const settingsBtn = h.byId.get("tab-btn-settings");
+  const engineBtn = h.byId.get("tab-btn-engine");
+  const settingsPanel = h.byId.get("tab-settings");
+  const enginePanel = h.byId.get("tab-engine");
+  const focused = [];
+  settingsBtn.focus = () => focused.push("settings");
+  engineBtn.focus = () => focused.push("engine");
+
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "0");
+  assert.equal(engineBtn.getAttribute("aria-selected"), "false");
+  assert.equal(engineBtn.getAttribute("tabindex"), "-1");
+  assert.equal(settingsPanel.hidden, false);
+  assert.equal(enginePanel.hidden, true);
+
+  tabList.dispatchEvent({ type: "keydown", key: "ArrowRight", target: settingsBtn, preventDefault() {} });
+  assert.equal(engineBtn.getAttribute("aria-selected"), "true");
+  assert.equal(engineBtn.getAttribute("tabindex"), "0");
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "false");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "-1");
+  assert.equal(settingsPanel.hidden, true);
+  assert.equal(enginePanel.hidden, false);
+
+  tabList.dispatchEvent({ type: "keydown", key: "ArrowLeft", target: engineBtn, preventDefault() {} });
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.equal(settingsBtn.getAttribute("tabindex"), "0");
+
+  tabList.dispatchEvent({ type: "keydown", key: "End", target: settingsBtn, preventDefault() {} });
+  assert.equal(engineBtn.getAttribute("aria-selected"), "true");
+
+  tabList.dispatchEvent({ type: "keydown", key: "Home", target: engineBtn, preventDefault() {} });
+  assert.equal(settingsBtn.getAttribute("aria-selected"), "true");
+  assert.deepEqual(focused, ["engine", "settings", "engine", "settings"]);
+});
+
+test("refreshStats renders live telemetry and handles empty EchoBackend payload cleanly", async () => {
+  const h = createHarness();
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "decode",
+      generated: 42,
+      decode_tok_s: 14.25,
+      context_used: 1200,
+      context_max: 204800,
+      requests: 3,
+      last: { prompt_n: 1000, cache_n: 800, prompt_ms: 500, predicted_n: 42, predicted_ms: 2947 },
+      cache: { hits: 90, misses: 10, hit_rate: 0.9, evictions: 4, prefetch_issued: 20, prefetch_used: 15 },
+      arena: { bytes: 32 * 1073741824, slots: 1000, pinned: 250, resident: true },
+      io: { bytes_read: 512 * 1048576, stream_bytes: 0, stall_ms: 12.4 },
+      spec: { enabled: true, active: true, k: 4, steps: 10, drafts_accepted: 18, drafts_proposed: 30 },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("phase").textContent, "DECODE 14.3 TOK/S");
+  assert.equal(h.byId.get("e-kv").textContent, "80.0% REUSED");
+  assert.equal(h.byId.get("e-hit-rate").textContent, "90.0%");
+  assert.equal(h.byId.get("e-hit-bar").style.width, "90.0%");
+  assert.equal(h.byId.get("e-residency").textContent, "RESIDENT");
+  assert.equal(h.byId.get("e-arena").textContent, "32.0 GIB");
+  assert.equal(h.byId.get("e-spec-status").textContent, "ACTIVE · K=4");
+  assert.equal(h.byId.get("e-spec-acc").textContent, "60.0%");
+
+  // EchoBackend empty {} payload must render dashes without going OFFLINE
+  h.setFetch(async () => ({ ok: true, json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("phase").textContent, "IDLE");
+  assert.equal(h.byId.get("dot").className, "dot");
+  assert.equal(h.byId.get("e-hit-rate").textContent, "—");
+  assert.equal(h.byId.get("e-residency").textContent, "—");
+  assert.equal(h.byId.get("e-spec-status").textContent, "—");
+});
+
+test("retry and trim-retry truncate from index i onward to preserve turn order on non-final errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt of 20 tokens exceeds context limit (16 tokens)", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Retried" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Clicking RETRY on non-final error at index 3 must truncate [3, 4, 5] -> keeps [0, 1, 2] + new assistant at 3.
+  const retryBtn = { dataset: { act: "retry", i: "3" }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.deepEqual(sentBodies[0].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+
+  // Now test TRIM OLDEST on a non-final overflow error at index 3: must truncate [3, 4, 5] AND trim [0, 1].
+  h.api.setMsgs([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ]);
+  h.api.render();
+  const trimBtn = { dataset: { act: "trim-retry", i: "3" }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 2);
+  assert.deepEqual(sentBodies[1].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+});
+
+test("storage-bar stays hidden when IndexedDB is healthy and reveals on fallback/quota errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Hello" }], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true, "#storage-bar must stay hidden when IndexedDB is healthy");
+  assert.equal(h.byId.get("storage-warn").hidden, true, "#storage-warn must stay hidden when IndexedDB is healthy");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+
+  // Trigger a QuotaExceededError on write -> reveals #storage-warn
+  const qErr = new Error("QuotaExceededError: disk full");
+  qErr.name = "QuotaExceededError";
+  idb.setPutError(qErr);
+  await h.api.save();
+
+  assert.equal(h.api.getStorageState().mode, "fallback");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.ok(h.byId.get("storage-warn-text").textContent.includes("QUOTA EXCEEDED"));
+  assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+
+  // Dismissing #storage-warn reveals slim #storage-bar in fallback mode
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.ok(h.byId.get("storage-text").textContent.includes("IN-MEMORY ONLY"));
+
+  // Recovering IndexedDB hides both #storage-warn and #storage-bar again
+  idb.setPutError(null);
+  await h.api.save();
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+});
+
+test("legacy localStorage macseek.chat is removed once persisted to IndexedDB even when transcriptDirty triggers during initStorage", async () => {
+  const idb = makeMockIndexedDB({ deferOpen: true });
+  const h = createHarness([{ role: "user", content: "Legacy turn" }], { indexedDB: idb.indexedDB });
+
+  // Legacy data is loaded synchronously, still present in localStorage while IndexedDB open is pending.
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.storage.has("macseek.chat"), true);
+
+  // Mutate transcript and call save() BEFORE initStorage() finishes idbOpen -> sets transcriptDirty = true.
+  h.api.addNode(h.api.getTree().activeLeafId, { role: "assistant", content: "Edited during init" });
+  const savePromise = h.api.save();
+  assert.equal(h.storage.has("macseek.chat"), true, "Must not delete legacy chat before IndexedDB write succeeds");
+
+  // Now let IndexedDB open and complete pending transactions.
+  idb.flushOpen();
+  await savePromise;
+  await new Promise((r) => setImmediate(r));
+  await h.api.getPersistQueue();
+
+  assert.equal(h.storage.has("macseek.chat"), false, "Legacy macseek.chat must be removed after IndexedDB persistence");
+  const persisted = idb.stores.get("transcripts").get("active");
+  assert.equal(persisted.version, 2);
+  const persistedNodes = Object.values(persisted.nodes);
+  assert.deepEqual(persistedNodes.map((n) => [n.role, n.content]), [
+    ["user", "Legacy turn"],
+    ["assistant", "Edited during init"],
+  ]);
+});
+
+test("error responses parse JSON error.message, promote finish_reason=error, and new CSS uses theme variables", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const sbarBlock = html.slice(html.indexOf("/* ---------- storage bar ---------- */"), html.indexOf("/* ---------- transcript ---------- */"));
+  assert.ok(sbarBlock.includes("var(--paper)") && sbarBlock.includes("var(--ink)"));
+  assert.doesNotMatch(sbarBlock, /#[0-9a-fA-F]{3,8}|rgb\(/, "Storage bar CSS must use theme variables, not hardcoded colors");
+
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "hi" }], { indexedDB: idb.indexedDB });
+
+  // HTTP 400 JSON error.message parsing
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "prompt of 20 tokens exceeds context limit (16 tokens)" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const errMsg = h.api.getMsgs()[1];
+  assert.equal(errMsg.error, "prompt of 20 tokens exceeds context limit (16 tokens)");
+  assert.equal(errMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+
+  // Dismiss removes empty failed assistant message
+  const dismissBtn = { dataset: { act: "dismiss", i: "1" }, disabled: false, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // SSE finish_reason === "error" promotes into visible error state
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "error" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+});
+
+test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
+  // 1) Mid-think continuation (!content && reasoning)
+  const h1 = createHarness([
+    { role: "user", content: "Solve puzzle" },
+    { role: "assistant", content: "", reasoning: "Step 1...", meta: { finish: "length" } },
+  ]);
+  h1.api.prefs.mode = "thinking";
+  let sentBody1 = null;
+  h1.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody1 = JSON.parse(opts.body);
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Step 2." } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: 42" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a1 = h1.api.getMsgs()[1];
+  await h1.api.generate({ continueNode: a1 });
+  assert.equal(sentBody1.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody1.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody1.messages[1].wo_eos, true);
+  assert.equal(sentBody1.messages[1].reasoning_content, "Step 1...");
+  assert.equal(a1.reasoning, "Step 1... Step 2.");
+  assert.equal(a1.content, "Answer: 42");
+
+  // 2) Post-think continuation (content non-empty && reasoning present)
+  const h2 = createHarness([
+    { role: "user", content: "Write essay" },
+    { role: "assistant", reasoning: "Outline done", content: "Part 1", meta: { finish: "length" } },
+  ]);
+  h2.api.prefs.mode = "thinking";
+  let sentBody2 = null;
+  h2.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody2 = JSON.parse(opts.body);
+      return makeSseResponse([
+        // Server in thinking_mode="thinking" may emit continued answer tokens on reasoning_content or content
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Part 2" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: " Part 3" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a2 = h2.api.getMsgs()[1];
+  await h2.api.generate({ continueNode: a2 });
+  assert.equal(sentBody2.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody2.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody2.messages[1].wo_eos, true);
+  assert.equal(sentBody2.messages[1].reasoning_content, "Outline done");
+  assert.equal(sentBody2.messages[1].content, "Part 1");
+  assert.equal(a2.reasoning, "Outline done");
+  assert.equal(a2.content, "Part 1 Part 2 Part 3");
+});
+
+test("malicious node IDs from localStorage are sanitized and escaped without querySelector injection", () => {
+  const badId = 'n1" onclick="alert(1)';
+  const rawTree = {
+    version: 2,
+    nodes: {
+      [badId]: { id: badId, parentId: null, role: "user", content: "Hello", children: ["a1"], lastChildId: "a1" },
+      a1: { id: "a1", parentId: badId, role: "assistant", content: "Hi", children: [], lastChildId: null },
+    },
+    rootIds: [badId],
+    activeLeafId: "a1",
+  };
+  const h = createHarness(rawTree);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 2);
+  assert.notEqual(path[0].id, badId, "Unsafe node ID should be remapped on load");
+  assert.match(path[0].id, /^[A-Za-z0-9_-]+$/);
+  assert.equal(path[1].parentId, path[0].id);
+
+  // Even if an ID with quotes/special chars is forced in memory, HTML attributes are escaped and editor lookup succeeds.
+  const injectedId = 'x" data-evil="1';
+  const node = path[0];
+  const oldId = node.id;
+  delete h.api.getTree().nodes[oldId];
+  node.id = injectedId;
+  h.api.getTree().nodes[injectedId] = node;
+  h.api.getTree().rootIds[0] = injectedId;
+  path[1].parentId = injectedId;
+  h.api.render();
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes('data-evil="1"'), "Special characters in m.id must be HTML-escaped");
+  assert.ok(bodyHtml.includes(h.api.esc(injectedId)));
+
+  const editBtn = { dataset: { act: "edit", id: injectedId }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  const ta = h.api.findInlineEditor(injectedId);
+  assert.ok(ta, "Safe inline editor lookup must handle special characters without selector injection");
+});
+
+test("sanitizeNodeData and loadTree preserve tool_calls and tool_call_id fields and CSS uses theme variables", () => {
+  const rawMsgs = [
+    { role: "user", content: "Weather in SF?" },
+    {
+      role: "assistant",
+      reasoning: "Need weather tool",
+      content: "",
+      tool_calls: [{ id: "call_wx", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_wx", content: '{"temp":68}' },
+    { role: "assistant", content: "It is 68F in SF." },
+  ];
+  const h = createHarness(rawMsgs);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 4);
+  assert.equal(path[1].tool_calls.length, 1);
+  assert.equal(path[1].tool_calls[0].id, "call_wx");
+  assert.equal(path[1].tool_calls[0].function.name, "get_weather");
+  assert.equal(path[2].role, "tool");
+  assert.equal(path[2].tool_call_id, "call_wx");
+  assert.equal(path[2].content, '{"temp":68}');
+
+  // Round-trip v2 tree storage
+  const reloaded = h.api.loadTree(JSON.parse(h.storage.get("macseek.chat")));
+  const nodes = Object.values(reloaded.tree.nodes);
+  assert.equal(nodes.length, 4);
+  assert.ok(nodes.some((n) => n.role === "assistant" && Array.isArray(n.tool_calls) && n.tool_calls[0].id === "call_wx"));
+  assert.ok(nodes.some((n) => n.role === "tool" && n.tool_call_id === "call_wx"));
+
+  // Check CSS theme variables (no hardcoded hex literals outside :root blocks)
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
 });
 
 test("vision props load from /props without overwriting #hint-left or rerendering tray on refreshStats", async () => {
@@ -1069,9 +1571,10 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
 
   // Existing message tools exempt data-act="copy" from disabled when busy
   h.api.render();
+  const assistantId = h.log.children[1].dataset.id;
   const assistantTools = h.log.children[1].querySelector(".slot-tools").innerHTML;
-  assert.ok(assistantTools.includes('data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button>'));
-  assert.ok(assistantTools.includes('data-act="regen" data-i="1" aria-label="Regenerate model message 2" disabled>REGEN</button>'));
+  assert.ok(assistantTools.includes(`data-act="copy" data-i="1" data-id="${assistantId}" aria-label="Copy model message 2">COPY</button>`));
+  assert.ok(assistantTools.includes(`data-act="regen" data-i="1" data-id="${assistantId}" aria-label="Regenerate model message 2" disabled>REGEN</button>`));
 
   // Clipboard API failure falls back to document.execCommand("copy")
   let execCopied = null;
