@@ -229,9 +229,9 @@ void Server::stop() {
   if (listen_fd_ >= 0) {
     ::shutdown(listen_fd_, SHUT_RDWR);
     ::close(listen_fd_);
-    listen_fd_ = -1;
   }
   if (accept_thr_.joinable()) accept_thr_.join();
+  listen_fd_ = -1;
   for (int i = 0; i < 500 && active_.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
@@ -478,7 +478,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
-  const std::string id = "chatcmpl-" + std::to_string(++req_counter_);
+  const uint64_t req_id = ++req_counter_;
+  const std::string id = "chatcmpl-" + std::to_string(req_id);
   const long long created = (long long)time(nullptr);
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
@@ -544,6 +545,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   }
 
   Finish fin;
+  GenStats stats;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -563,6 +565,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       if (stream && !sse.ok) return false;
       return go;
     });
+    stats = be_.last_stats();
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -580,7 +583,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
         for (const Value& tc : rep.tool_calls.arr()) {
           Value t = tc;
           t.set("index", Value(idx));
-          t.set("id", Value("call_" + std::to_string(req_counter_.load()) + "_" + std::to_string(idx)));
+          t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx)));
           idx++;
           tcs.push_back(std::move(t));
         }
@@ -604,7 +607,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       Value choices = Value::array();
       choices.push_back(std::move(choice));
       ch.set("choices", std::move(choices));
-      ch.set("timings", timings_json(be_.last_stats()));
+      ch.set("timings", timings_json(stats));
       sse.event(ch.dump());
     }
     if (include_usage) {
@@ -633,7 +636,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     int idx = 0;
     for (const Value& tc : rep.tool_calls.arr()) {
       Value t = Value::object();
-      t.set("id", Value("call_" + std::to_string(req_counter_.load()) + "_" + std::to_string(idx++)));
+      t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx++)));
       t.set("type", Value("function"));
       t.set("function", tc["function"]);
       tcs.push_back(std::move(t));
@@ -657,7 +660,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("model", Value(cfg_.model_name));
   r.set("choices", std::move(choices));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(be_.last_stats()));
+  r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
 }
 
@@ -709,6 +712,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   };
   if (stream && !sse.begin(keep_alive)) return false;
   Finish fin;
+  GenStats stats;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -721,6 +725,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       }
       return go;
     });
+    stats = be_.last_stats();
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -735,7 +740,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   u.set("completion_tokens", Value(n_gen));
   u.set("total_tokens", Value((long long)ids.size() + n_gen));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(be_.last_stats()));
+  r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
 }
 

@@ -49,7 +49,7 @@ std::string ModelBackend::status_json() const {
   r.set("prefill_total", json::Value((long long)pf_total_));
   r.set("generated", json::Value((long long)gen_n_));
   r.set("decode_tok_s", json::Value(gen_ms_ > 0 ? gen_n_ / (gen_ms_ / 1e3) : 0.0));
-  r.set("context_used", json::Value((long long)hist_.size()));
+  r.set("context_used", json::Value((long long)context_used_.load(std::memory_order_relaxed)));
   r.set("context_max", json::Value((long long)max_ctx_));
   r.set("requests", json::Value(requests_));
   json::Value l = json::Value::object();
@@ -161,11 +161,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     cached = live;
   } else if (sn > 0 && m_->restore(*snap_)) {
     hist_ = snap_toks_;
+    context_used_.store(hist_.size(), std::memory_order_relaxed);
     hist_imgs_ = snap_imgs_;
     cached = sn;
   } else {
     m_->reset();
     hist_.clear();
+    context_used_.store(0, std::memory_order_relaxed);
     hist_imgs_.clear();
   }
   const int V = m_->config().vocab;
@@ -230,6 +232,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
+  context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
   {
     std::lock_guard<std::mutex> g(smu_);
@@ -267,6 +270,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else if (use_spec) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];
@@ -280,6 +284,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       if (k <= 1) {
         next_gpu_tok = m_->decode(t);
         hist_.push_back(t);
+        context_used_.store(hist_.size(), std::memory_order_relaxed);
         last_m = m_->last_margin();
         drafter_->record_step(1, 1, tstep.ms(), 0);
       } else {
@@ -292,6 +297,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
+        context_used_.store(hist_.size(), std::memory_order_relaxed);
         bool stop_burst = false;
         for (int j = 0; j < keep - 1; j++) {
           int32_t atok = out_buf[j];
@@ -314,13 +320,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     } else if (gpu_greedy) {
       next_gpu_tok = m_->decode(t);
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else if (gpu_gumbel) {
       next_gpu_tok = m_->decode(t, nullptr, (float)p.temperature, rng_());
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else {
       m_->decode_topk(t, gpu_k, (float)p.temperature, tk_out);
       next_gpu_tok = sample_from_topk(tk_out);
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     }
   }
   {
