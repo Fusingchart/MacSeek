@@ -18,7 +18,9 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <sstream>
 
@@ -37,17 +39,25 @@ LayerStats& LayerStats::operator+=(const LayerStats& o) {
 
 ExpertLayout ExpertLayout::from_gguf(const Gguf& g, bool nocache) {
   ExpertLayout L;
-  L.n_layers = (int)g.get_i64("deepseek41.block_count", 0);
-  L.n_experts = (int)g.get_i64("deepseek41.expert_count", 0);
+  int64_t n_layers = g.get_i64("deepseek41.block_count", 0);
+  int64_t n_experts = g.get_i64("deepseek41.expert_count", 0);
+  if (n_layers < 0 || n_layers > std::numeric_limits<int>::max() ||
+      n_experts <= 0 || n_experts > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("experts: invalid layout (n_layers=" + std::to_string(n_layers) +
+                             ", n_experts=" + std::to_string(n_experts) + ")");
+  }
+  L.n_layers = (int)n_layers;
+  L.n_experts = (int)n_experts;
   static const char* names[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
   for (int l = 0; l < L.n_layers; l++) {
     ExpertLayerLayout ll;
     for (int k = 0; k < 3; k++) {
       const TensorInfo& t = g.at("blk." + std::to_string(l) + "." + names[k] + ".weight");
-      if (t.ne[2] != L.n_experts || t.nbytes % L.n_experts) { fprintf(stderr, "experts: bad tensor %s\n", t.name.c_str()); abort(); }
+      if (t.ne[2] != L.n_experts || t.nbytes % (uint64_t)L.n_experts != 0)
+        throw std::runtime_error("experts: bad tensor " + t.name);
       ExpertMat& m = ll.mat[k];
       m.fd = nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-      m.base = t.offset; m.stride = t.nbytes / L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
+      m.base = t.offset; m.stride = t.nbytes / (uint64_t)L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
       m.file_size = g.file_size(t.split);
     }
     L.layers.push_back(ll);
@@ -270,7 +280,8 @@ ExpertCache::~ExpertCache() {
 }
 
 // ---------------- core (under mu_) ----------------
-int ExpertCache::take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk) {
+int ExpertCache::take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk,
+                                  std::vector<std::shared_ptr<IoRequest>>* to_promote, uint64_t batch_id) {
   auto t0 = std::chrono::steady_clock::now();
   for (;;) {
     if (!free_[cls].empty()) { int s = free_[cls].back(); free_[cls].pop_back(); return s; }
@@ -281,7 +292,15 @@ int ExpertCache::take_slot_locked(int cls, bool block, std::unique_lock<std::mut
     }, &ctx);
     if (v >= 0) { evict_locked(v); return v; }
     if (!block) return -1;
-    if (!to_submit_.empty()) { lk.unlock(); flush_submits(); lk.lock(); continue; }   // loads we wait on must be queued
+    if (!to_submit_.empty() || (to_promote && !to_promote->empty())) {
+      std::vector<std::shared_ptr<IoRequest>> v_sub, v_pro;
+      v_sub.swap(to_submit_);
+      if (to_promote) v_pro.swap(*to_promote);
+      lk.unlock();
+      pool_->promote_and_submit(v_pro, v_sub, batch_id);
+      lk.lock();
+      continue;   // loads we wait on must be queued
+    }
     if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
       fprintf(stderr, "experts: no evictable slot in class %d for 30 s (all %d slots in use/pinned/loading)\n", cls, classes_[cls].n_slots);
       abort();
@@ -348,10 +367,10 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
   to_submit_.push_back(std::move(req));
 }
 
-void ExpertCache::flush_submits() {
+void ExpertCache::flush_submits(uint64_t batch_id) {
   std::vector<std::shared_ptr<IoRequest>> v;
   { std::lock_guard<std::mutex> g(mu_); v.swap(to_submit_); }
-  if (!v.empty()) pool_->submit(v);
+  if (!v.empty()) pool_->submit(v, batch_id);
 }
 
 void ExpertCache::complete_tickets_locked() {
@@ -413,6 +432,12 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n, int n_firm) {
   LayerStats& st = stats_[layer];
   const int cls = layer_class_[layer];
   std::vector<int> waiting;
+  std::vector<std::shared_ptr<IoRequest>> to_promote;
+  uint64_t batch_id = 0;
+  auto get_batch_id = [&]() -> uint64_t {
+    if (batch_id == 0) batch_id = pool_->next_batch_id();
+    return batch_id;
+  };
   for (int i = 0; i < n; i++) {
     const bool firm = (n_firm < 0) || (i < n_firm);
     uint32_t k = key(layer, ids[i]);
@@ -426,12 +451,18 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n, int n_firm) {
         if (x.req && x.req->priority) {
           bool pending_submit = false;   // built but not yet handed to the pool: just raise its priority
           for (auto& r : to_submit_) if (r.get() == x.req) { r->priority = 0; pending_submit = true; break; }
-          if (!pending_submit) pool_->promote(x.req);
+          if (!pending_submit && x.req_sp) {
+            get_batch_id();
+            to_promote.push_back(x.req_sp);
+          } else if (pending_submit) {
+            get_batch_id();
+          }
         }
       }
       if (firm && x.prefetched && !x.used) st.prefetch_used++;
     } else {
-      s = take_slot_locked(cls, true, lk);
+      get_batch_id();
+      s = take_slot_locked(cls, true, lk, &to_promote, batch_id);
       // the lock may have been dropped while blocking: re-check the key
       if (map_[k] >= 0) { free_[cls].push_back(s); s = map_[k]; st.hits++; }
       else {
@@ -458,8 +489,10 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n, int n_firm) {
     p_->pending.push_back((int)waiting.size());
     for (int s : waiting) slots_[s].waiters.push_back(lease.ticket);
   }
+  std::vector<std::shared_ptr<IoRequest>> to_submit;
+  to_submit.swap(to_submit_);
   lk.unlock();
-  flush_submits();
+  if (!to_promote.empty() || !to_submit.empty()) pool_->promote_and_submit(to_promote, to_submit, batch_id);
   return lease;
 }
 
@@ -601,7 +634,8 @@ int ExpertCache::pin_resident(int keep_unpinned) {
       p_->policy->on_evict(pr.second, x.key);   // leaves the policy's candidate set
       unpinned--; total++; pc++;
     }
-    if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "pin_resident: class %d: %d unpinned (%d ready) -> pinned %d\n", c, unpinned + pc, ready, pc);
+    if (env_bool("MACSEEK_VERBOSE", false))
+      fprintf(stderr, "pin_resident: class %d: %d unpinned (%d ready) -> pinned %d\n", c, unpinned + pc, ready, pc);
   }
   return total;
 }
@@ -629,7 +663,7 @@ int ExpertCache::pin_resident_per_layer(int keep_per_layer, int min_per_class) {
       p_->policy->on_evict(pr.second, x.key);
       unpinned--; total++; pc++;
     }
-    if (getenv("MACSEEK_VERBOSE"))
+    if (env_bool("MACSEEK_VERBOSE", false))
       fprintf(stderr, "pin_resident_per_layer: class %d (%zu layers, keep %d): %d unpinned (%d ready) -> pinned %d\n",
               c, classes_[c].layers.size(), keep, unpinned + pc, ready, pc);
   }

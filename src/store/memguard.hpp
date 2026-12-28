@@ -23,6 +23,12 @@ struct MemStatus {
 
 MemStatus mem_status();
 
+// Pure-function arena sizing from an explicit MemStatus snapshot (testable across 64-192 GiB profiles without OS calls).
+// When gpu_budget > 0, also clamps to max(0, gpu_budget - status.self_footprint - planned_other).
+uint64_t recommend_arena_bytes_for(const MemStatus& status, uint64_t planned_other,
+                                   uint64_t headroom = 8ull << 30, uint64_t cap = ~0ull,
+                                   uint64_t gpu_budget = 0);
+
 // Recommended expert slot-arena bytes for THIS process right now:
 //   available + already_reserved_by_us - headroom - planned_other
 // where planned_other = everything else this process still has to allocate (weights not yet loaded, scratch, state,

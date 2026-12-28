@@ -318,10 +318,11 @@ class ExpertCache {
     std::shared_ptr<IoRequest> req_sp;                   // retains request for safe cancellation
     uint32_t data_off[3] = {};                           // matrix data offset within the slot
   };
-  int take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk);
+  int take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk,
+                       std::vector<std::shared_ptr<IoRequest>>* to_promote = nullptr, uint64_t batch_id = 0);
   void evict_locked(int s);
   void load_locked(int s, uint32_t key, int prio);
-  void flush_submits();             // submit requests queued by load_locked (call after dropping mu_)
+  void flush_submits(uint64_t batch_id = 0);   // submit requests queued by load_locked (call after dropping mu_)
   void on_loaded(int s, uint64_t bytes);
   ExpertView view_locked(int s) const;
   void release_slots(const std::vector<int>& slots);

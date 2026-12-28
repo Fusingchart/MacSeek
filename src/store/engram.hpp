@@ -31,7 +31,7 @@ struct EngramOptions {
 };
 
 struct EngramStats {
-  uint64_t requests = 0, rows = 0, unique = 0, cache_hits = 0, reads = 0, bytes_read = 0;
+  uint64_t requests = 0, rows = 0, unique = 0, cache_hits = 0, reads = 0, bytes_read = 0, errors = 0;
   double fetch_ms = 0;                  // sum of request latencies (submit -> done)
 };
 
@@ -69,7 +69,7 @@ class EngramFetcher {
   void init();
   void cache_put(uint64_t row, const char* data);
   int fd_ = -1;
-  uint64_t base_ = 0, n_rows_ = 0;
+  uint64_t base_ = 0, n_rows_ = 0, file_size_ = 0;
   uint32_t row_bytes_ = 0;
   GType type_ = GType::IQ4_NL;
   EngramOptions o_;

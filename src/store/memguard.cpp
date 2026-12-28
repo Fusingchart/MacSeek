@@ -3,6 +3,10 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#include <cstring>
+#include <fstream>
 #endif
 
 #include <algorithm>
@@ -43,6 +47,33 @@ MemStatus mem_status() {
     m.self_rss = ti.resident_size;
     m.self_footprint = ti.phys_footprint;
   }
+#elif defined(__linux__)
+  uint64_t swap_free = 0;
+  bool has_avail = false;
+  std::ifstream mi("/proc/meminfo");
+  std::string line;
+  while (std::getline(mi, line)) {
+    unsigned long long kb = 0;
+    if (sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) m.total = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "MemFree: %llu kB", &kb) == 1) m.free = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) { m.available = (uint64_t)kb * 1024ull; has_avail = true; }
+    else if (sscanf(line.c_str(), "Inactive: %llu kB", &kb) == 1) m.inactive = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "Active: %llu kB", &kb) == 1) m.active = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "Cached: %llu kB", &kb) == 1) m.file_backed = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "SwapTotal: %llu kB", &kb) == 1) m.swap_total = (uint64_t)kb * 1024ull;
+    else if (sscanf(line.c_str(), "SwapFree: %llu kB", &kb) == 1) swap_free = (uint64_t)kb * 1024ull;
+  }
+  if (!has_avail) m.available = m.free + m.inactive;
+  m.swap_used = m.swap_total > swap_free ? (m.swap_total - swap_free) : 0;
+  std::ifstream sm("/proc/self/statm");
+  unsigned long long size_pages = 0, rss_pages = 0;
+  if (sm >> size_pages >> rss_pages) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+      m.self_rss = (uint64_t)rss_pages * (uint64_t)page;
+      m.self_footprint = m.self_rss;
+    }
+  }
 #endif
   return m;
 }
@@ -58,12 +89,21 @@ std::string MemStatus::str() const {
   return b;
 }
 
-uint64_t recommend_arena_bytes(uint64_t planned_other, uint64_t headroom, uint64_t cap) {
-  MemStatus m = mem_status();
+uint64_t recommend_arena_bytes_for(const MemStatus& m, uint64_t planned_other, uint64_t headroom, uint64_t cap,
+                                   uint64_t gpu_budget) {
   // Pages this process already owns are not in `available`; arena memory not yet touched is not counted either, so
   // the caller should ask BEFORE allocating the arena.
   uint64_t r = sat_sub(m.available, sat_add(headroom, planned_other));
-  return r < cap ? r : cap;
+  if (r > cap) r = cap;
+  if (gpu_budget > 0) {
+    const uint64_t budget_left = sat_sub(gpu_budget, sat_add(m.self_footprint, planned_other));
+    if (r > budget_left) r = budget_left;
+  }
+  return r;
+}
+
+uint64_t recommend_arena_bytes(uint64_t planned_other, uint64_t headroom, uint64_t cap) {
+  return recommend_arena_bytes_for(mem_status(), planned_other, headroom, cap);
 }
 
 bool swap_grew(const MemStatus& a, const MemStatus& b, uint64_t slack) { return b.swap_used > a.swap_used + slack; }

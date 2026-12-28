@@ -407,6 +407,64 @@ void test_prefill_to_decode_gumbel_parity() {
   check(past_64 > 250, "full-vocab prefill Gumbel samples tokens beyond rank 64");
 }
 
+void test_defensive_sampling_guards() {
+  std::vector<std::pair<float, int32_t>> cand;
+  std::vector<float> probs;
+  const std::vector<float> lg = {-1.0f, 3.5f, 0.2f, -4.0f};
+  std::mt19937_64 rng(123);
+
+  // NaN / tiny temperature clamps to greedy in plan_sampling, try_sample_from_topk, and sample_logits_cpu.
+  for (double t : {0.0, -1.0, 1e-6, (double)NAN, (double)INFINITY}) {
+    GenParams p;
+    p.temperature = t;
+    p.top_k = 0;
+    p.top_p = 0.9;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGreedy,
+          "non-finite or sub-1e-5 temperature routes to GpuGreedy");
+    check(sample::sample_logits_cpu(lg.data(), (int)lg.size(), p, rng, cand, probs) == 1,
+          "non-finite or sub-1e-5 temperature samples argmax on CPU");
+
+    ds41::TopKOut tk = make_topk(lg, 4, 1.0f);
+    int32_t tok = -1;
+    check(sample::try_sample_from_topk(tk, (int)lg.size(), p, rng, &tok) && tok == 1,
+          "non-finite or sub-1e-5 temperature returns top token from topk");
+  }
+
+  // Non-positive / NaN repetition_penalty or negative repeat_last_n does not force CpuLogits.
+  for (double rp : {0.0, -1.5, (double)NAN}) {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = rp;
+    p.repeat_last_n = 64;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGumbel,
+          "invalid repetition_penalty does not force CpuLogits");
+  }
+  {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = 1.2;
+    p.repeat_last_n = -1;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::CpuLogits,
+          "repeat_last_n=-1 (full-context penalty) forces CpuLogits");
+  }
+  {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = 1.2;
+    p.repeat_last_n = 0;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGumbel,
+          "repeat_last_n=0 does not force CpuLogits");
+  }
+  {
+    GenParams p;
+    p.temperature = 0.8;
+    p.repetition_penalty = 1.2;
+    p.repeat_last_n = -5;
+    check(sample::plan_sampling(p, true).mode == SamplingMode::GpuGumbel,
+          "repeat_last_n < -1 does not force CpuLogits");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -414,6 +472,7 @@ int main() {
   test_top64_exactness_and_rank64_boundary();
   test_overflow_flat_and_tail_heavy_rank4096();
   test_prefill_to_decode_gumbel_parity();
+  test_defensive_sampling_guards();
   printf("test_sampling: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
