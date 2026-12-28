@@ -1,7 +1,8 @@
-# Module tok: tokenizer, chat format, detokenizer, CLI, HTTP server skeleton
+# Module tok: tokenizer, chat format, detokenizer, CLI, HTTP server
 
 Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (generated), `src/server/http.{hpp,cpp}`,
-`src/app/main.cpp`, `tests/test_tok.cpp` (+ `tests/data/{tok,chat}`), `tools/{gen_unicode_table,tok_oracle_check,chat_check}.py`.
+`src/core/cli.{hpp,cpp}`, `src/app/{main.cpp,model_cmds.mm,model_backend.mm}`, `tests/test_tok.cpp`, `tests/test_cli.cpp`
+(+ `tests/data/{tok,chat}`), `tools/{gen_unicode_table,tok_oracle_check,chat_check}.py`.
 
 ## Status (verified)
 
@@ -23,14 +24,14 @@ Worst cases (one 2 MB letter run / one 1 MB whitespace run) still 6-7 MB/s. Targ
 ## Tokenizer (`ms::tok::Tokenizer`)
 
 ```cpp
-auto tk = ms::tok::Tokenizer::load_from_gguf(path, &err);   // private GGUF reader, tokenizer.* keys only
+auto tk = ms::tok::Tokenizer::load_from_gguf(path, &err);   // reads tokenizer.* keys via ms::read_gguf_metadata
 std::vector<int32_t> ids = tk->encode(text, /*parse_special=*/true, /*add_bos=*/false);
 std::string_view bytes = tk->piece(id, /*special=*/true);    // raw bytes of one token
 std::string s = tk->decode(ids);
 ms::tok::StreamDecoder dec(*tk); out += dec.push(id); ... out += dec.flush();
 ```
-- Swap point for the shared GGUF parser: fill `ms::tok::VocabData` (tokens, token_type, merges, bos/eos, chat
-  template) from `src/gguf` and call `Tokenizer::init()`; `read_gguf_vocab()` is the private stand-in.
+- Uses the shared GGUF metadata reader (`ms::read_gguf_metadata` in `src/gguf`) via `read_gguf_vocab()` to fill
+  `ms::tok::VocabData` (tokens, token_type, merges, bos/eos, chat template) and call `Tokenizer::init()`.
 - `default_gguf_path()` = `$MACSEEK_GGUF` or the UD-IQ1_S split 00001 (5.8 MB; holds all metadata).
 - The contract is "same ids as `llama_tokenize(parse_special=true, add_special=false)`", because the llama.cpp
   logits oracle (SPEC §6 gate C) tokenizes that way. Details that matter for exactness:
@@ -88,36 +89,48 @@ Not implemented: encoding.py's `context=` (prefix-cache continuation) parameter.
 `ms::json` (`src/tok/json.hpp`): ordered-object JSON value, parser (\u surrogate pairs, NaN/Infinity) and a
 serializer matching Python `json.dumps(ensure_ascii=False)`; also used by the server.
 
-## HTTP server skeleton (`ms::server`)
+## HTTP server (`ms::server`)
 
-`Server(tokenizer, backend, ServerConfig{host, port (0 = ephemeral), model_name, default_max_tokens})`,
+`Server(tokenizer, backend, ServerConfig{host, port (0 = ephemeral), model_name, default_max_tokens, ui_path})`,
 `start()`, `stop()`, `wait()`. Dependency-free POSIX sockets, thread per connection, HTTP/1.1 keep-alive,
 SSE via chunked transfer encoding, CORS `*`, one generation at a time (mutex around the backend).
-- `GET /v1/models`, `GET /health`
-- `POST /v1/chat/completions`: messages -> `chat::format_request` -> `encode` -> backend; non-stream returns
-  `message.{content, reasoning_content (thinking mode), tool_calls}` + usage; stream sends `role` chunk,
-  `reasoning_content` deltas until the `</think>` token, then `content` deltas, a final `tool_calls` delta if the
-  reply contains a DSML block (content is held back only while its tail could still be the
-  `\n\n<｜DSML｜ calls>` marker), `finish_reason` (`stop` | `length` | `tool_calls`), optional usage
-  (`stream_options.include_usage`), `[DONE]`.
+- `GET /` (web chat UI from `ui_path`, default `web/index.html`), `GET /v1/models`, `GET /health`, `GET /props`,
+  `GET /v1/stats` (live engine state).
+- `POST /v1/chat/completions`: messages -> `chat::format_request` -> `encode` (+ multimodal image attachment expansion
+  when `mmproj` is loaded) -> backend; non-stream returns `message.{content, reasoning_content (thinking mode),
+  tool_calls}` + usage + llama.cpp-style `timings`; stream sends `role` chunk, `reasoning_content` deltas until the
+  `</think>` token, then `content` deltas, a final `tool_calls` delta if the reply contains a DSML block (content is
+  held back only while its tail could still be the `\n\n<｜DSML｜ calls>` marker), `finish_reason` (`stop` | `length`
+  | `tool_calls`), optional usage (`stream_options.include_usage`), `[DONE]`.
 - `POST /v1/completions`: `prompt` string (special tokens parsed, no BOS added) or token-id array.
-- Params: `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed` (passed through in
-  `GenParams`), `stop` (string or list; streamed text never contains a prefix of a pending stop string).
-- **Integration hook**: implement `ms::server::Backend::generate(prompt_ids, GenParams, emit)`: call `emit(tok)` for
-  each sampled token (EOG included), stop when it returns false (client gone / stop string) -> `Cancelled`;
-  return `Stop` after EOG, `Length` at `max_tokens`. `EchoBackend` is the test double.
+- Params: `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
+  `frequency_penalty`, `repetition_penalty` (alias `repeat_penalty`), `repeat_last_n`, `seed`, `logit_bias`,
+  `ignore_eos`, `stop` (string or list; streamed text never contains a prefix of a pending stop string).
+- Backends: `ms::ModelBackend` (`src/app/model_backend.mm`) runs `ms::ds41::Model` with prefix reuse, GPU sampling,
+  and 0-ULP bit-exact speculative decoding (`MACSEEK_SPEC` / `--spec`); `ms::server::EchoBackend` (`--echo`) is the
+  lightweight test double.
 
 ## CLI (`build/macseek`)
+
+Commands and flags are declared in one shared table (`src/core/cli.{hpp,cpp}`); run `build/macseek --help` or
+`build/macseek <command> --help` for full descriptions and defaults. All subcommands accept the global `--engram GGUF`
+option (sets `MACSEEK_ENGRAM` for external standalone Engram tables).
 
 ```
 macseek tokenize    [-m GGUF] (-p TEXT | -f FILE | --stdin) [--no-parse-special] [--bos] [--pieces] [--count] [--bench N]
 macseek detok       [-m GGUF] (IDS... | -f FILE | --stdin) [--no-special] [--stream]
 macseek chat-format [-m GGUF] (-f REQ.json | --stdin) [--thinking-mode M] [--effort E] [--no-drop-thinking] [--no-gen-prompt] [--ids] [--batch]
-macseek serve       [-m GGUF] [--host H] [--port P] [--max-tokens N] --echo
-macseek gen | bench | logits | snapshot      -> "not implemented yet (integration hook)"
+macseek serve       [-m GGUF] [--mmproj GGUF] [--engram GGUF] [--spec K] [--host H] [--port P] [--max-tokens N] [--ui PATH] [--model-id ID] [--echo]
+macseek gen         (-p TEXT | --ids FILE) [--chat] [-n N] [--temp T] [--ignore-eos] [--spec K] [--state FILE] [--quiet] [--out FILE] [--stats]
+macseek bench       --ids FILE [--state FILE] [--decode N] [--prefill N] [--warm N] [--verify-exact K] [--spec K] [--spec-bigram 0|1] [--spec-byte 0|1] [--warm-ctrl 0|1] [--verify K] [--save-routing FILE] [--stats]
+macseek logits      --ids FILES --out FILES [--decode K] [--stats]
+macseek snapshot    --ids FILE --save FILE [--n N] [--save-routing FILE]
+macseek profile     --ids FILE [--n N] [--decode N] [--stats]
 ```
-`tokenize` prints `[id, id, ...]` exactly like `llama-tokenize --ids`. `serve` without `--echo` and the four hook
-commands are marked `===== INTEGRATION HOOK` in `src/app/main.cpp`.
+`tokenize` prints `[id, id, ...]` exactly like `llama-tokenize --ids`. `serve` runs `ModelBackend` by default (forwarding
+`-m` to `MACSEEK_MODEL`, `--mmproj` to `MACSEEK_MMPROJ`, `--engram` to `MACSEEK_ENGRAM`, and `--spec` to `MACSEEK_SPEC`)
+or `EchoBackend` with `--echo`. `gen`, `bench`, `logits`, `snapshot`, and `profile` are implemented in
+`src/app/model_cmds.mm`.
 
 ## Re-running the checks
 

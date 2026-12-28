@@ -1,5 +1,6 @@
 #include "ref/arch_testutil.hpp"
 #include "core/model_path.hpp"
+#include "gguf/gguf.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -8,6 +9,8 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace arch_test {
 
@@ -85,67 +88,21 @@ bool read_tensor_f32(const std::string& name, std::vector<float>& out) {
   return read_tensor_bytes(t, 0, t.nbytes, out.data());
 }
 
-namespace {
-struct Reader {
-  FILE* f;
-  template <class T> T get() { T v{}; if (fread(&v, sizeof(T), 1, f) != 1) throw 1; return v; }
-  std::string str() { uint64_t n = get<uint64_t>(); std::string s(n, '\0'); if (n && fread(s.data(), 1, n, f) != n) throw 1; return s; }
-  static int scalar_size(uint32_t t) {
-    switch (t) { case 0: case 1: case 7: return 1; case 2: case 3: return 2; case 4: case 5: case 6: return 4;
-      case 10: case 11: case 12: return 8; default: return -1; }
-  }
-  int64_t get_int(uint32_t t) {
-    switch (t) { case 0: return get<uint8_t>(); case 1: return get<int8_t>(); case 2: return get<uint16_t>();
-      case 3: return get<int16_t>(); case 4: return get<uint32_t>(); case 5: return get<int32_t>();
-      case 10: return (int64_t)get<uint64_t>(); case 11: return get<int64_t>(); default: throw 2; }
-  }
-  void skip(uint32_t t) {
-    if (t == 8) { str(); return; }
-    if (t == 9) { uint32_t at = get<uint32_t>(); uint64_t n = get<uint64_t>(); 
-      int s = scalar_size(at);
-      if (s > 0) fseeko(f, (off_t)(s * n), SEEK_CUR); else for (uint64_t i = 0; i < n; i++) skip(at);
-      return; }
-    int s = scalar_size(t);
-    if (s < 0) throw 3;
-    fseeko(f, s, SEEK_CUR);
-  }
-};
-}  // namespace
-
 bool read_meta_int_arrays(const std::vector<std::string>& keys, std::map<std::string, std::vector<int64_t>>& out) {
   std::string d = model_dir();
   if (d.empty()) return false;
-  FILE* f = fopen((d + "/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf").c_str(), "rb");
-  if (!f) return false;
-  Reader r{f};
-  try {
-    if (r.get<uint32_t>() != 0x46554747u) throw 4;  // "GGUF"
-    r.get<uint32_t>();
-    r.get<uint64_t>();
-    uint64_t nkv = r.get<uint64_t>();
-    for (uint64_t i = 0; i < nkv; i++) {
-      std::string k = r.str();
-      uint32_t t = r.get<uint32_t>();
-      bool want = false;
-      for (auto& w : keys) want |= (w == k);
-      if (!want) { r.skip(t); continue; }
-      std::vector<int64_t> v;
-      if (t == 9) {
-        uint32_t at = r.get<uint32_t>();
-        uint64_t n = r.get<uint64_t>();
-        v.resize(n);
-        for (uint64_t j = 0; j < n; j++) v[j] = r.get_int(at);
-      } else {
-        v.push_back(r.get_int(t));
-      }
-      out[k] = std::move(v);
+  std::unordered_set<std::string> want(keys.begin(), keys.end());
+  std::unordered_map<std::string, ms::KvValue> kv;
+  if (!ms::read_gguf_metadata(d + "/" + ms::kModelSplit1, &want, kv)) return false;
+  for (const auto& k : keys) {
+    auto it = kv.find(k);
+    if (it == kv.end() || !it->second.is_int()) return false;
+    if (it->second.type == ms::KvType::ARR) {
+      out[k] = std::move(it->second.ai);
+    } else {
+      out[k] = {it->second.i};
     }
-  } catch (...) {
-    fclose(f);
-    return false;
   }
-  fclose(f);
-  for (auto& k : keys) if (!out.count(k)) return false;
   return true;
 }
 
