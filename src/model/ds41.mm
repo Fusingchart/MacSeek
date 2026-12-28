@@ -3,13 +3,17 @@
 #include "model/ds41.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <type_traits>
 #include <unistd.h>
 
 #include "core/env.hpp"
+#include "core/model_path.hpp"
 #include "core/timer.hpp"
 #include "gguf/gguf.hpp"
 #include "kernels/arch.hpp"
@@ -19,6 +23,7 @@
 #include "model/engram_hash.hpp"
 #include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/prefetch_policy.hpp"
 #include "store/memguard.hpp"
 #include "store/weights.hpp"
 
@@ -30,6 +35,8 @@ ModelOptions ModelOptions::from_env() {
   ModelOptions o;
   o.model_path = env_str("MACSEEK_MODEL", "");
   o.mmproj_path = env_str("MACSEEK_MMPROJ", "");
+  o.engram_path = env_str("MACSEEK_ENGRAM", "");
+  if (o.engram_path.empty()) o.engram_path = env_str("MACSEEK_ENGRAM_GGUF", "");
   o.arena_gb = env_f("MACSEEK_ARENA_GB", 0);
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
@@ -51,6 +58,7 @@ struct Model::Impl {
   Buffer h, x, sub, mixA, mixF, mix_ident, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
   Buffer pf_ws, dec_edeq, dec_ekv, dec_oa;
   Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
+  size_t last_logits_offset = 0;
   Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
@@ -59,7 +67,7 @@ struct Model::Impl {
   Buffer plog_n;
   Buffer dbg, dbg2;                        // MACSEEK_DBG_DUMP: per-layer FFN input x (after attention) / layer output x
   Buffer erow_b[2]; int erow_cur = 0;   // engram row buffers: current chunk / next chunk prefetch
-  struct EPend { bool active = false; const int32_t* toks = nullptr; int n = 0, pos = 0, b = 0; EngramFetcher::Ticket t0, t1; } epend;
+  struct EPend { bool active = false; const int32_t* toks = nullptr; int n = 0, pos = 0, b = 0; EngramHasher::State next_state; EngramFetcher::Ticket t0, t1; } epend;
   Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts
   arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)
   bool weights_resident = false;
@@ -71,9 +79,10 @@ struct Model::Impl {
   struct PreEnc {
     std::unique_ptr<Enc> enc;
     int pos = -1;
-    uint64_t b0 = 0, ev_eng = 0;
+    uint64_t b0 = 0, ev_eng = 0, ev_eng1 = 0;
     int hcur = 0;
     bool engram_overlap = false;
+    bool engram_split = false;
     void clear() { if (enc) { enc->discard(); enc.reset(); } pos = -1; }
   } pre;
   static constexpr int kPredTrackMax = 10;
@@ -132,6 +141,47 @@ struct Model::Impl {
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
+    void ensure_init(const Config& cfg, const attn::State& ast) {
+      if (init) return;
+      auto& d = Device::get();
+      auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+      constexpr int M = 8;
+      h = AV(M * 20480ull * 4, "v.h");
+      h2 = AV(M * 20480ull * 4, "v.h2");
+      x = AV(M * 5120ull * 4, "v.x");
+      sub = AV(M * 5120ull * 4, "v.sub");
+      mixA = AV(M * 24ull * 4, "v.mixA");
+      mixF = AV(M * 24ull * 4, "v.mixF");
+      qa = AV(M * 1280ull * 4, "v.qa");
+      qrn = AV(M * 1280ull * 4, "v.qrn");
+      q = AV(M * 32768ull * 4, "v.q");
+      kv = AV(M * 512ull * 4, "v.kv");
+      for (int i = 0; i < 4; i++) {
+        ckv[i] = AV(M * 512ull * 4, "v.ckv");
+        cgate[i] = AV(M * 512ull * 4, "v.cgate");
+        cst_bak[i].resize(ast.cst[i].size);
+      }
+      iq = AV(M * 4096ull * 4, "v.iq");
+      iw = AV(M * 32ull * 4, "v.iw");
+      aout = AV(M * 32768ull * 4, "v.aout");
+      oa = AV(M * 8192ull * 4, "v.oa");
+      rids = AV(M * 6ull * 4, "v.rids");
+      rw = AV(M * 6ull * 4, "v.rw");
+      plog = AV(M * 384ull * 4, "v.plog");
+      plog2 = AV(M * 384ull * 4, "v.plog2");
+      ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
+      ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
+      edeq = AV(M * 24ull * 256 * 4, "v.edeq");
+      kv_stage = AV((size_t)cfg.n_layers * M * 512ull * 2, "v.kv_stage");
+      moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
+      ptr_tbl = AV((size_t)cfg.n_layers * 4096ull, "v.ptr_tbl");
+      uniq_tbl = AV((size_t)cfg.n_layers * 8192ull, "v.uniq_tbl");
+      ind_tbl = AV((size_t)cfg.n_layers * 64ull, "v.ind_tbl");
+      logits = AV((size_t)M * cfg.vocab * 4, "v.logits");
+      arg = AV(M * 4ull, "v.arg");
+      arg_val = AV(M * 4ull, "v.arg_val");
+      init = true;
+    }
   } vbuf;
 };
 
@@ -177,9 +227,139 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     const __fp16* hs = (const __fp16*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16((float)hs[i]);
   } else {
-    fprintf(stderr, "macseek: unsupported indexer.attn_k type %s\n", q::type_name(src_type));
+    fprintf(stderr, "macseek: unsupported indexer.attn_k type %s (%d)\n", q::type_name(src_type), (int)src_type);
     abort();
   }
+}
+
+bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gguf* engram_g) {
+  if (err) err->clear();
+  auto fail = [&](const std::string& msg) -> bool {
+    if (err) *err = msg;
+    return false;
+  };
+  auto fmt_type = [](GType gt) -> std::string {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s (%u)", type_name(gt), (unsigned)gt);
+    return buf;
+  };
+  auto check_linear = [&](const TensorInfo* t) -> bool {
+    const QType qt = (QType)(int)t->type;
+    if (!q::matvec_supported(qt) || !q::matvec_exact_supported(qt) || !q::matmul_supported(qt)) {
+      return fail("unsupported linear tensor type for '" + t->name + "': " + fmt_type(t->type));
+    }
+    return true;
+  };
+  auto check_f32 = [&](const TensorInfo* t) -> bool {
+    if (t->type != GType::F32) {
+      return fail("unsupported F32 tensor type for '" + t->name + "': " + fmt_type(t->type) + " (expected: F32)");
+    }
+    return true;
+  };
+  auto check_idx_k = [&](const TensorInfo* t) -> bool {
+    if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
+      return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                  " (supported: BF16, Q8_0, F16, F32)");
+    }
+    return true;
+  };
+  auto req = [&](const std::string& name) -> const TensorInfo* {
+    const TensorInfo* t = g.find(name);
+    if (!t) fail("missing required tensor '" + name + "'");
+    return t;
+  };
+  auto check_role = [&](const std::string& name, bool required, auto&& check_fn) -> bool {
+    const TensorInfo* t = required ? req(name) : g.find(name);
+    if (!t) return !required;
+    return check_fn(t);
+  };
+
+  if (n_layers <= 0) return fail("invalid layer count " + std::to_string(n_layers));
+
+  if (const TensorInfo* t = req("token_embd.weight"); !t) return false;
+  else if (!arch::embed_supported((int)t->type)) {
+    return fail("unsupported token_embd tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                " (supported: Q6_K, Q5_K, Q8_0, BF16, F16)");
+  }
+  const TensorInfo* engram_t = g.find("per_layer_token_embd.weight");
+  if (!engram_t && engram_g) engram_t = engram_g->find("per_layer_token_embd.weight");
+  if (!engram_t) return fail("missing required tensor 'per_layer_token_embd.weight'");
+  if (!arch::engram_row_supported((int)engram_t->type)) {
+    return fail("unsupported engram tensor type for '" + engram_t->name + "': " + fmt_type(engram_t->type) +
+                " (supported: IQ4_NL, Q4_K, Q3_K, Q2_K, Q5_K, Q6_K, Q8_0, BF16, F8_E4M3)");
+  }
+  if (!check_role("output.weight", true, check_linear)) return false;
+  if (!check_role("output_norm.weight", true, check_f32)) return false;
+
+  static constexpr const char* kReqLinear[] = {
+      "attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight",
+  };
+  static constexpr const char* kReqF32[] = {
+      "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
+      "attn_sinks.weight",     "ffn_gate_inp.weight",  "exp_probs_b.bias",     "hc_attn_fn.weight",
+      "hc_attn_scale.weight",  "hc_attn_base.weight",  "hc_ffn_fn.weight",     "hc_ffn_scale.weight",
+      "hc_ffn_base.weight",
+  };
+
+  const Config cfg;
+  for (int l = 0; l < n_layers; l++) {
+    for (const char* s : kReqLinear) {
+      if (!check_role(ln(l, s), true, check_linear)) return false;
+    }
+    for (const char* s : kReqF32) {
+      if (!check_role(ln(l, s), true, check_f32)) return false;
+    }
+    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
+
+    const bool kvsrc = cfg.is_kv_source(l);
+    const bool idxsrc = cfg.is_index_source(l);
+    const bool engram = cfg.is_engram(l);
+    // Compressor gate is only used (and present in GGUFs) on ratio>1 KV-source layers; layer 20 has ratio 1.
+    const bool cgate_req = kvsrc && l < (int)cfg.compress_ratio.size() && cfg.compress_ratio[l] > 1;
+
+    if (!check_role(ln(l, "attn_compressor_kv.weight"), kvsrc, check_linear)) return false;
+    if (!check_role(ln(l, "attn_compressor_gate.weight"), cgate_req, check_linear)) return false;
+    if (!check_role(ln(l, "attn_compressor_norm.weight"), kvsrc, check_f32)) return false;
+    if (!check_role(ln(l, "indexer.attn_k.weight"), kvsrc, check_idx_k)) return false;
+    if (!check_role(ln(l, "indexer.k_norm.weight"), kvsrc, check_f32)) return false;
+    if (!check_role(ln(l, "indexer.attn_q_b.weight"), idxsrc, check_linear)) return false;
+    if (!check_role(ln(l, "indexer.proj.weight"), idxsrc, check_linear)) return false;
+    if (!check_role(ln(l, "engram_kv.weight"), engram, check_linear)) return false;
+    if (!check_role(ln(l, "engram_gate.weight"), engram, check_f32)) return false;
+
+    const TensorInfo* sg = req(ln(l, "ffn_gate_shexp.weight"));
+    const TensorInfo* su = sg ? req(ln(l, "ffn_up_shexp.weight")) : nullptr;
+    const TensorInfo* sd = su ? req(ln(l, "ffn_down_shexp.weight")) : nullptr;
+    if (!sg || !su || !sd) return false;
+    for (const TensorInfo* t : {sg, su, sd}) {
+      if (!q::moe_shared_supported((QType)(int)t->type)) {
+        return fail("unsupported shared-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
+      }
+    }
+    if (su->type != sg->type) {
+      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
+                  fmt_type(sg->type) + " but '" + su->name + "' is " + fmt_type(su->type));
+    }
+    if (sd->type != sg->type) {
+      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
+                  fmt_type(sg->type) + " but '" + sd->name + "' is " + fmt_type(sd->type));
+    }
+
+    const TensorInfo* rg = req(ln(l, "ffn_gate_exps.weight"));
+    const TensorInfo* ru = rg ? req(ln(l, "ffn_up_exps.weight")) : nullptr;
+    const TensorInfo* rd = ru ? req(ln(l, "ffn_down_exps.weight")) : nullptr;
+    if (!rg || !ru || !rd) return false;
+    for (const TensorInfo* t : {rg, ru, rd}) {
+      if (!q::moe_routed_supported((QType)(int)t->type)) {
+        return fail("unsupported routed-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
+      }
+    }
+    if (ru->type != rg->type) {
+      return fail("routed-expert gate/up type mismatch on layer " + std::to_string(l) + ": '" + rg->name + "' is " +
+                  fmt_type(rg->type) + " but '" + ru->name + "' is " + fmt_type(ru->type));
+    }
+  }
+  return true;
 }
 
 // y[n][rows] = x[n][cols] . W^T  (picks decode / small-n / prefill kernel)
@@ -197,8 +377,25 @@ Model::~Model() {
 
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
-  auto& d = Device::get();
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
+  std::string ext_engram_path;
+  if (!g_->find("per_layer_token_embd.weight")) {
+    ext_engram_path = o.engram_path.empty() ? find_engram_path(g_->path(0)) : o.engram_path;
+    if (ext_engram_path.empty() || !Gguf::exists(ext_engram_path)) {
+      fprintf(stderr, "macseek: per_layer_token_embd.weight not in model GGUF and no external Engram GGUF found "
+                      "(place *Engram*.gguf next to the model or pass --engram / MACSEEK_ENGRAM)\n");
+      abort();
+    }
+    engram_g_ = std::make_unique<Gguf>(ext_engram_path);
+  }
+  {
+    std::string verr;
+    if (!validate_gguf_types(*g_, cfg_.n_layers, &verr, engram_g_.get())) {
+      fprintf(stderr, "macseek: %s\n", verr.c_str());
+      abort();
+    }
+  }
+  auto& d = Device::get();
   w_ = std::make_unique<Weights>(*g_);
   p_->weights_resident = d.add_resident(w_->buffers());
   te_ = std::make_unique<TokenEmbd>(*g_, w_.get());
@@ -312,13 +509,19 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());
-  ef_ = std::make_unique<EngramFetcher>(*g_);
+  if (engram_g_) {
+    ef_ = std::make_unique<EngramFetcher>(*engram_g_);
+    if (o.verbose) fprintf(stderr, "macseek: external engram %s (%s)\n", ext_engram_path.c_str(), type_name(ef_->type()));
+  } else {
+    ef_ = std::make_unique<EngramFetcher>(*g_);
+  }
 
   // attention state
   attn::Options ao = attn::Options::from_env();
   ao.max_chunk = o.max_chunk;
   o_.max_chunk = ao.max_chunk;
   attn::init(P.ast, ao);
+  (void)q::moe_prefill_layout_ok();
   P.maxn = o_.max_chunk;
   P.asc = arch::Scratch::create(std::max(P.maxn, 64), 16);
 
@@ -449,23 +652,30 @@ bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset,
     if (err) *err = "null or negative vl_spans";
     return false;
   }
-  if (model_dim <= 0 || chunk_n < 0 || chunk_offset < 0) {
+  if (model_dim <= 0 || chunk_n < 0 || chunk_offset < 0 ||
+      (int64_t)chunk_offset + (int64_t)chunk_n > (int64_t)INT_MAX) {
     if (err) *err = "invalid model_dim or chunk bounds for vl_spans";
     return false;
   }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (int s = 0; s < n_vl_spans; s++) {
     const VlSpan& sp = vl_spans[s];
     if (sp.start < 0 || sp.len < 0) {
       if (err) *err = "negative start or length in VlSpan";
       return false;
     }
-    if (s > 0 && sp.start < prev_end) {
+    const int64_t sp_start = (int64_t)sp.start;
+    const int64_t sp_end = sp_start + (int64_t)sp.len;
+    if (sp_end > (int64_t)INT_MAX) {
+      if (err) *err = "VlSpan end exceeds INT_MAX";
+      return false;
+    }
+    if (s > 0 && sp_start < prev_end) {
       if (err) *err = "overlapping or unsorted VlSpan entries";
       return false;
     }
-    prev_end = sp.start + sp.len;
+    prev_end = sp_end;
     if (sp.len == 0) continue;
     if (!sp.embeds) {
       if (err) *err = "null embedding buffer in non-empty VlSpan";
@@ -495,7 +705,15 @@ void Model::reset() {
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
-                       const VlSpan* vl_spans, int n_vl_spans) {
+                       const VlSpan* vl_spans, int n_vl_spans,
+                       float temperature, uint64_t seed) {
+  if (n_vl_spans != 0) {
+    std::string vl_err;
+    if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
+      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
+      return -1;
+    }
+  }
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -503,7 +721,11 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
-                   0.f, 0, nullptr, 0, vl_spans, n_vl_spans, i);
+                   last ? temperature : 0.f, last ? seed : 0, nullptr, 0, vl_spans, n_vl_spans, i);
+    if (next < 0) {
+      next_toks_ = nullptr; next_n_ = 0;
+      return -1;
+    }
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -523,6 +745,13 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
 
 int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
                             const VlSpan* vl_spans, int n_vl_spans) {
+  if (n_vl_spans != 0) {
+    std::string vl_err;
+    if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
+      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
+      return -1;
+    }
+  }
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -531,6 +760,10 @@ int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0,
                    vl_spans, n_vl_spans, i);
+    if (next < 0) {
+      next_toks_ = nullptr; next_n_ = 0;
+      return -1;
+    }
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
     static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
@@ -554,6 +787,11 @@ int32_t Model::decode(int32_t tok, float* logits, float temperature, uint64_t se
 int32_t Model::decode_topk(int32_t tok, int k, float temperature, TopKOut& out) {
   if (pinned_) { cache_->unpin_resident(); pinned_ = 0; }
   return forward(&tok, 1, nullptr, nullptr, temperature, 0, &out, k);
+}
+
+const float* Model::last_logits() const {
+  if (!p_ || !p_->logits) return nullptr;
+  return (const float*)p_->logits.cpu() + p_->last_logits_offset;
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -580,17 +818,21 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   // ---- Optional VL image-span intersection with this chunk [chunk_offset .. chunk_offset + n) ----
   int n_vl_chunk = 0;
   std::vector<uint8_t> eng_mask_u8;  // 1 = text, 0 = image token (DEAD for EngramHasher)
-  if (vl_spans && n_vl_spans > 0) {
+  if (n_vl_spans != 0) {
     std::string vl_err;
     if (!validate_vl_spans(vl_spans, n_vl_spans, chunk_offset, n, cfg_.dim, &vl_err)) {
       fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
-      abort();
+      return -1;
     }
     const size_t dim = (size_t)cfg_.dim;
+    const int64_t chunk_lo = (int64_t)chunk_offset;
+    const int64_t chunk_hi = chunk_lo + (int64_t)n;
     for (int s = 0; s < n_vl_spans; s++) {
-      const int lo = std::max(chunk_offset, vl_spans[s].start);
-      const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
-      if (hi > lo) n_vl_chunk += (hi - lo);
+      const int64_t sp_lo = (int64_t)vl_spans[s].start;
+      const int64_t sp_hi = sp_lo + (int64_t)vl_spans[s].len;
+      const int64_t lo = std::max(chunk_lo, sp_lo);
+      const int64_t hi = std::min(chunk_hi, sp_hi);
+      if (hi > lo) n_vl_chunk += (int)(hi - lo);
     }
     if (n_vl_chunk > 0) {
       const size_t need_emb = (size_t)n_vl_chunk * dim * sizeof(float);
@@ -605,11 +847,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       eng_mask_u8.assign((size_t)n, 1);
       int k = 0;
       for (int s = 0; s < n_vl_spans; s++) {
-        const int lo = std::max(chunk_offset, vl_spans[s].start);
-        const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
-        for (int p = lo; p < hi; p++) {
-          const int t = p - chunk_offset;
-          const int src_row = p - vl_spans[s].start;
+        const int64_t sp_lo = (int64_t)vl_spans[s].start;
+        const int64_t sp_hi = sp_lo + (int64_t)vl_spans[s].len;
+        const int64_t lo = std::max(chunk_lo, sp_lo);
+        const int64_t hi = std::min(chunk_hi, sp_hi);
+        for (int64_t p = lo; p < hi; p++) {
+          const int t = (int)(p - chunk_lo);
+          const int src_row = (int)(p - sp_lo);
           vmask[t] = 1;
           eng_mask_u8[(size_t)t] = 0;
           vpos[k] = t;
@@ -626,28 +870,35 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   // Engram rows depend only on token ids. A multi-chunk prefill fetches chunk i+1's rows while chunk i computes
   // (MACSEEK_ENGRAM_AHEAD=0 disables): the hasher state after chunk i is known before chunk i runs.
   static const bool engram_ahead = env_int("MACSEEK_ENGRAM_AHEAD", 1) != 0;
-  auto launch = [&](const int32_t* tk, int m, EngramHasher::State* from, int b, EngramFetcher::Ticket& t0,
-                    EngramFetcher::Ticket& t1, const uint8_t* mask_u8 = nullptr) {
+  static const bool engram_split_sync = env_int("MACSEEK_ENGRAM_SPLIT_SYNC", 0) != 0;
+  auto launch = [&](const int32_t* tk, int m, const EngramHasher::State* from, int b, EngramFetcher::Ticket& t0,
+                    EngramFetcher::Ticket& t1, const uint8_t* mask_u8 = nullptr) -> EngramHasher::State {
     std::vector<uint32_t> hs((size_t)m * 48);
     std::unique_ptr<bool[]> bmask;
     if (mask_u8) {
       bmask.reset(new bool[(size_t)m]);
       for (int t = 0; t < m; t++) bmask[t] = mask_u8[t] != 0;
     }
-    if (from) hasher_->hash_from(*from, tk, m, hs.data(), bmask.get());
-    else hasher_->hash(tk, m, hs.data(), bmask.get());
+    EngramHasher::State next_st;
+    if (from) next_st = hasher_->hash_from(*from, tk, m, hs.data(), bmask.get());
+    else { hasher_->hash(tk, m, hs.data(), bmask.get()); next_st = hasher_->state(); }
     std::vector<uint64_t> r0((size_t)m * 24), r1((size_t)m * 24);
     for (int t = 0; t < m; t++)
       for (int c = 0; c < 24; c++) { r0[t * 24 + c] = hs[t * 48 + c]; r1[t * 24 + c] = hs[t * 48 + 24 + c]; }
     char* dst = (char*)P.erow_b[b].cpu();
     t0 = ef_->fetch(r0.data(), r0.size(), dst);
     t1 = ef_->fetch(r1.data(), r1.size(), dst + (size_t)m * 24 * eng_rb);
+    return next_st;
   };
   EngramFetcher::Ticket tk0, tk1;
   if (!has_vl && P.epend.active && P.epend.toks == toks && P.epend.n == n && P.epend.pos == pos_) {
     P.erow_cur = P.epend.b; tk0 = P.epend.t0; tk1 = P.epend.t1;
-    std::vector<uint32_t> tmp((size_t)n * 48);
-    hasher_->hash(toks, n, tmp.data());   // advance the streaming state
+    if (engram_split_sync) {
+      hasher_->set_state(P.epend.next_state);
+    } else {
+      std::vector<uint32_t> tmp((size_t)n * 48);
+      hasher_->hash(toks, n, tmp.data());   // advance the streaming state
+    }
   } else {
     if (P.epend.active) { P.epend.t0.wait(); P.epend.t1.wait(); }   // stale prefetch: let it finish (buffer reuse)
     P.erow_cur = 0;
@@ -665,9 +916,14 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   const bool use_dmod = dec_tbl && dec_layer_mod;
   static const DecOptions dopt_cached = [&] { DecOptions o = DecOptions::from_env(); o.actq_out = o_.actq_out; return o; }();
   static const bool dec_engram_overlap_flag = env_int("MACSEEK_DEC_ENGRAM_OVERLAP", 1) != 0;
-  const bool dec_engram_overlap = use_dmod && dec_engram_overlap_flag &&
-                                  !getenv("MACSEEK_DBG_HASH") && !getenv("MACSEEK_DBG_EROW") && !getenv("MACSEEK_DBG_DUMP");
-  if (!dec_engram_overlap) {
+  static const bool scr_alias = env_int("MACSEEK_SCRATCH_ALIAS", 1) != 0;
+  static const bool lazy_on = env_int("MACSEEK_LAZY_EKV", 1) != 0;
+  const bool lazy_ekv = scr_alias && lazy_on && n > 1;   // prefill: each engram layer's kv computed right before that layer
+  const bool eng_dbg = getenv("MACSEEK_DBG_HASH") || getenv("MACSEEK_DBG_EROW") || getenv("MACSEEK_DBG_DUMP");
+  const bool dec_engram_overlap = use_dmod && dec_engram_overlap_flag && !eng_dbg;
+  const bool dec_engram_split = engram_split_sync && dec_engram_overlap && dopt_cached.engram_bg == 0;
+  const bool pf_engram_split = engram_split_sync && !dec && lazy_ekv && !eng_dbg;
+  if (!dec_engram_overlap && !pf_engram_split) {
     tk0.wait(); tk1.wait();
   }
   if (getenv("MACSEEK_DBG_HASH")) {
@@ -687,7 +943,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   if (engram_ahead && next_toks_ && next_n_ > 0) {
     EngramHasher::State st = hasher_->state();
     const int b = 1 - P.erow_cur;
-    launch(next_toks_, next_n_, &st, b, P.epend.t0, P.epend.t1);
+    P.epend.next_state = launch(next_toks_, next_n_, &st, b, P.epend.t0, P.epend.t1);
     P.epend.active = true; P.epend.toks = next_toks_; P.epend.n = next_n_; P.epend.pos = pos_ + n; P.epend.b = b;
   }
   double engram_ms = te.ms();
@@ -697,9 +953,6 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   long experts_used = 0, groups_run = 0;
   const LayerStats st0 = cache_->total_stats();
 
-  static const bool scr_alias = env_int("MACSEEK_SCRATCH_ALIAS", 1) != 0;
-  static const bool lazy_on = env_int("MACSEEK_LAZY_EKV", 1) != 0;
-  const bool lazy_ekv = scr_alias && lazy_on && n > 1;   // prefill: each engram layer's kv computed right before that layer
   const Buffer edeq_use = dec ? P.dec_edeq : P.edeq;
   const Buffer oa_use = dec ? P.dec_oa : P.oa;
   Buffer ekv_l[2];
@@ -723,7 +976,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const char* dbg_path_pre = getenv("MACSEEK_DBG_DUMP");
   // VL chunks always inject embeddings/gates in the fresh encode path below, never via the pre-encoded decode CB.
   const bool can_use_pre = pre_encode_on && use_dmod && !dbg_path_pre && !has_vl && P.pre.enc && P.pre.pos == start &&
-                           P.pre.engram_overlap == dec_engram_overlap && P.erow_cur == 0;
+                           P.pre.engram_overlap == dec_engram_overlap && P.pre.engram_split == dec_engram_split && P.erow_cur == 0;
   if (!can_use_pre) P.pre.clear();
 
   std::unique_ptr<Enc> e;
@@ -769,23 +1022,28 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);      // experts prefetched per predicted layer
+  static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   static const int pred_k2 = (int)env_int("MACSEEK_PRED_K2", 0);    // optional smaller K for d >= 2 lookahead
   static const int pred_depth = std::min(4, (int)env_int("MACSEEK_PRED_DEPTH", 1));
   static const float pred_adapt_thresh = (float)env_f("MACSEEK_PRED_ADAPT_THRESH", 0.0);
   static const int pred_k_min = (int)env_int("MACSEEK_PRED_K_MIN", 0);
   static const int pred_k_max = std::min(Impl::kPredTrackMax, (int)env_int("MACSEEK_PRED_K_MAX", 8));
   static const float pred_margin = (float)env_f("MACSEEK_PRED_MARGIN", -1.0);
-  static const int pred_max_miss = (int)env_int("MACSEEK_PRED_MAX_MISS", 0);
   static const float lfu_cost_alpha = (float)env_f("MACSEEK_LFU_COST_ALPHA", 0.0);
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
   static const bool pred_dbg = env_int("MACSEEK_PRED_DBG", 0) != 0;
   const bool pred_track = pred_adapt_thresh > 0.f || lfu_cost_alpha > 0.f || pred_dbg;
+  auto pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(pf_env, slot_bytes);
+  };
   auto prefetch_predicted = [&](int l) {
     for (int d = 1; d <= pred_depth && l + d < cfg_.n_layers; d++) {
+      const int tgt_l = l + d;
+      const PrefetchPolicy pf_pol = pf_policy_for(tgt_l);
       const float* lg = (const float*)P.plog.cpu() + (d - 1) * 384;
-      const float* bias = (const float*)P.L[l + d].bias.b.cpu();
+      const float* bias = (const float*)P.L[tgt_l].bias.b.cpu();
       const float* bema = (d == 1 && pred_bias_alpha > 0.f) ? P.pred_adapt.bias_ema[l + 1] : nullptr;
       if (bema) {
         memcpy(P.pred_adapt.last_plog[l + 1], lg, 384 * sizeof(float));
@@ -797,7 +1055,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         float sp = v > 20.f ? v : std::log1p(std::exp(v));
         sc[x] = {std::sqrt(sp) + bias[x], x};
       }
-      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pred_k);
+      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pf_pol.pred_k);
       const int k_sort = std::min(384, std::max({k_base, (d == 1 && pred_track) ? pred_k_max : 0, pred_margin >= 0.f ? 7 : 0}));
       std::partial_sort(sc, sc + k_sort, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
       if (d == 1 && pred_track) {
@@ -816,7 +1074,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
         ids[cnt++] = sc[r].second;
       }
-      if (cnt > 0) cache_->prefetch(l + d, ids, cnt, d == 1 ? pred_max_miss : 0);
+      if (cnt > 0) cache_->prefetch(tgt_l, ids, cnt, d == 1 ? pf_pol.pred_max_miss : 0);
     }
   };
   static std::vector<int> all_ids = [] { std::vector<int> v(384); for (int i = 0; i < 384; i++) v[i] = i; return v; }();
@@ -838,6 +1096,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if (cfg_.is_engram(l)) {
       if (lazy_ekv) {
         const int se = l == cfg_.engram_layers[0] ? 0 : 1;
+        if (pf_engram_split) {
+          Timer tw_e;
+          if (se == 0) tk0.wait();
+          else tk1.wait();
+          engram_ms += tw_e.ms();
+        }
         E.barrier();
         arch::encode_engram_rows(E, eng_type, P.erow.sub((size_t)se * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
                                  (uint32_t)eng_rb, P.edeq, n * 24);
@@ -979,6 +1243,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   bool head_done = false;
   std::unique_ptr<Enc> e_cb1;
   std::unique_ptr<Enc> prev_moe_tail;
+  ExpertLease dec_active_lease;
+  std::vector<ExpertLease> dec_leases;
   static id<MTLEvent> pchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
   static uint64_t pval = 0;
   // Each layer's expert-address table gets its own 1 KB (MACSEEK_TBL_STRIDE): with a packed table the GPU's read of
@@ -998,15 +1264,17 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     static const bool dec_two_phase = env_int("MACSEEK_DEC_TWOPHASE", 1) != 0;
     static id<MTLFence> f_eng = [dev newFence];
     static uint64_t tb = 0, eng_seq = 0;
-    uint64_t b0 = 0, ev_eng = 0;
+    uint64_t b0 = 0, ev_eng = 0, ev_eng1 = 0;
     if (can_use_pre) {
       b0 = P.pre.b0;
       ev_eng = P.pre.ev_eng;
+      ev_eng1 = P.pre.ev_eng1;
       dctx.hcur = P.pre.hcur;
     } else {
       b0 = tb;
       tb += cfg_.n_layers;
       ev_eng = dec_engram_overlap ? ++eng_seq : 0;
+      ev_eng1 = dec_engram_split ? ++eng_seq : ev_eng;
     }
     static const std::vector<Buffer> no_arena;
     const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
@@ -1037,12 +1305,19 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       e->set_pipeline(pso_dbg); e->set_buffer(0, src); e->set_buffer(1, P.dbg.sub((size_t)slot * 5120 * 4, 5120 * 4));
       e->set_value(2, cnt); e->dispatch_threads(cnt, 1, 1, 256); e->barrier();
     };
-    auto encode_dmod_layers = [&](Enc& E, DecCtx& dc, int pos_val, uint64_t b0_val, uint64_t ev_eng_val, const Buffer& erow_dec,
-                                  int l_begin, int l_end) {
+    auto encode_dmod_layers = [&](Enc& E, DecCtx& dc, int pos_val, uint64_t b0_val, uint64_t ev_eng0_val, uint64_t ev_eng1_val,
+                                  const Buffer& erow_dec, int l_begin, int l_end) {
       for (int l = l_begin; l < l_end; l++) {
-        if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
+        if (dec_engram_split && cfg_.is_engram(l)) {
+          const int s = (l == cfg_.engram_layers[0]) ? 0 : 1;
+          const uint64_t ev_val = (s == 0) ? ev_eng0_val : ev_eng1_val;
           [ce_of(E) updateFence:f_eng];
-          E.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng_val]; });
+          E.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_val]; });
+          [ce_of(E) waitForFence:f_eng];
+          encode_dec_engram_prepare(E, dc, erow_dec, s);
+        } else if (dec_engram_overlap && !dec_engram_split && l == cfg_.engram_layers[0]) {
+          [ce_of(E) updateFence:f_eng];
+          E.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng0_val]; });
           [ce_of(E) waitForFence:f_eng];
           encode_dec_engram_prepare_both(E, dc, erow_dec);
         }
@@ -1066,16 +1341,24 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       P.pre.pos = -1;
     } else if (use_dmod && !dbg_path) {
       if (do_dec_2cb) {
-        encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 0, 2);
+        encode_dmod_layers(*e, dctx, start, b0, ev_eng, ev_eng1, P.erow.sub(0, 2 * 24 * eng_rb), 0, 2);
         dc_val = ++dchain_seq;
         e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:dchain value:dc_val]; });
       } else {
-        encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 0, cfg_.n_layers);
+        encode_dmod_layers(*e, dctx, start, b0, ev_eng, ev_eng1, P.erow.sub(0, 2 * 24 * eng_rb), 0, cfg_.n_layers);
       }
     } else {
   for (int l = 0; l < cfg_.n_layers; l++) {
         LayerW& L = P.L[l];
-        if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
+        if (dec_engram_split && cfg_.is_engram(l)) {
+          const int s = (l == cfg_.engram_layers[0]) ? 0 : 1;
+          const uint64_t ev_val = (s == 0) ? ev_eng : ev_eng1;
+          [ce_of(*e) updateFence:f_eng];
+          e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_val]; });
+          [ce_of(*e) waitForFence:f_eng];
+          const Buffer erow_dec = P.erow.sub(0, 2 * 24 * eng_rb);
+          encode_dec_engram_prepare(*e, dctx, erow_dec, s);
+        } else if (dec_engram_overlap && !dec_engram_split && l == cfg_.engram_layers[0]) {
           [ce_of(*e) updateFence:f_eng];
           e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng]; });
           [ce_of(*e) waitForFence:f_eng];
@@ -1135,19 +1418,27 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         cache_->prefetch(0, l0_ids, 6);
       }
     }
-    if (dec_engram_overlap) {
+    bool eng0_sig = !dec_engram_split, eng1_sig = !dec_engram_split;
+    if (dec_engram_overlap && !dec_engram_split) {
       // Wait for async engram rows while GPU executes embed + layer 0 (~0.7-1 ms vs ~0.32 ms engram fetch).
       Timer tw_e;
       tk0.wait(); tk1.wait();
       eng_ev.signaledValue = ev_eng;
       engram_ms += tw_e.ms();
+    } else if (dec_engram_split && cfg_.engram_layers[0] == 0) {
+      Timer tw_e;
+      tk0.wait();
+      eng_ev.signaledValue = ev_eng;
+      eng0_sig = true;
+      engram_ms += tw_e.ms();
     }
-    std::vector<ExpertLease> leases;
-    leases.reserve(cfg_.n_layers);
+    static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+    if (!lease_release_early) dec_leases.reserve(cfg_.n_layers);
   for (int l = 0; l < cfg_.n_layers; l++) {
       Timer tw;
       while (rdy.signaledValue < b0 + 1 + l) { }
       wait_ms += tw.ms();
+      if (lease_release_early && l > 0) dec_active_lease.release();
       Timer tx;
       int rids_cur[6];
       const int* rsrc = tforce ? tforced : (const int*)P.rids.cpu();
@@ -1183,7 +1474,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (pred_track) P.pred_adapt.update(l, rids_cur);
           if (pf) prefetch_predicted(l);
         };
-        static const bool dec_late_pf = env_int("MACSEEK_DEC_LATE_PF", 1) != 0;
+        const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+        const bool dec_late_pf = pf_policy_for(pf_l).dec_late_pf;
         if (dec_two_phase && dsync == 2 && lease.ticket) {
           if (!dec_late_pf) dec_post();
           lease.wait_gu();
@@ -1198,18 +1490,39 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
         }
       }
-      leases.push_back(std::move(lease));
+      if (lease_release_early) dec_active_lease = std::move(lease);
+      else dec_leases.push_back(std::move(lease));
       exp_ms += tx.ms();
+      if (dec_engram_split) {
+        if (!eng0_sig && l == cfg_.engram_layers[0] - 1) {
+          Timer tw_e;
+          tk0.wait();
+          eng_ev.signaledValue = ev_eng;
+          eng0_sig = true;
+          engram_ms += tw_e.ms();
+        }
+        if (!eng1_sig && l == cfg_.engram_layers[1] - 1) {
+          Timer tw_e;
+          tk1.wait();
+          eng_ev.signaledValue = ev_eng1;
+          eng1_sig = true;
+          engram_ms += tw_e.ms();
+        }
+      }
       if (do_dec_2cb && l == 0) {
-        // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
+        // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + engram_kv + L1!
         auto e2 = std::make_unique<Enc>();
         e2->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:dchain value:dc_val]; });
-        encode_dmod_layers(*e2, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 2, cfg_.n_layers);
+        encode_dmod_layers(*e2, dctx, start, b0, ev_eng, ev_eng1, P.erow.sub(0, 2 * 24 * eng_rb), 2, cfg_.n_layers);
         encode_head(*e2);
         e2->commit();
         e_cb1 = std::move(e);
         e = std::move(e2);
       }
+    }
+    if (dec_engram_split) {
+      if (!eng0_sig) { Timer tw_e; tk0.wait(); eng_ev.signaledValue = ev_eng; eng0_sig = true; engram_ms += tw_e.ms(); }
+      if (!eng1_sig) { Timer tw_e; tk1.wait(); eng_ev.signaledValue = ev_eng1; eng1_sig = true; engram_ms += tw_e.ms(); }
     }
     // Pre-encode next decode token's body (embed + layers 0..39) during the ~2.1 ms GPU tail (layer 39 routed MoE + head).
     // Does not mutate any shared GPU buffer contents; only records Metal commands for pos = start + 1.
@@ -1218,6 +1531,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       const uint64_t b0_next = tb;
       tb += cfg_.n_layers;
       const uint64_t ev_eng_next = dec_engram_overlap ? ++eng_seq : 0;
+      const uint64_t ev_eng1_next = dec_engram_split ? ++eng_seq : ev_eng_next;
       auto pe = std::make_unique<Enc>();
       arch::encode_embed(*pe, emb_type, P.embrows, (uint32_t)emb_rb, h, 1, 4);
       pe->barrier();
@@ -1226,13 +1540,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       dc_next.bg[0] = {}; dc_next.bg[1] = {};
       const Buffer erow_next = P.erow_b[0].sub(0, 2 * 24 * eng_rb);
       if (!dec_engram_overlap) encode_dec_prologue(*pe, dc_next, erow_next);
-      encode_dmod_layers(*pe, dc_next, start + 1, b0_next, ev_eng_next, erow_next, 0, cfg_.n_layers);
+      encode_dmod_layers(*pe, dc_next, start + 1, b0_next, ev_eng_next, ev_eng1_next, erow_next, 0, cfg_.n_layers);
       P.pre.enc = std::move(pe);
       P.pre.pos = start + 1;
       P.pre.b0 = b0_next;
       P.pre.ev_eng = ev_eng_next;
+      P.pre.ev_eng1 = ev_eng1_next;
       P.pre.hcur = dc_next.hcur;
       P.pre.engram_overlap = dec_engram_overlap;
+      P.pre.engram_split = dec_engram_split;
     }
     if (dbg_path) {
       e->wait();
@@ -1524,7 +1840,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   wait_ms += tw.ms();
   gpu_ms += e->gpu_ms();
   if (e_cb1) { e_cb1->wait(); gpu_ms += e_cb1->gpu_ms(); e_cb1.reset(); }
+  dec_active_lease.release();
+  dec_leases.clear();
   if (prev_moe_tail) { prev_moe_tail->wait(); moe_gpu_ms += prev_moe_tail->gpu_ms(); prev_moe_tail.reset(); }
+  if (pf_engram_split) { tk0.wait(); tk1.wait(); }
   if (!P.cache_flushed) { Device::get().flush_shader_cache(); P.cache_flushed = true; }
   if (topk_out) {
     const int k = std::clamp(topk_k, 1, arch::kSampleK);
@@ -1542,8 +1861,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     fwrite(P.dbg2.cpu(), 4, 3 * 8 * 32768, f);
     fclose(f);
   }
+  P.last_logits_offset = logits_all ? (size_t)(n - 1) * V : 0;
   if (logits_all) memcpy(logits_all, P.logits.cpu(), (size_t)n * V * 4);
-  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + (logits_all ? (size_t)(n - 1) * V : 0), (size_t)V * 4);
+  if (logits_last) memcpy(logits_last, (const float*)P.logits.cpu() + P.last_logits_offset, (size_t)V * 4);
   pos_ += n;
   const LayerStats st1 = cache_->total_stats();
   if (dec) {
@@ -1602,45 +1922,7 @@ void Model::warmup_verify(int max_k) {
   auto& P = *p_;
   auto& V = P.vbuf;
   auto& d = Device::get();
-  if (!V.init) {
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
   // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
   const int lim = std::min(std::max(max_k, 2), 8);
   for (int nt : {2, 4, 6, 8}) {
@@ -1700,46 +1982,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     fprintf(stderr, "macseek: verify_step pos %d + n %d > max_pos %d\n", pos_, n, P.ast.opt.max_pos);
     abort();
   }
-  if (!V.init) {
-    auto& d = Device::get();
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
 
   Timer tt;
   const int start = pos_;
@@ -1777,14 +2020,17 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   static id<MTLFence> vf_gap = [dev newFence];
   static id<MTLFence> vf_gu = [dev newFence];
   static id<MTLFence> vf_eng = [dev newFence];
+  static const bool engram_split_sync = env_int("MACSEEK_ENGRAM_SPLIT_SYNC", 0) != 0;
   static uint64_t vtb = 0, veb = 0;
-  const uint64_t b0 = vtb, ev_eng = ++veb;
+  const uint64_t b0 = vtb;
+  const uint64_t ev_eng0 = ++veb;
+  const uint64_t ev_eng1 = engram_split_sync ? ++veb : ev_eng0;
   vtb += cfg_.n_layers;
   static const std::vector<Buffer> no_arena;
   const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
   static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);
+  static const PrefetchEnvConfig v_pf_env = PrefetchEnvConfig::from_env();
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
@@ -2002,9 +2248,23 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     const int sl = kvsrc ? attn::src_slot(l) : 0;
     const Buffer kv_l = V.kv_stage.sub((size_t)l * 8 * 512 * 2, (size_t)n * 512 * 2);
 
-    if (l == cfg_.engram_layers[0]) {
+    if (engram_split_sync) {
+      if (cfg_.is_engram(l)) {
+        const int s = (l == cfg_.engram_layers[0]) ? 0 : 1;
+        const uint64_t ev = (s == 0) ? ev_eng0 : ev_eng1;
+        [ce() updateFence:vf_eng];
+        e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:veng value:ev]; });
+        [ce() waitForFence:vf_eng];
+        arch::encode_engram_rows(e, eng_type, P.erow_b[0].sub((size_t)s * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
+                                 (uint32_t)eng_rb, V.edeq, n * 24);
+        e.barrier();
+        const W& ew = P.L[l].engram_kv;
+        q::encode_matvec_exact_n(e, ew.t, ew.b, ew.rows, ew.cols, V.edeq, V.ekv[s], n);
+        e.barrier();
+      }
+    } else if (l == cfg_.engram_layers[0]) {
       [ce() updateFence:vf_eng];
-      e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:veng value:ev_eng]; });
+      e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:veng value:ev_eng0]; });
       [ce() waitForFence:vf_eng];
       for (int s = 0; s < 2; s++) {
         const int el = cfg_.engram_layers[s];
@@ -2184,20 +2444,34 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     if (l0_cnt > 0) cache_->prefetch(0, l0_ids, l0_cnt);
   }
-  {
+  bool eng0_sig = !engram_split_sync, eng1_sig = !engram_split_sync;
+  if (!engram_split_sync) {
     Timer tw_e;
     tk0.wait(); tk1.wait();
-    veng.signaledValue = ev_eng;
+    veng.signaledValue = ev_eng0;
+    engram_ms += tw_e.ms();
+  } else if (cfg_.engram_layers[0] == 0) {
+    Timer tw_e;
+    tk0.wait();
+    veng.signaledValue = ev_eng0;
+    eng0_sig = true;
     engram_ms += tw_e.ms();
   }
 
   // 4) CPU handshake loop across all 40 layers: deduplicate experts, single batch ensure(), fill tables, prefetch l+1
   double wait_ms = 0, exp_ms = 0;
+  static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+  ExpertLease active_lease;
   std::vector<ExpertLease> leases;
-  leases.reserve(cfg_.n_layers);
+  if (!lease_release_early) leases.reserve(cfg_.n_layers);
   int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
+  auto v_pf_policy_for = [&](int layer) {
+    const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
+    return resolve_prefetch_policy(v_pf_env, slot_bytes);
+  };
   auto prefetch_next_n = [&](int l) {
     if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    const PrefetchPolicy pf_pol = v_pf_policy_for(l + 1);
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
     if (pred_bias_alpha > 0.f) {
@@ -2209,7 +2483,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     int cand_ids[64], cand_cnt = 0;
     for (int t = 0; t < n; t++) {
       if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
-      const int k_per = (t == 0) ? std::min(pred_k, 8) : std::min(pred_k, 6);
+      const int k_per = (t == 0) ? std::min(pf_pol.pred_k, 8) : std::min(pf_pol.pred_k, 6);
       const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
       std::pair<float, int> sc[384];
       for (int x = 0; x < 384; x++) {
@@ -2230,10 +2504,15 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         return votes[a] != votes[b] ? votes[a] > votes[b] : best_sc[a] > best_sc[b];
       });
     }
-    static const int vpf_max_issue = (int)env_int("MACSEEK_VERIFY_PF_MAX_ISSUE", 2);
+    static const auto vpf_max_issue_opt = PrefetchEnvConfig::opt_env_int("MACSEEK_VERIFY_PF_MAX_ISSUE");
+    const int vpf_max_issue = vpf_max_issue_opt.value_or(2);
     const int max_pf = std::min(cand_cnt, 8 + 2 * n);
-    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    const int d1_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol.pred_max_miss > 0)
+                                 ? pf_pol.pred_max_miss
+                                 : (vpf_max_issue > 0 ? vpf_max_issue + n : 0);
+    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, d1_max_issue);
     if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
+      const PrefetchPolicy pf_pol2 = v_pf_policy_for(l + 2);
       const float* bias2 = (const float*)P.L[l + 2].bias.b.cpu();
       const float* bema2 = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 2] : nullptr;
       uint8_t v2[384] = {};
@@ -2261,7 +2540,10 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         std::sort(c2, c2 + cc2, [&](int a, int b) { return v2[a] != v2[b] ? v2[a] > v2[b] : bs2[a] > bs2[b]; });
       }
       const int max_pf2 = std::min(cc2, verify_pred_k2 + n);
-      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, vpf_max_issue > 0 ? 2 : 0);
+      const int d2_max_issue = (!vpf_max_issue_opt.has_value() && pf_pol2.pred_max_miss > 0)
+                                   ? std::min(2, pf_pol2.pred_max_miss)
+                                   : (vpf_max_issue > 0 ? 2 : 0);
+      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, d2_max_issue);
     }
   };
 
@@ -2269,6 +2551,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     Timer tw;
     while (vrdy.signaledValue < b0 + 1 + (uint64_t)l) {}
     wait_ms += tw.ms();
+    if (lease_release_early && l > 0) active_lease.release();
     Timer tx;
     const int* rids = (const int*)V.rids.cpu();
     memcpy(layer_rids[l], rids, (size_t)n * 6 * sizeof(int));
@@ -2335,7 +2618,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
       prefetch_next_n(l);
     };
-    static const bool v_late_pf = env_int("MACSEEK_VERIFY_LATE_PF", 1) != 0;
+    const int pf_l = (l + 1 < cfg_.n_layers) ? (l + 1) : l;
+    const bool v_late_pf = v_pf_policy_for(pf_l).verify_late_pf;
     if (!lease.ticket) {
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
       if (two_phase) vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;
@@ -2355,10 +2639,27 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       lease.wait();
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
     }
-    leases.push_back(std::move(lease));
+    if (lease_release_early) active_lease = std::move(lease);
+    else leases.push_back(std::move(lease));
     exp_ms += tx.ms();
+    if (engram_split_sync) {
+      if (!eng0_sig && l == cfg_.engram_layers[0] - 1) {
+        Timer tw_e;
+        tk0.wait();
+        veng.signaledValue = ev_eng0;
+        eng0_sig = true;
+        engram_ms += tw_e.ms();
+      }
+      if (!eng1_sig && l == cfg_.engram_layers[1] - 1) {
+        Timer tw_e;
+        tk1.wait();
+        veng.signaledValue = ev_eng1;
+        eng1_sig = true;
+        engram_ms += tw_e.ms();
+      }
+    }
     if (do_2cb && l == 0) {
-      // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
+      // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + engram_kv + L1!
       e1 = std::make_unique<Enc>();
       e1->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vchain value:vc]; });
       for (int ll = 2; ll < cfg_.n_layers; ll++) encode_layer(*e1, ll);
@@ -2366,10 +2667,16 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       e1->commit();
     }
   }
+  if (engram_split_sync) {
+    if (!eng0_sig) { Timer tw_e; tk0.wait(); veng.signaledValue = ev_eng0; eng0_sig = true; engram_ms += tw_e.ms(); }
+    if (!eng1_sig) { Timer tw_e; tk1.wait(); veng.signaledValue = ev_eng1; eng1_sig = true; engram_ms += tw_e.ms(); }
+  }
 
   Timer tw_tail;
   if (e1) e1->wait();
   e0.wait();
+  active_lease.release();
+  leases.clear();
   wait_ms += tw_tail.ms();
   const double gpu_ms = e0.gpu_ms() + (e1 ? e1->gpu_ms() : 0.0);
 
@@ -2448,62 +2755,308 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 }
 
 // ---------------------------------------------------------------- snapshot ----
-static constexpr uint64_t kMagic = 0x3134534b5345534dull;  // "MSESKS41"
+namespace {
 
-bool Model::save_state(const std::string& path) const {
-  std::ofstream f(path, std::ios::binary);
-  if (!f) return false;
-  auto spans = attn::persistent_state(p_->ast, pos_);
-  uint64_t hdr[3] = {kMagic, (uint64_t)pos_, spans.size()};
-  f.write((const char*)hdr, sizeof hdr);
-  EngramHasher::State hs = hasher_->state();
-  f.write((const char*)&hs, sizeof hs);
-  for (auto& s : spans) { uint64_t b = s.bytes; f.write((const char*)&b, 8); f.write((const char*)s.buf.cpu(), s.bytes); }
-  return (bool)f;
-}
-
-bool Model::load_state(const std::string& path) {
-  p_->pre.clear();
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  uint64_t hdr[3];
-  f.read((char*)hdr, sizeof hdr);
-  if (hdr[0] != kMagic) return false;
-  EngramHasher::State hs;
-  f.read((char*)&hs, sizeof hs);
-  auto spans = attn::persistent_state(p_->ast, (int)hdr[1]);
-  if (spans.size() != hdr[2]) return false;
-  attn::reset(p_->ast);
-  for (auto& s : spans) {
-    uint64_t b; f.read((char*)&b, 8);
-    if (b != s.bytes) return false;
-    f.read((char*)s.buf.cpu(), b);
+struct Fnv1a64 {
+  uint64_t h = 14695981039346656037ull;
+  void update(const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
   }
-  hasher_->set_state(hs);
-  pos_ = (int)hdr[1];
+  template <typename T>
+  void update_val(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&v, sizeof(T));
+  }
+  void update_f32(float v) {
+    const float norm = (v == 0.f) ? 0.f : v;
+    uint32_t bits = 0;
+    memcpy(&bits, &norm, sizeof(bits));
+    update_val(bits);
+  }
+  void update_vec(const std::vector<int>& v) {
+    const uint64_t n = v.size();
+    update_val(n);
+    for (int x : v) {
+      const int32_t x32 = x;
+      update_val(x32);
+    }
+  }
+};
+
+bool write_exact(std::ofstream& f, const void* src, size_t n) {
+  const auto* p = (const char*)src;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.write(p, chunk);
+    if (!f) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+bool read_exact(std::ifstream& f, void* dst, size_t n) {
+  auto* p = (char*)dst;
+  size_t rem = n;
+  while (rem > 0) {
+    constexpr size_t kMaxChunk = 1ull << 30;
+    const std::streamsize chunk = (std::streamsize)std::min(rem, kMaxChunk);
+    f.read(p, chunk);
+    if (!f || f.gcount() != chunk) return false;
+    p += chunk;
+    rem -= (size_t)chunk;
+  }
+  return true;
+}
+
+}  // namespace
+
+uint64_t state_config_fingerprint(const Config& cfg) {
+  Fnv1a64 h;
+  // Config fields (src/model/config.hpp)
+  h.update_val<int32_t>(cfg.n_layers);
+  h.update_val<int32_t>(cfg.dim);
+  h.update_val<int32_t>(cfg.vocab);
+  h.update_f32(cfg.norm_eps);
+  h.update_vec(cfg.compress_ratio);
+  h.update_vec(cfg.kv_sources);
+  h.update_vec(cfg.index_sources);
+  h.update_vec(cfg.engram_layers);
+  // Attention layout constants (src/kernels/attn.hpp:L12-L14)
+  h.update_val<int32_t>(attn::kLayers);
+  h.update_val<int32_t>(attn::kD);
+  h.update_val<int32_t>(attn::kRD);
+  h.update_val<int32_t>(attn::kH);
+  h.update_val<int32_t>(attn::kWin);
+  h.update_val<int32_t>(attn::kIH);
+  h.update_val<int32_t>(attn::kID);
+  h.update_val<int32_t>(attn::kTopk);
+  h.update_val<int32_t>(attn::kCandBlocks);
+  h.update_val<int32_t>(attn::kCandBS);
+  h.update_val<int32_t>(attn::kRowPad);
+  return h.h;
+}
+
+void pack_hasher_state(const EngramHasher::State& hs, uint8_t out[kHasherStateBytes]) {
+  static_assert(sizeof(hs.hist) == 12 && sizeof(hs.pos) == 8 && kHasherStateBytes == 20);
+  memcpy(out + 0, &hs.hist[0], 4);
+  memcpy(out + 4, &hs.hist[1], 4);
+  memcpy(out + 8, &hs.hist[2], 4);
+  memcpy(out + 12, &hs.pos, 8);
+}
+
+EngramHasher::State unpack_hasher_state(const uint8_t in[kHasherStateBytes]) {
+  EngramHasher::State hs{};
+  memcpy(&hs.hist[0], in + 0, 4);
+  memcpy(&hs.hist[1], in + 4, 4);
+  memcpy(&hs.hist[2], in + 8, 4);
+  memcpy(&hs.pos, in + 12, 8);
+  return hs;
+}
+
+bool save_state_file(const std::string& path, const Config& cfg, const attn::State& ast,
+                     const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return false;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return false;
+
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  if (!f) return false;
+
+  const uint64_t hdr[5] = {
+      kStateMagic,
+      kStateVersion,
+      state_config_fingerprint(cfg),
+      (uint64_t)pos,
+      (uint64_t)spans.size(),
+  };
+  if (!write_exact(f, hdr, sizeof(hdr))) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  if (!write_exact(f, hs_buf, sizeof(hs_buf))) return false;
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (const auto& s : spans) {
+    const uint64_t b = (uint64_t)s.bytes;
+    if (!write_exact(f, &b, sizeof(b))) return false;
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      const void* ptr = s.buf.cpu();
+      if (!ptr) return false;
+      if (!write_exact(f, ptr, s.bytes)) return false;
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  const uint64_t payload_cksum = cksum.h;
+  if (!write_exact(f, &payload_cksum, sizeof(payload_cksum))) return false;
   return (bool)f;
 }
 
-std::shared_ptr<MemState> Model::snapshot() const {
+bool load_state_file(const std::string& path, const Config& cfg, attn::State& ast,
+                     EngramHasher::State& hs, int& pos,
+                     const std::function<void()>& before_mutate,
+                     const std::function<void()>& on_mid_load_error) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return false;
+  const std::streampos end_pos = f.tellg();
+  if (end_pos < 0) return false;
+  const uint64_t file_size = (uint64_t)end_pos;
+  f.seekg(0, std::ios::beg);
+  if (!f) return false;
+
+  uint64_t hdr[5] = {};
+  if (!read_exact(f, hdr, sizeof(hdr))) return false;
+  if (hdr[0] != kStateMagic || hdr[1] != kStateVersion) return false;
+  if (hdr[2] != state_config_fingerprint(cfg)) return false;
+
+  const int max_pos = ast.opt.max_pos;
+  if (max_pos < 0 || hdr[3] > (uint64_t)max_pos) return false;
+  const int loaded_pos = (int)hdr[3];
+
+  auto spans = attn::persistent_state(ast, loaded_pos);
+  if (spans.empty() || hdr[4] != (uint64_t)spans.size()) return false;
+
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  uint64_t expected_size = sizeof(hdr) + kHasherStateBytes + sizeof(uint64_t);
+  for (const auto& s : spans) {
+    if (expected_size > kMaxU64 - sizeof(uint64_t)) return false;
+    expected_size += sizeof(uint64_t);
+    if (expected_size > kMaxU64 - (uint64_t)s.bytes) return false;
+    expected_size += (uint64_t)s.bytes;
+  }
+  if (file_size != expected_size) return false;
+
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  if (!read_exact(f, hs_buf, sizeof(hs_buf))) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state(hs_buf);
+  if (loaded_hs.pos != (int64_t)loaded_pos) return false;
+
+  // All header/size/hasher pre-checks passed; commit point for mutating live state.
+  auto fail_mid_load = [&]() -> bool {
+    if (on_mid_load_error) {
+      on_mid_load_error();
+    } else {
+      attn::reset(ast);
+      hs = EngramHasher::State{};
+      pos = 0;
+    }
+    return false;
+  };
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+
+  Fnv1a64 cksum;
+  cksum.update(hs_buf, sizeof(hs_buf));
+
+  for (auto& s : spans) {
+    uint64_t b = 0;
+    if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return fail_mid_load();
+    cksum.update_val(b);
+    if (s.bytes > 0) {
+      void* ptr = s.buf.cpu();
+      if (!ptr || !read_exact(f, ptr, s.bytes)) return fail_mid_load();
+      cksum.update(ptr, s.bytes);
+    }
+  }
+
+  uint64_t stored_cksum = 0;
+  if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.h) {
+    return fail_mid_load();
+  }
+
+  hs = loaded_hs;
+  pos = loaded_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+  auto spans = attn::persistent_state(ast, pos);
+  if (spans.empty()) return nullptr;
+
   auto st = std::make_shared<MemState>();
-  st->pos = pos_;
-  EngramHasher::State hs = hasher_->state();
-  st->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
-  for (auto& sp : attn::persistent_state(p_->ast, pos_)) st->spans.emplace_back((const char*)sp.buf.cpu(), (const char*)sp.buf.cpu() + sp.bytes);
+  st->pos = pos;
+  uint8_t hs_buf[kHasherStateBytes] = {};
+  pack_hasher_state(hs, hs_buf);
+  st->hasher.assign((const char*)hs_buf, (const char*)hs_buf + kHasherStateBytes);
+  st->spans.reserve(spans.size());
+  for (const auto& sp : spans) {
+    if (sp.bytes > 0) {
+      const char* ptr = (const char*)sp.buf.cpu();
+      if (!ptr) return nullptr;
+      st->spans.emplace_back(ptr, ptr + sp.bytes);
+    } else {
+      st->spans.emplace_back();
+    }
+  }
   return st;
 }
 
-bool Model::restore(const MemState& st) {
-  p_->pre.clear();
-  auto spans = attn::persistent_state(p_->ast, st.pos);
-  if (spans.size() != st.spans.size() || st.hasher.size() != sizeof(EngramHasher::State)) return false;
-  for (size_t i = 0; i < spans.size(); i++) if (spans[i].bytes != st.spans[i].size()) return false;
-  attn::reset(p_->ast);
-  for (size_t i = 0; i < spans.size(); i++) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
-  EngramHasher::State hs;
-  memcpy(&hs, st.hasher.data(), sizeof hs);
+bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
+                   const std::function<void()>& before_mutate) {
+  if (st.pos < 0 || st.pos > ast.opt.max_pos) return false;
+  if (st.hasher.size() != kHasherStateBytes) return false;
+  const EngramHasher::State loaded_hs = unpack_hasher_state((const uint8_t*)st.hasher.data());
+  if (loaded_hs.pos != (int64_t)st.pos) return false;
+
+  auto spans = attn::persistent_state(ast, st.pos);
+  if (spans.empty() || spans.size() != st.spans.size()) return false;
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes != st.spans[i].size()) return false;
+    if (spans[i].bytes > 0 && !spans[i].buf.cpu()) return false;
+  }
+
+  if (before_mutate) before_mutate();
+  attn::reset(ast);
+  for (size_t i = 0; i < spans.size(); i++) {
+    if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
+  }
+  hs = loaded_hs;
+  pos = st.pos;
+  return true;
+}
+
+bool Model::save_state(const std::string& path) const {
+  return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::load_state(const std::string& path) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!load_state_file(
+          path, cfg_, p_->ast, hs, new_pos,
+          [&]() { p_->pre.clear(); },
+          [&]() { reset(); })) {
+    return false;
+  }
   hasher_->set_state(hs);
-  pos_ = st.pos;
+  pos_ = new_pos;
+  return true;
+}
+
+std::shared_ptr<MemState> Model::snapshot() const {
+  return snapshot_state(p_->ast, hasher_->state(), pos_);
+}
+
+bool Model::restore(const MemState& st) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  if (!restore_state(st, p_->ast, hs, new_pos, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
+  hasher_->set_state(hs);
+  pos_ = new_pos;
   return true;
 }
 

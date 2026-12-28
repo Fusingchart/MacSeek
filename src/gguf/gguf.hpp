@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ms {
@@ -13,7 +14,7 @@ enum class GType : uint32_t {
   F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q8_1 = 9, Q2_K = 10, Q3_K = 11, Q4_K = 12,
   Q5_K = 13, Q6_K = 14, Q8_K = 15, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21,
   IQ2_S = 22, IQ4_XS = 23, I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, IQ1_M = 29, BF16 = 30, TQ1_0 = 34,
-  TQ2_0 = 35, MXFP4 = 39,
+  TQ2_0 = 35, MXFP4 = 39, Q1_0 = 41, F8_E4M3 = 43,
 };
 
 struct TypeInfo { const char* name; uint32_t blck; uint32_t bytes; };  // elements per block, bytes per block
@@ -94,6 +95,14 @@ class Gguf {
   std::unordered_map<std::string, size_t> tindex_;
   uint32_t align_ = 32, version_ = 0;
 };
+
+// Read KV metadata from a single GGUF file (no split expansion, no F_NOCACHE fd, stops before the tensor table).
+// If `keys` is non-null, only keys in `*keys` are decoded into `out`; all other entries are skipped in place.
+// Returns false and sets `*err` (if non-null) on I/O or parse errors without aborting.
+bool read_gguf_metadata(const std::string& path,
+                        const std::unordered_set<std::string>* keys,
+                        std::unordered_map<std::string, KvValue>& out,
+                        std::string* err = nullptr);
 
 // pread loop: retries EINTR / short reads until len bytes or EOF. Returns bytes read (or -1 on error).
 long long pread_full(int fd, void* dst, size_t len, uint64_t off);
