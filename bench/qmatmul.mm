@@ -1,5 +1,5 @@
 // bench_qmatmul: prefill matmul throughput (TFLOPS) vs n, per weight type, vs a plain F16 GEMM peak measured here
-// with the same tensor API. Usage: bench_qmatmul [--peak] [--moe] [filter]
+// with the same tensor API. Usage: bench_qmatmul [--peak] [--moe] [--batch] [filter]
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -202,12 +202,92 @@ static void bench_moe_real(double peak, int n, int group, double zs, QType tgu, 
   for (Buffer* b : {&arena, &X, &Y, &scratch}) d.release(*b);
 }
 
+// Batched vs sequential predeq matmuls: 8-group 1024x4096 Q6_K L.o_a and L.q_a + L.kv at n = 512, 2048, 4096.
+static void bench_batch(double peak) {
+  auto& d = Device::get();
+  const int ns[] = {512, 2048, 4096};
+  printf("Batched vs sequential encode_matmul_h (Q6_K predeq)\n");
+  printf("  %-22s %-6s %9s %9s %8s %9s %7s  %s\n",
+         "group", "n", "seq_ms", "bat_ms", "speedup", "TFLOPS", "%peak", "barriers");
+
+  // 1) Group C: 8 x [4096 -> 1024] Q6_K L.o_a (x_stride = 32768)
+  {
+    const int groups = 8, rows = 1024, cols = 4096, x_stride = groups * cols;
+    const size_t rb = q::row_bytes(QType::Q6_K, cols);
+    Buffer W = d.alloc((size_t)groups * rows * rb);
+    Buffer X16 = d.alloc((size_t)4096 * x_stride * 2);
+    Buffer Y = d.alloc((size_t)groups * 4096 * rows * 4);
+    fill_rand(W, 21); fill_rand(X16, 22);
+    for (int n : ns) {
+      q::MatmulHItem items[groups];
+      for (int g = 0; g < groups; g++)
+        items[g] = {QType::Q6_K, W.sub((size_t)g * rows * rb, (size_t)rows * rb), rows, cols,
+                    X16.sub((size_t)g * cols * 2, (size_t)n * x_stride * 2 - (size_t)g * cols * 2),
+                    Y.sub((size_t)g * n * rows * 4, (size_t)n * rows * 4), false, x_stride};
+      uint64_t seq_b = 0, bat_b = 0;
+      double seq_ms = best_ms(6, [&](Enc& e) {
+        ms::enc_stats() = {};
+        for (int g = 0; g < groups; g++)
+          q::encode_matmul_h(e, QType::Q6_K, items[g].W, rows, cols, items[g].X16, items[g].Y, n, false, x_stride);
+        seq_b = ms::enc_stats().barriers;
+      });
+      double bat_ms = best_ms(6, [&](Enc& e) {
+        ms::enc_stats() = {};
+        q::encode_matmul_h_batch(e, items, groups, n);
+        bat_b = ms::enc_stats().barriers;
+      });
+      double flops = 2.0 * groups * n * rows * cols;
+      double tf = flops / bat_ms / 1e9;
+      printf("  %-22s %-6d %9.3f %9.3f %7.2fx %9.2f %6.0f%%  %llu -> %llu\n",
+             "8x L.o_a [4096->1024]", n, seq_ms, bat_ms, seq_ms / bat_ms, tf, 100 * tf / peak,
+             (unsigned long long)seq_b, (unsigned long long)bat_b);
+    }
+    d.release(W); d.release(X16); d.release(Y);
+  }
+
+  // 2) Group A: L.q_a [5120 -> 1280] + L.kv [5120 -> 512] Q6_K
+  {
+    const int cols = 5120, r_qa = 1280, r_kv = 512;
+    Buffer W_qa = d.alloc(q::row_bytes(QType::Q6_K, cols) * r_qa);
+    Buffer W_kv = d.alloc(q::row_bytes(QType::Q6_K, cols) * r_kv);
+    Buffer X16 = d.alloc((size_t)4096 * cols * 2);
+    Buffer Y_qa = d.alloc((size_t)4096 * r_qa * 4);
+    Buffer Y_kv = d.alloc((size_t)4096 * r_kv * 4);
+    fill_rand(W_qa, 31); fill_rand(W_kv, 32); fill_rand(X16, 33);
+    for (int n : ns) {
+      q::MatmulHItem items[2] = {
+          {QType::Q6_K, W_qa, r_qa, cols, X16, Y_qa},
+          {QType::Q6_K, W_kv, r_kv, cols, X16, Y_kv},
+      };
+      uint64_t seq_b = 0, bat_b = 0;
+      double seq_ms = best_ms(6, [&](Enc& e) {
+        ms::enc_stats() = {};
+        q::encode_matmul_h(e, QType::Q6_K, W_qa, r_qa, cols, X16, Y_qa, n);
+        q::encode_matmul_h(e, QType::Q6_K, W_kv, r_kv, cols, X16, Y_kv, n);
+        seq_b = ms::enc_stats().barriers;
+      });
+      double bat_ms = best_ms(6, [&](Enc& e) {
+        ms::enc_stats() = {};
+        q::encode_matmul_h_batch(e, items, 2, n);
+        bat_b = ms::enc_stats().barriers;
+      });
+      double flops = 2.0 * n * (r_qa + r_kv) * cols;
+      double tf = flops / bat_ms / 1e9;
+      printf("  %-22s %-6d %9.3f %9.3f %7.2fx %9.2f %6.0f%%  %llu -> %llu\n",
+             "L.q_a + L.kv", n, seq_ms, bat_ms, seq_ms / bat_ms, tf, 100 * tf / peak,
+             (unsigned long long)seq_b, (unsigned long long)bat_b);
+    }
+    d.release(W_qa); d.release(W_kv); d.release(X16); d.release(Y_qa); d.release(Y_kv);
+  }
+}
+
 int main(int argc, char** argv) {
-  bool only_peak = false, moe = false, real = false; const char* filt = nullptr;
+  bool only_peak = false, moe = false, real = false, batch = false; const char* filt = nullptr;
   int rn = 4096, rgroup = 64, reps = 3; double zs = 0.8; std::string rtypes = "all";
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--peak")) only_peak = true;
     else if (!strcmp(argv[i], "--moe")) moe = true;
+    else if (!strcmp(argv[i], "--batch")) batch = true;
     else if (!strcmp(argv[i], "--real")) { moe = true; real = true; }
     else if (!strcmp(argv[i], "--n") && i + 1 < argc) rn = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--group") && i + 1 < argc) rgroup = atoi(argv[++i]);
@@ -237,6 +317,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (moe) { (void)q::moe_prefill_layout_ok(); bench_moe(peak); return 0; }
+  if (batch) { bench_batch(peak); return 0; }
   struct Shape { QType t; int rows, cols; const char* what; };
   const Shape shapes[] = {
       {QType::Q6_K, 32768, 1280, "attn_q_b"}, {QType::Q6_K, 5120, 8192, "attn_output_b"},
