@@ -281,6 +281,18 @@ class TelemetryStubBackend : public server::Backend {
   }
   int max_context() const override { return 200000; }
 
+  server::BackendCapabilities capabilities() const override {
+    server::BackendCapabilities c;
+    c.vision_loaded = true;
+    c.spec_k = 4;
+    c.max_images_per_request = 4;
+    c.max_image_edge = 2048;
+    c.max_image_pixels = 4194304;
+    c.max_request_pixels = 16777216;
+    c.max_image_bytes = 20ull << 20;
+    return c;
+  }
+
   json::Value props_extra() const override {
     ds41::QuantProfile qp;
     qp.routed_gate_up = {"IQ1_S"};
@@ -307,8 +319,10 @@ class TelemetryStubBackend : public server::Backend {
     dinfo.token_embd_resident = false;
 
     json::Value extra = ds41::build_props_telemetry(qp, &einfo, &dinfo);
-    // Attempt to overwrite a core key; Server must preserve its own "model".
+    // Attempt to overwrite core / BackendCapabilities keys; Server must preserve its own fields.
     extra.set("model", json::Value("should-not-overwrite"));
+    extra.set("vision_loaded", json::Value(false));
+    extra.set("speculation", json::Value("bad"));
     return extra;
   }
 
@@ -391,6 +405,11 @@ void test_http_endpoints() {
       CHECK(j["model"].str() == "deepseek-v4.1-flash-test");
       CHECK(j["n_ctx"].as_int() == 200000);
       CHECK(j["supported_params"].is_array());
+      CHECK(j["modalities"]["vision"].as_bool() == true);
+      CHECK(j["vision_loaded"].as_bool() == true);
+      CHECK(j["vision_limits"]["max_images_per_request"].as_int() == 4);
+      CHECK(j["speculation"]["enabled"].as_bool() == true);
+      CHECK(j["speculation"]["spec_k"].as_int() == 4);
       CHECK(j["quant_profile"]["routed_gate_up"][0].str() == "IQ1_S");
       CHECK(j["quant_profile"]["routed_down"].size() == 2);
       CHECK(j["quant_profile"]["engram"].str() == "IQ4_NL");

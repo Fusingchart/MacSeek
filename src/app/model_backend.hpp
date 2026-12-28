@@ -66,6 +66,9 @@ class ModelBackend : public server::Backend {
   int pf_done_ = 0, pf_total_ = 0, gen_n_ = 0;
   double gen_ms_ = 0;
   long long requests_ = 0;
+
+  // Guarded separately from smu_ so /v1/stats mem_status() syscalls never stall decode steps.
+  mutable std::mutex mem_mu_;
   mutable std::chrono::steady_clock::time_point mem_cached_at_{};
   mutable bool mem_cached_valid_ = false;
   mutable MemStatus mem_cached_{};

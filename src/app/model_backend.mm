@@ -45,6 +45,32 @@ server::GenStats ModelBackend::last_stats() const {
 }
 
 std::string ModelBackend::status_json() const {
+  bool has_engram = false;
+  EngramStats est{};
+  bool has_mem = false;
+  MemStatus mem_cur{};
+  MemStatus mem_base{};
+  bool mem_press = false;
+  if (m_) {
+    if (const EngramFetcher* ef = m_->engram()) {
+      est = ef->stats();
+      has_engram = true;
+    }
+    {
+      std::lock_guard<std::mutex> mg(mem_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
+        mem_cached_ = mem_status();
+        mem_cached_at_ = now;
+        mem_cached_valid_ = true;
+      }
+      mem_cur = mem_cached_;
+    }
+    mem_base = m_->mem_base();
+    mem_press = m_->mem_pressure();
+    has_mem = true;
+  }
+
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
   r.set("model", json::Value(id_));
@@ -63,18 +89,8 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
-  if (m_) {
-    if (const EngramFetcher* ef = m_->engram()) {
-      r.set("engram", ds41::build_engram_stats_json(ef->stats()));
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
-      mem_cached_ = mem_status();
-      mem_cached_at_ = now;
-      mem_cached_valid_ = true;
-    }
-    r.set("memory", ds41::build_memory_stats_json(mem_cached_, m_->mem_base(), m_->mem_pressure()));
-  }
+  if (has_engram) r.set("engram", ds41::build_engram_stats_json(est));
+  if (has_mem) r.set("memory", ds41::build_memory_stats_json(mem_cur, mem_base, mem_press));
   return r.dump();
 }
 
@@ -176,7 +192,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (p.has_seed) rng_.seed(p.seed);
   auto prefix_imgs_match = [&](size_t plen, const std::vector<ImgMeta>& prev) -> bool {
     for (const auto& cur : p.images) {
-      if ((size_t)cur.start < plen && plen < (size_t)(cur.start + cur.n_tokens)) return false;
+      if ((size_t)cur.start < plen && plen < (size_t)((int64_t)cur.start + (int64_t)cur.n_tokens)) return false;
     }
     size_t k = 0;
     for (const auto& cur : p.images) {
@@ -192,7 +208,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   auto to_img_meta = [&](size_t limit) {
     std::vector<ImgMeta> out;
     for (const auto& cur : p.images) {
-      if ((size_t)(cur.start + cur.n_tokens) <= limit)
+      if ((size_t)((int64_t)cur.start + (int64_t)cur.n_tokens) <= limit)
         out.push_back(ImgMeta{cur.start, cur.n_tokens, cur.hash_lo, cur.hash_hi});
     }
     return out;
@@ -257,14 +273,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     const ds41::VlSpan* vp = vsp.empty() ? nullptr : vsp.data();
     const int vn = (int)vsp.size();
     if (need_cpu_logits) {
-      m_->prefill(ptr, len, nullptr, lg.data(), vp, vn);
+      if (m_->prefill(ptr, len, nullptr, lg.data(), vp, vn) < 0) return false;
     } else if (gpu_topk) {
-      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn);
+      if (m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn) < 0) return false;
       first_tok = sample_from_topk(tk_out);
     } else if (gpu_gumbel) {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn, (float)p.temperature, rng_());
+      if (first_tok < 0) return false;
     } else {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn);
+      if (first_tok < 0) return false;
     }
     return true;
   };
@@ -279,8 +297,11 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
     if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
-    m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
-                vsp.empty() ? nullptr : vsp.data(), (int)vsp.size());
+    if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
+                    vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
+      set_phase("idle");
+      return Finish::Error;
+    }
     snap_ = m_->snapshot();
     snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
     snap_imgs_ = to_img_meta(cut);

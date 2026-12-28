@@ -117,6 +117,11 @@ class MockElement extends MockNode {
         else set.delete(cls);
         this.className = [...set].join(" ");
       },
+      remove: (...classes) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const cls of classes) set.delete(cls);
+        this.className = [...set].join(" ");
+      },
       contains: (cls) => this.className.split(/\s+/).includes(cls),
     };
   }
@@ -219,15 +224,23 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "system", "resetdefaults", "greedy",
+    "log", "fields", "f-stop", "system", "tools-json", "tools-bar", "tools-status",
+    "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
     "togglesettings", "main", "composer", "input", "send", "hint-left",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec",
+    "e-pressure", "e-engram", "e-memory", "e-quant",
+    "d-engram-cache", "d-engram-src", "d-engram-fetch", "d-q-rgu", "d-q-rd",
+    "d-q-she", "d-dense", "d-ram", "d-comp",
+    "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" ? "textarea" : id === "composer" ? "form" : "div");
+  }
+  for (const id of ["api-base", "api-curl"]) {
+    byId.get(id).appendChild(new MockElement("code"));
   }
 
   const storage = new Map();
@@ -245,7 +258,12 @@ function createHarness(initialMsgs = []) {
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
-      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+      if (sel.startsWith("#")) {
+        const parts = sel.trim().split(/\s+/);
+        let cur = byId.get(parts[0].slice(1)) || null;
+        for (let i = 1; i < parts.length && cur; i++) cur = cur.querySelector(parts[i]);
+        return cur;
+      }
       return null;
     },
     querySelectorAll: () => [],
@@ -277,7 +295,7 @@ function createHarness(initialMsgs = []) {
     navigator: {
       clipboard: { writeText: async (t) => copied.push(t) },
     },
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -301,7 +319,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, refreshStats, loadProps };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -626,17 +644,21 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
 
   // User message
   const uNode = h.log.children[0];
+  assert.equal(uNode.tagName, "ARTICLE");
   assert.equal(uNode.className, "msg user");
   assert.equal(uNode.dataset.i, "0");
+  assert.equal(uNode.getAttribute("aria-label"), "User message 1");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button data-act="edit" data-i="0">EDIT</button><button data-act="del" data-i="0">DELETE</button></div>'
+    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" aria-label="Delete user message 1">DELETE</button></div>'
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
   const aNode = h.log.children[1];
+  assert.equal(aNode.tagName, "ARTICLE");
   assert.equal(aNode.className, "msg assistant");
   assert.equal(aNode.dataset.i, "1");
+  assert.equal(aNode.getAttribute("aria-label"), "Model message 2");
   assert.equal(aNode.querySelector(".slot-think").querySelector("summary").textContent, "THINKING · 21 CH");
   assert.equal(aNode.querySelector(".slot-think").querySelector(".tbody").textContent, "Check <tags> & quotes");
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
@@ -645,6 +667,134 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button data-act="copy" data-i="1">COPY</button><button data-act="regen" data-i="1">REGEN</button><button data-act="del" data-i="1">DELETE</button></div>'
+    '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
   );
+});
+
+test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts", () => {
+  const h = createHarness();
+  const a = { role: "assistant", content: "", reasoning: "Plan tool" };
+  h.api.getMsgs().push(a);
+  h.api.appendMessage(a, 0, true);
+  const activeNode = h.log.children[0];
+
+  a.tool_calls = [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } }];
+  h.api.patchActiveMessage();
+  assert.equal(activeNode.querySelector("details").open, false, "Thinking panel should auto-collapse on tool_calls");
+  assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("TOOL CALL · get_weather"));
+  assert.ok(!activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Live card omits result form");
+
+  h.api.finalizeActiveMessage();
+  assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Finalized card renders result form");
+
+  // Populate draft and clear chat via two-step #newchat
+  h.api.toolDrafts["0:call_1"] = '{"temp":72}';
+  h.byId.get("newchat").click();
+  assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
+  h.byId.get("newchat").click();
+  assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("memory pressure banner ignores pre-existing OS swap and triggers only on pressure or swap growth", async () => {
+  const h = createHarness();
+  const GIB = 1073741824;
+  const alertEl = h.byId.get("e-pressure");
+
+  // Pre-existing OS swap (swap_used > 0, swap_delta == 0, pressure == false) must NOT trigger banner.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      phase: "idle",
+      model: "deepseek-v4.1-flash",
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: {},
+      memory: {
+        total: 64 * GIB,
+        available: 14 * GIB,
+        wired: 40 * GIB,
+        compressed: 2 * GIB,
+        swap_used: 2 * GIB,
+        swap_total: 4 * GIB,
+        self_footprint: 44 * GIB,
+        pressure: false,
+        swap_delta: 0,
+        compressed_delta: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, true, "Pre-existing OS swap with swap_delta=0 must not trigger MEMORY PRESSURE");
+
+  // Swap growth (swap_delta > 0) MUST trigger banner.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      phase: "decode",
+      decode_tok_s: 12.5,
+      model: "deepseek-v4.1-flash",
+      context_used: 512,
+      context_max: 200000,
+      requests: 2,
+      last: {},
+      memory: {
+        total: 64 * GIB,
+        available: 8 * GIB,
+        wired: 44 * GIB,
+        compressed: 3 * GIB,
+        swap_used: 2.25 * GIB,
+        swap_total: 4 * GIB,
+        self_footprint: 45 * GIB,
+        pressure: true,
+        swap_delta: 0.25 * GIB,
+        compressed_delta: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Swap growth must display MEMORY PRESSURE banner");
+  assert.ok(alertEl.textContent.includes("SWAP +0.25 GIB"));
+});
+
+test("loadProps renders both BackendCapabilities and Engram/quant telemetry", async () => {
+  const h = createHarness();
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      n_ctx: 200000,
+      default_max_tokens: 4096,
+      modalities: { vision: true },
+      vision_loaded: true,
+      vision_limits: { max_images_per_request: 4 },
+      speculation: { enabled: true, spec_k: 4 },
+      quant_profile: {
+        routed_gate_up: ["IQ1_S", "IQ2_XXS"],
+        routed_down: ["IQ2_S"],
+        shared: ["Q6_K"],
+        token_embd: "Q6_K",
+        engram: "IQ4_NL",
+      },
+      engram: {
+        external: true,
+        filename: "engram.gguf",
+        type: "IQ4_NL",
+        cache_bytes: 512 * 1048576,
+        mode: "exact",
+        threads: 16,
+      },
+      dense_weights: {
+        bytes: 6 * 1073741824,
+        locked: true,
+        token_embd_resident: false,
+      },
+    }),
+  }));
+  await h.api.loadProps();
+  assert.equal(h.byId.get("e-vision").textContent, "ON · MAX 4 IMG");
+  assert.equal(h.byId.get("e-spec").textContent, "ON · K=4");
+  assert.equal(h.byId.get("e-quant").textContent, "IQ1_S+ / IQ4_NL · EXT");
+  assert.equal(h.byId.get("d-engram-cache").textContent, "512 MIB · EXACT · 16T");
+  assert.equal(h.byId.get("d-dense").textContent, "6.00 GIB · WIRED (MLOCK)");
 });
