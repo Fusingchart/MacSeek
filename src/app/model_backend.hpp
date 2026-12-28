@@ -28,6 +28,7 @@ class ModelBackend : public server::Backend {
                       std::string* err,
                       int* http_status = nullptr) override;
   server::GenStats last_stats() const override;
+  server::GenError last_error() const override;
   std::string status_json() const override;
   int max_context() const override { return max_ctx_; }
 
@@ -58,6 +59,7 @@ class ModelBackend : public server::Backend {
 
   mutable std::mutex smu_;
   server::GenStats last_;
+  server::GenError last_err_;
   std::string phase_ = "idle";               // idle | prefill | decode
   int pf_done_ = 0, pf_total_ = 0, gen_n_ = 0;
   double gen_ms_ = 0;
