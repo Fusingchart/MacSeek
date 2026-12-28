@@ -4,12 +4,15 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <deque>
 
 #include "model/ds41.hpp"
 #include "model/vision.hpp"
@@ -52,10 +55,15 @@ Finish EchoBackend::generate(const std::vector<int32_t>& prompt, const GenParams
 
 bool send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+  constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+  constexpr int kSendFlags = 0;
+#endif
   while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
-    if (k < 0) {
-      if (errno == EINTR) continue;
+    ssize_t k = ::send(fd, c, n, kSendFlags);
+    if (k <= 0) {
+      if (k < 0 && errno == EINTR) continue;
       return false;
     }
     c += k;
@@ -157,31 +165,131 @@ static std::string error_json(const std::string& msg, const char* type = "invali
   return e.dump();
 }
 
-// SSE over chunked transfer encoding
-struct SseWriter {
-  int fd;
-  bool ok = true;
+// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding.
+// Producers enqueue formatted chunked frames in O(1) without blocking on ::send(); a per-request writer thread
+// drains frames via send_all(). Queue overflow or socket write error/timeout sets `failed_` immediately so the
+// generation loop can cancel and release `gen_mu_`. ~SseWriter() always joins the writer thread before `fd` closes.
+class SseWriter {
+ public:
+  SseWriter(int fd, size_t max_queued_chunks, size_t max_queued_bytes)
+      : fd_(fd), max_chunks_(max_queued_chunks), max_bytes_(max_queued_bytes) {}
+  SseWriter(const SseWriter&) = delete;
+  SseWriter& operator=(const SseWriter&) = delete;
+  ~SseWriter() {
+    if (writer_thr_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        abort_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+      }
+      cv_.notify_one();
+      writer_thr_.join();
+    }
+  }
+
+  bool ok() const { return !failed_.load(std::memory_order_acquire); }
+
   bool begin(bool keep_alive) {
     std::string h =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\nTransfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    return ok = send_str(fd, h);
+    if (!send_str(fd_, h)) {
+      failed_.store(true, std::memory_order_release);
+      return false;
+    }
+    writer_thr_ = std::thread([this] { writer_loop(); });
+    return true;
   }
+
   bool chunk(const std::string& data) {
-    if (!ok) return false;
+    if (!ok()) return false;
     char len[32];
-    snprintf(len, sizeof len, "%zx\r\n", data.size());
-    ok = send_str(fd, std::string(len) + data + "\r\n");
-    return ok;
+    int n = snprintf(len, sizeof len, "%zx\r\n", data.size());
+    std::string frame;
+    frame.reserve((size_t)n + data.size() + 2);
+    frame.append(len, (size_t)n);
+    frame.append(data);
+    frame.append("\r\n", 2);
+    return enqueue(std::move(frame));
   }
+
   bool event(const std::string& json) { return chunk("data: " + json + "\n\n"); }
+
   bool end() {
-    if (!ok) return false;
-    chunk("data: [DONE]\n\n");
-    ok = ok && send_str(fd, "0\r\n\r\n");
-    return ok;
+    if (ok()) {
+      if (chunk("data: [DONE]\n\n")) enqueue("0\r\n\r\n");
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      eof_ = true;
+    }
+    cv_.notify_one();
+    if (writer_thr_.joinable()) writer_thr_.join();
+    return ok();
   }
+
+ private:
+  bool enqueue(std::string frame) {
+    if (!ok()) return false;
+    bool overflow = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (failed_.load(std::memory_order_relaxed) || eof_ || abort_) return false;
+      if ((max_chunks_ > 0 && q_.size() >= max_chunks_) ||
+          (max_bytes_ > 0 && queued_bytes_ + frame.size() > max_bytes_)) {
+        overflow = true;
+        failed_.store(true, std::memory_order_release);
+        abort_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+      } else {
+        queued_bytes_ += frame.size();
+        q_.push_back(std::move(frame));
+      }
+    }
+    cv_.notify_one();
+    return !overflow;
+  }
+
+  void writer_loop() {
+    while (true) {
+      std::string frame;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return abort_ || !q_.empty() || eof_; });
+        if (abort_) return;
+        if (q_.empty()) {
+          if (eof_) return;
+          continue;
+        }
+        frame = std::move(q_.front());
+        q_.pop_front();
+        queued_bytes_ -= frame.size();
+      }
+      if (!send_all(fd_, frame.data(), frame.size())) {
+        failed_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(mu_);
+        abort_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+        return;
+      }
+    }
+  }
+
+  int fd_;
+  size_t max_chunks_;
+  size_t max_bytes_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> q_;
+  size_t queued_bytes_ = 0;
+  bool eof_ = false;
+  bool abort_ = false;
+  std::atomic<bool> failed_{false};
+  std::thread writer_thr_;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -229,9 +337,9 @@ void Server::stop() {
   if (listen_fd_ >= 0) {
     ::shutdown(listen_fd_, SHUT_RDWR);
     ::close(listen_fd_);
-    listen_fd_ = -1;
   }
   if (accept_thr_.joinable()) accept_thr_.join();
+  listen_fd_ = -1;
   for (int i = 0; i < 500 && active_.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
@@ -248,8 +356,16 @@ void Server::accept_loop() {
       break;
     }
     int one = 1;
+#ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (cfg_.send_timeout_ms > 0) {
+      timeval tv{};
+      tv.tv_sec = cfg_.send_timeout_ms / 1000;
+      tv.tv_usec = (cfg_.send_timeout_ms % 1000) * 1000;
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
     active_++;
     std::thread([this, fd] {
       serve_conn(fd);
@@ -489,7 +605,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   int phase = thinking ? 0 : 1;
   size_t content_start = 0;  // byte offset in ts.text where content begins
   int n_gen = 0;
-  SseWriter sse{fd};
+  SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes);
   auto chunk_json = [&](const Value& delta, const Value& finish) {
     Value ch = Value::object();
     ch.set("id", Value(id));
@@ -540,7 +656,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
-    sse.event(chunk_json(d, Value()));
+    if (!sse.event(chunk_json(d, Value()))) return sse.end();
   }
 
   Finish fin;
@@ -556,11 +672,11 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
         ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
         ts.emitted = content_start = ts.text.size();
         phase = 1;
-        return !stream || sse.ok;
+        return !stream || sse.ok();
       }
       bool go = ts.push(tok);
       if (stream) pump(false);
-      if (stream && !sse.ok) return false;
+      if (stream && !sse.ok()) return false;
       return go;
     });
   }
@@ -572,6 +688,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   const bool has_tc = rep.tool_calls.size() > 0;
 
   if (stream) {
+    if (!sse.ok()) return sse.end();
     pump(true);
     if (phase == 2) {
       if (has_tc) {
@@ -683,7 +800,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, parse_stop(body));
   int n_gen = 0;
-  SseWriter sse{fd};
+  SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes);
   auto chunk_json = [&](const std::string& text, const Value& finish) {
     Value c = Value::object();
     c.set("index", Value(0));
@@ -717,7 +834,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       bool go = ts.push(tok);
       if (stream) {
         pump(false);
-        if (!sse.ok) return false;
+        if (!sse.ok()) return false;
       }
       return go;
     });
@@ -725,6 +842,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
   if (stream) {
+    if (!sse.ok()) return sse.end();
     pump(true);
     sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
     return sse.end();

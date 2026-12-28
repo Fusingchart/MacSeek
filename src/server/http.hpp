@@ -127,6 +127,9 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  int send_timeout_ms = 5000;              // SO_SNDTIMEO on accepted client sockets (<= 0 disables)
+  size_t sse_max_queued_chunks = 1024;     // per-request async SSE queue chunk limit (0 = unbounded)
+  size_t sse_max_queued_bytes = 2u << 20;  // per-request async SSE queue byte limit (0 = unbounded)
 };
 
 class Server {
