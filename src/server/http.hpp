@@ -117,6 +117,8 @@ class Backend {
   virtual GenError last_error() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
+  // optional extra read-only properties merged into GET /props and GET /v1/props
+  virtual json::Value props_extra() const { return json::Value(); }
   virtual int max_context() const { return 0; }
   virtual BackendCapabilities capabilities() const { return {}; }
 };
@@ -159,13 +161,16 @@ struct ServerConfig {
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
-  int max_connections = 64;        // upper bound on active + queued connections
-  int worker_threads = 64;         // fixed pool of joinable worker threads (matches max_connections)
-  int header_timeout_ms = 10000;   // deadline to finish reading request headers
-  int body_timeout_ms = 30000;     // deadline to finish reading request body
-  int keep_alive_timeout_ms = 30000;  // idle wait between keep-alive requests
-  int write_timeout_ms = 30000;    // deadline for normal response writes
-  int sse_write_timeout_ms = 5000; // short deadline for SSE chunk writes
+  int max_connections = 64;               // upper bound on active + queued connections
+  int worker_threads = 64;                // fixed pool of joinable worker threads (matches max_connections)
+  int header_timeout_ms = 10000;          // deadline to finish reading request headers
+  int body_timeout_ms = 30000;            // deadline to finish reading request body
+  int keep_alive_timeout_ms = 30000;      // idle wait between keep-alive requests
+  int write_timeout_ms = 30000;           // deadline for normal response writes
+  int sse_write_timeout_ms = 5000;        // short deadline for SSE chunk writes
+  int send_timeout_ms = 5000;             // SO_SNDTIMEO / SSE send deadline on accepted client sockets (<= 0 disables)
+  size_t sse_max_queued_chunks = 1024;    // per-request async SSE queue chunk limit (0 = unbounded)
+  size_t sse_max_queued_bytes = 2u << 20; // per-request async SSE queue byte limit (0 = unbounded)
 };
 
 struct ReadTimeouts {

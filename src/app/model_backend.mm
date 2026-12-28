@@ -6,8 +6,12 @@
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "model/telemetry.hpp"
 #include "sample/sampling.hpp"
+#include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/memguard.hpp"
+#include "store/weights.hpp"
 #include "tok/json.hpp"
 
 namespace ms {
@@ -46,6 +50,41 @@ server::GenError ModelBackend::last_error() const {
 }
 
 std::string ModelBackend::status_json() const {
+  LayerStats cs;
+  uint64_t arena_bytes = 0;
+  int arena_slots = 0, arena_pinned = 0;
+  bool arena_resident = false;
+  bool has_engram = false;
+  EngramStats est{};
+  bool has_mem = false;
+  MemStatus mem_cur{};
+  MemStatus mem_base{};
+  bool mem_press = false;
+  if (m_) {
+    const ExpertCache& ec = m_->experts();
+    cs = ec.total_stats();
+    arena_bytes = ec.arena_bytes();
+    arena_slots = ec.n_slots();
+    arena_pinned = ec.n_pinned();
+    arena_resident = ec.arena_resident();
+    if (const EngramFetcher* ef = m_->engram()) {
+      est = ef->stats();
+      has_engram = true;
+    }
+    {
+      std::lock_guard<std::mutex> mg(mem_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
+        mem_cached_ = mem_status();
+        mem_cached_at_ = now;
+        mem_cached_valid_ = true;
+      }
+      mem_cur = mem_cached_;
+    }
+    mem_base = m_->mem_base();
+    mem_press = m_->mem_pressure();
+    has_mem = true;
+  }
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
   r.set("model", json::Value(id_));
@@ -64,7 +103,65 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
+  json::Value c = json::Value::object();
+  c.set("hits", json::Value((long long)cs.hits));
+  c.set("misses", json::Value((long long)cs.misses));
+  c.set("hit_rate", json::Value(cs.hit_rate()));
+  c.set("inflight_hits", json::Value((long long)cs.inflight_hits));
+  c.set("evictions", json::Value((long long)cs.evictions));
+  c.set("prefetch_issued", json::Value((long long)cs.prefetch_issued));
+  c.set("prefetch_used", json::Value((long long)cs.prefetch_used));
+  r.set("cache", std::move(c));
+  json::Value a = json::Value::object();
+  a.set("bytes", json::Value((long long)arena_bytes));
+  a.set("slots", json::Value((long long)arena_slots));
+  a.set("pinned", json::Value((long long)arena_pinned));
+  a.set("resident", json::Value(arena_resident));
+  r.set("arena", std::move(a));
+  json::Value io = json::Value::object();
+  io.set("bytes_read", json::Value((long long)cs.bytes_read));
+  io.set("stream_bytes", json::Value((long long)cs.stream_bytes));
+  io.set("stall_ms", json::Value(cs.stall_ms));
+  r.set("io", std::move(io));
+  json::Value sp = json::Value::object();
+  sp.set("enabled", json::Value(spec_k_ >= 2 && (bool)drafter_));
+  sp.set("active", json::Value(spec_active_));
+  sp.set("k", json::Value((long long)spec_k_));
+  sp.set("steps", json::Value((long long)spec_steps_));
+  sp.set("drafts_accepted", json::Value((long long)drafts_acc_));
+  sp.set("drafts_proposed", json::Value((long long)drafts_prop_));
+  r.set("spec", std::move(sp));
+  if (has_engram) r.set("engram", ds41::build_engram_stats_json(est));
+  if (has_mem) r.set("memory", ds41::build_memory_stats_json(mem_cur, mem_base, mem_press));
   return r.dump();
+}
+
+json::Value ModelBackend::props_extra() const {
+  if (!m_) return json::Value();
+  ds41::EngramPropsInfo einfo;
+  const ds41::EngramPropsInfo* einfo_ptr = nullptr;
+  if (const EngramFetcher* ef = m_->engram()) {
+    einfo.external = m_->engram_external();
+    einfo.filename = m_->engram_filename();
+    einfo.type = type_name(ef->type());
+    einfo.cache_bytes = ef->options().cache_bytes;
+    einfo.mode = engram_mode_name(ef->options().mode);
+    einfo.threads = ef->options().threads;
+    einfo.nocache = ef->options().nocache;
+    einfo.row_bytes = ef->row_bytes();
+    einfo.n_rows = ef->n_rows();
+    einfo_ptr = &einfo;
+  }
+  ds41::DenseWeightsInfo dinfo;
+  const ds41::DenseWeightsInfo* dinfo_ptr = nullptr;
+  if (const Weights* w = m_->weights()) {
+    dinfo.bytes = w->bytes();
+    dinfo.arena_bytes = w->arena_bytes();
+    dinfo.locked = w->locked();
+    dinfo.token_embd_resident = w->has_token_embd();
+    dinfo_ptr = &dinfo;
+  }
+  return ds41::build_props_telemetry(m_->quant_profile(), einfo_ptr, dinfo_ptr);
 }
 
 server::BackendCapabilities ModelBackend::capabilities() const {
@@ -101,6 +198,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   {
     std::lock_guard<std::mutex> g(smu_);
     requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; gen_n_ = 0; gen_ms_ = 0;
+    spec_active_ = false; spec_steps_ = 0; drafts_acc_ = 0; drafts_prop_ = 0;
     last_ = server::GenStats{};
     last_.prompt_n = (int)prompt.size();
     last_err_ = server::GenError{};
@@ -291,6 +389,10 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   } else if (drafter_) {
     drafter_->clear_checkpoint();
   }
+  {
+    std::lock_guard<std::mutex> g(smu_);
+    spec_active_ = use_spec;
+  }
   Timer td;
   float last_m = -1.f;
   int spec_steps = 0;
@@ -343,6 +445,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
+        {
+          std::lock_guard<std::mutex> g(smu_);
+          spec_steps_ = spec_steps;
+          drafts_prop_ = drafts_prop;
+          drafts_acc_ = drafts_acc;
+        }
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
         context_used_.store(hist_.size(), std::memory_order_relaxed);
         bool stop_burst = false;
@@ -383,6 +491,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::lock_guard<std::mutex> g(smu_);
     last_.predicted_ms = td.ms();
     phase_ = "idle";
+    spec_active_ = false;
   }
   if (spec_steps > 0)
     fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s | spec %d steps, drafts %ld/%ld = %.1f%%)\n",

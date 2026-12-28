@@ -16,8 +16,10 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -474,32 +476,162 @@ static std::string format_gen_error(const GenError& ge, int& status) {
   return error_json(msg, type, ge.code);
 }
 
-// SSE over chunked transfer encoding
-struct SseWriter {
-  int fd;
-  int timeout_ms = -1;
-  bool ok = true;
+static int effective_sse_timeout_ms(const ServerConfig& cfg) {
+  if (cfg.sse_write_timeout_ms > 0 && cfg.send_timeout_ms > 0)
+    return std::min(cfg.sse_write_timeout_ms, cfg.send_timeout_ms);
+  if (cfg.sse_write_timeout_ms > 0) return cfg.sse_write_timeout_ms;
+  if (cfg.send_timeout_ms > 0) return cfg.send_timeout_ms;
+  return -1;
+}
+
+// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding.
+// Producers enqueue formatted chunked frames in O(1) without blocking on ::send(); a per-request writer thread
+// drains frames via send_all() with the configured SSE write deadline. Queue overflow or socket write error/timeout
+// sets `failed_` immediately so the generation loop can cancel and release `gen_mu_`. ~SseWriter() always joins
+// the writer thread before `fd` closes.
+class SseWriter {
+ public:
+  SseWriter(int fd, size_t max_queued_chunks, size_t max_queued_bytes, int timeout_ms = -1)
+      : fd_(fd), max_chunks_(max_queued_chunks), max_bytes_(max_queued_bytes), timeout_ms_(timeout_ms) {}
+  SseWriter(const SseWriter&) = delete;
+  SseWriter& operator=(const SseWriter&) = delete;
+  ~SseWriter() {
+    if (writer_thr_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        abort_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+      }
+      cv_.notify_one();
+      writer_thr_.join();
+    }
+  }
+
+  bool ok() const { return !failed_.load(std::memory_order_acquire); }
+
   bool begin(bool keep_alive, const std::string& cors_hdrs = "") {
     std::string h =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
         cors_hdrs + "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    return ok = send_str(fd, h, timeout_ms);
+    if (!send_str(fd_, h, timeout_ms_)) {
+      failed_.store(true, std::memory_order_release);
+      return false;
+    }
+    writer_thr_ = std::thread([this] { writer_loop(); });
+    return true;
   }
+
   bool chunk(const std::string& data) {
-    if (!ok) return false;
+    if (!ok()) return false;
     char len[32];
-    snprintf(len, sizeof len, "%zx\r\n", data.size());
-    ok = send_str(fd, std::string(len) + data + "\r\n", timeout_ms);
-    return ok;
+    int n = snprintf(len, sizeof len, "%zx\r\n", data.size());
+    std::string frame;
+    frame.reserve((size_t)n + data.size() + 2);
+    frame.append(len, (size_t)n);
+    frame.append(data);
+    frame.append("\r\n", 2);
+    return enqueue(std::move(frame));
   }
+
   bool event(const std::string& json) { return chunk("data: " + json + "\n\n"); }
+
   bool end() {
-    if (!ok) return false;
-    chunk("data: [DONE]\n\n");
-    ok = ok && send_str(fd, "0\r\n\r\n", timeout_ms);
-    return ok;
+    if (ok()) {
+      if (chunk("data: [DONE]\n\n")) enqueue("0\r\n\r\n");
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      eof_ = true;
+    }
+    cv_.notify_one();
+    if (writer_thr_.joinable()) writer_thr_.join();
+    return ok();
   }
+
+ private:
+  bool enqueue(std::string frame) {
+    if (!ok()) return false;
+    bool overflow = false;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      auto has_space = [&] {
+        if (failed_.load(std::memory_order_relaxed) || eof_ || abort_) return true;
+        bool chunks_ok = (max_chunks_ == 0 || q_.size() < max_chunks_);
+        bool bytes_ok = (max_bytes_ == 0 || q_.empty() || queued_bytes_ + frame.size() <= max_bytes_);
+        return chunks_ok && bytes_ok;
+      };
+      if (!has_space()) {
+        cv_.wait_for(lk, std::chrono::milliseconds(kBackpressureMs), has_space);
+      }
+      if (failed_.load(std::memory_order_relaxed) || eof_ || abort_) return false;
+      if ((max_chunks_ > 0 && q_.size() >= max_chunks_) ||
+          (max_bytes_ > 0 && !q_.empty() && queued_bytes_ + frame.size() > max_bytes_)) {
+        overflow = true;
+        failed_.store(true, std::memory_order_release);
+        abort_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+      } else {
+        queued_bytes_ += frame.size();
+        q_.push_back(std::move(frame));
+      }
+    }
+    if (overflow) ::shutdown(fd_, SHUT_RDWR);
+    cv_.notify_all();
+    return !overflow;
+  }
+
+  void writer_loop() {
+    while (true) {
+      std::string batch;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return abort_ || !q_.empty() || eof_; });
+        if (abort_) return;
+        if (q_.empty()) {
+          if (eof_) return;
+          continue;
+        }
+        batch = std::move(q_.front());
+        q_.pop_front();
+        queued_bytes_ -= batch.size();
+        constexpr size_t kMaxBatchBytes = 64u << 10;
+        while (!q_.empty() && batch.size() + q_.front().size() <= kMaxBatchBytes) {
+          batch += q_.front();
+          queued_bytes_ -= q_.front().size();
+          q_.pop_front();
+        }
+      }
+      cv_.notify_all();
+      if (!send_all(fd_, batch.data(), batch.size(), timeout_ms_)) {
+        failed_.store(true, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          abort_ = true;
+          q_.clear();
+          queued_bytes_ = 0;
+        }
+        cv_.notify_all();
+        return;
+      }
+    }
+  }
+
+  static constexpr int kBackpressureMs = 200;
+  int fd_;
+  size_t max_chunks_;
+  size_t max_bytes_;
+  int timeout_ms_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> q_;
+  size_t queued_bytes_ = 0;
+  bool eof_ = false;
+  bool abort_ = false;
+  std::atomic<bool> failed_{false};
+  std::thread writer_thr_;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -811,7 +943,7 @@ void Server::accept_loop() {
 #endif
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
       int rcv_to = std::max({cfg_.header_timeout_ms, cfg_.body_timeout_ms, cfg_.keep_alive_timeout_ms});
-      int snd_to = std::max({cfg_.write_timeout_ms, cfg_.sse_write_timeout_ms});
+      int snd_to = std::max({cfg_.write_timeout_ms, cfg_.sse_write_timeout_ms, cfg_.send_timeout_ms});
       if (rcv_to > 0) set_sock_timeout(fd, SO_RCVTIMEO, std::max(rcv_to, 1000));
       if (snd_to > 0) set_sock_timeout(fd, SO_SNDTIMEO, std::max(snd_to, 1000));
 
@@ -950,6 +1082,12 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     spec.set("enabled", Value(cap.spec_k >= 2));
     spec.set("spec_k", Value((long long)cap.spec_k));
     r.set("speculation", std::move(spec));
+    Value extra = be_.props_extra();
+    if (extra.is_object()) {
+      for (auto& kv : extra.obj()) {
+        if (!r.has(kv.first)) r.set(kv.first, std::move(kv.second));
+      }
+    }
     return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
@@ -1253,7 +1391,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   int phase = thinking ? 0 : 1;
   size_t content_start = 0;  // byte offset in ts.text where content begins
   int n_gen = 0;
-  SseWriter sse{fd, cfg_.sse_write_timeout_ms};
+  SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_));
   auto chunk_json = [&](const Value& delta, const Value& finish) {
     Value ch = Value::object();
     ch.set("id", Value(id));
@@ -1306,7 +1444,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
-    if (!sse.event(chunk_json(d, Value()))) return false;
+    if (!sse.event(chunk_json(d, Value()))) return sse.end();
   }
 
   Finish fin;
@@ -1325,11 +1463,11 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
         ts.emitted = content_start = ts.text.size();
         phase = 1;
-        return !stream || sse.ok;
+        return !stream || sse.ok();
       }
       bool go = ts.push(tok);
       if (stream) pump(false);
-      if (stream && !sse.ok) return false;
+      if (stream && !sse.ok()) return false;
       return go;
     });
     stats = be_.last_stats();
@@ -1344,7 +1482,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
   }
-  if (stream && !sse.ok) return false;
+  if (stream && !sse.ok()) return sse.end();
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
 
@@ -1353,6 +1491,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   const bool has_tc = rep.tool_calls.size() > 0;
 
   if (stream) {
+    if (!sse.ok()) return sse.end();
     pump(true);
     if (phase == 2) {
       if (has_tc) {
@@ -1502,7 +1641,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
   int n_gen = 0;
-  SseWriter sse{fd, cfg_.sse_write_timeout_ms};
+  SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_));
   auto chunk_json = [&](const std::string& text, const Value& finish) {
     Value c = Value::object();
     c.set("index", Value(0));
@@ -1539,7 +1678,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
       bool go = ts.push(tok);
       if (stream) {
         pump(false);
-        if (!sse.ok) return false;
+        if (!sse.ok()) return false;
       }
       return go;
     });
@@ -1555,10 +1694,11 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
   }
-  if (stream && !sse.ok) return false;
+  if (stream && !sse.ok()) return sse.end();
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
   if (stream) {
+    if (!sse.ok()) return sse.end();
     pump(true);
     sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
     return sse.end();

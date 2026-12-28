@@ -3,6 +3,7 @@
 #include "model/ds41.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "core/env.hpp"
 #include "core/model_path.hpp"
+#include "core/startup.hpp"
 #include "core/timer.hpp"
 #include "gguf/gguf.hpp"
 #include "kernels/arch.hpp"
@@ -73,7 +75,7 @@ struct Model::Impl {
   bool weights_resident = false;
   bool cache_flushed = false;
   MemStatus mem_base;
-  bool mem_pressure = false;
+  std::atomic<bool> mem_pressure{false};
   uint64_t dec_steps = 0;
   // Next-token decode command buffer pre-encoded during the previous token's encode_head GPU tail.
   struct PreEnc {
@@ -375,6 +377,10 @@ Model::~Model() {
   if (p_ && p_->weights_resident && w_) Device::get().remove_resident(w_->buffers());
 }
 
+const MemStatus& Model::mem_base() const { return p_->mem_base; }
+
+bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
+
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
@@ -387,6 +393,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
     engram_g_ = std::make_unique<Gguf>(ext_engram_path);
+    engram_filename_ = engram_g_->basename(0);
   }
   {
     std::string verr;
@@ -395,6 +402,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
   }
+  quant_profile_ = extract_quant_profile(*g_, cfg_.n_layers, engram_g_.get());
   auto& d = Device::get();
   w_ = std::make_unique<Weights>(*g_);
   p_->weights_resident = d.add_resident(w_->buffers());
@@ -445,24 +453,25 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       if (p_->weights_resident) d.add_resident({all});
     }
   }
+  const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
   {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
     const size_t n_el = 384ull * 5120ull;
     bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    std::vector<const uint32_t*> layer_srcs((size_t)cfg_.n_layers, nullptr);
     for (int l = 0; l < cfg_.n_layers && all_bf16; l++) {
       if (P.L[l].gate_inp.t != QType::F32 || P.L[l].gate_inp.rows != 384 || P.L[l].gate_inp.cols != 5120) {
-        all_bf16 = false; break;
+        all_bf16 = false;
+        break;
       }
-      const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
-      uint32_t lo = 0;
-      for (size_t i = 0; i < n_el; i++) lo |= (src[i] & 0xFFFFu);
-      if (lo != 0) all_bf16 = false;
+      layer_srcs[l] = (const uint32_t*)P.L[l].gate_inp.b.cpu();
     }
     if (all_bf16) {
-      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16");
-  for (int l = 0; l < cfg_.n_layers; l++) {
-        const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
-        uint16_t* dst = (uint16_t*)all.cpu() + (size_t)l * n_el;
-        for (size_t i = 0; i < n_el; i++) dst[i] = (uint16_t)(src[i] >> 16);
+      all_bf16 = router_layers_all_bf16_exact(layer_srcs.data(), cfg_.n_layers, n_el, parallel_router_init);
+    }
+    if (all_bf16) {
+      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16", false);
+      router_f32_to_bf16(layer_srcs.data(), (uint16_t*)all.cpu(), cfg_.n_layers, n_el, parallel_router_init);
+      for (int l = 0; l < cfg_.n_layers; l++) {
         P.L[l].gate_inp_bf16 = all.sub((size_t)l * n_el * 2, n_el * 2);
       }
     }
@@ -472,30 +481,12 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     const int R = 384, C = 5120, nb = C / 32;
     const size_t bb = pred_q4 ? 18 : 34;
     const size_t rb = (size_t)nb * bb;
-    Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w");
+    Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w", false);
     P.pred_w.resize(cfg_.n_layers);
+    std::vector<const float*> layer_srcs((size_t)cfg_.n_layers, nullptr);
+    for (int l = 0; l < cfg_.n_layers; l++) layer_srcs[l] = (const float*)P.L[l].gate_inp.b.cpu();
+    router_quantize_pred(layer_srcs.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4, parallel_router_init);
     for (int l = 0; l < cfg_.n_layers; l++) {
-      const float* src = (const float*)P.L[l].gate_inp.b.cpu();
-      uint8_t* dst = (uint8_t*)all.cpu() + (size_t)l * rb * R;
-      for (int r = 0; r < R; r++)
-        for (int b = 0; b < nb; b++) {
-          const float* x = src + (size_t)r * C + b * 32;
-          float amax = 0; for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
-          uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
-          if (pred_q4) {
-            float dd = amax / 7.f, id = dd > 0 ? 1.f / dd : 0.f;
-            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
-            for (int i = 0; i < 16; i++) {
-              int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
-              int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
-              blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
-            }
-          } else {
-            float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
-            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
-            for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
-          }
-        }
       W w; w.b = all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
       P.pred_w[l] = w;
     }
@@ -633,18 +624,25 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   breq.model_working_set = model_ws;
   breq.auto_arena = auto_arena;
 
-  // memory freed by a process that just exited takes a few seconds to show up: settle only if host RAM is the bottleneck
+  // memory freed by a process that just exited takes a moment to show up: settle only if host RAM is the bottleneck
   MemStatus ms0 = mem_status();
   breq.mem = ms0;
   ArenaBudgetResult budget = compute_arena_budget(breq);
   if (budget.host_clamped) {
-    for (int i = 0; i < 40; i++) {
-      usleep(250000);
-      MemStatus m1 = mem_status();
-      bool settled = m1.available < ms0.available + (256ull << 20);
-      ms0 = m1;
-      if (settled && i >= 3) break;
+    SettleConfig sc;
+    sc.planned = planned;
+    sc.headroom = headroom;
+    uint64_t settle_cap = auto_arena ? explicit_cap : (explicit_cap > 0 ? explicit_cap : kLegacyArenaCapBytes);
+    if (auto_arena && model_ws > 0) {
+      settle_cap = settle_cap > 0 ? std::min(settle_cap, model_ws) : model_ws;
     }
+    if (settle_cap == 0) {
+      settle_cap = budget.has_gpu_budget ? budget.gpu_allowed : kLegacyArenaCapBytes;
+    }
+    sc.cap = settle_cap;
+    sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
+    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
+    ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
     breq.mem = ms0;
     budget = compute_arena_budget(breq);
   }
@@ -1440,7 +1438,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     prof_.encode_ms += tenc.ms();
     e->commit();
     // Layer-0 token-ID prefetcher: overlap layer 0 expert reads with embed + layer 0 attention (~0.75 ms).
-    if (l0_pred_on && !tforce && !P.mem_pressure && (uint32_t)toks[0] < P.l0_tab.size()) {
+    if (l0_pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed) && (uint32_t)toks[0] < P.l0_tab.size()) {
       const auto& ent = P.l0_tab[(uint32_t)toks[0]];
       if (ent.tok == toks[0]) {
         int l0_ids[6];
@@ -1476,7 +1474,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       ExpertLease lease = cache_->ensure(l, rids_cur, 6);
       static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
       if (dbg_path) for (int k = 0; k < 6; k++) dbg_ids.push_back(rids_cur[k]);
-      const bool pf = pred_on && !tforce && !P.mem_pressure;
+      const bool pf = pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed);
       uint64_t* t = (uint64_t*)((char*)P.tbl.cpu() + (size_t)l * tbl_stride);
       for (int k = 0; k < 6; k++) for (int j = 0; j < 3; j++) t[k * 3 + j] = lease.views[k].gpu[j];
       if (dsync != 0 && !lease.ticket) {
@@ -1910,8 +1908,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if ((++P.dec_steps & 63) == 0) {
       MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
-      P.mem_pressure = swap_grew(P.mem_base, cur, 128ull << 20) ||
-                       (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+      P.mem_pressure.store(swap_grew(P.mem_base, cur, 128ull << 20) ||
+                           (cur.compressed > P.mem_base.compressed + (1024ull << 20)),
+                           std::memory_order_relaxed);
     }
     if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
       cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);
@@ -1954,47 +1953,14 @@ void Model::warmup_verify(int max_k) {
   auto& d = Device::get();
   V.ensure_init(cfg_, P.ast);
   // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
-  const int lim = std::min(std::max(max_k, 2), 8);
-  for (int nt : {2, 4, 6, 8}) {
-    if (nt - 2 >= lim) continue;
-    for (const char* qt : {"q6_k", "q5_k", "q8_0", "bf16", "f16", "f32"}) {
-      d.pipeline(std::string("q_mv_b_") + qt + "_r1_n" + std::to_string(nt));
-      if (nt <= 6) d.pipeline(std::string("q_mv_b_") + qt + "_r2_n" + std::to_string(nt));
+  // Derives routed expert quantization types from ExpertLayout and resolves pipelines across worker threads.
+  const auto pipelines = warmup_verify_pipelines(cache_->layout(), max_k);
+  const bool parallel_warmup = env_int("MACSEEK_PARALLEL_WARMUP", 1) != 0;
+  parallel_for_bounded(pipelines.size(), parallel_warmup, 0, [&](size_t idx) {
+    @autoreleasepool {
+      d.pipeline(pipelines[idx]);
     }
-    for (const char* qt : {"q6_k", "q8_0"}) {
-      d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r1_n" + std::to_string(nt));
-      d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r1_n" + std::to_string(nt));
-      if (nt <= 6) {
-        d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r2_n" + std::to_string(nt));
-        d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r2_n" + std::to_string(nt));
-      }
-    }
-    for (const char* qt : {"q4_0", "q8_0"}) {
-      if (nt == 2 || nt == 4) d.pipeline(std::string("q_mvn_") + qt + "_r2_n" + std::to_string(nt));
-    }
-  }
-  if (lim >= 5) {
-    d.pipeline("q_mvn_q4_0_r1_n8");
-    d.pipeline("q_mvn_q8_0_r1_n8");
-  }
-  for (const char* rq : {"iq1_s", "iq2_xxs"}) {
-    d.pipeline(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_u2_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
-    d.pipeline(std::string("q_moe_down_t_r_b_") + rq + "_r4");
-  }
-  d.pipeline("arch_router_fused_f32_n");
-  d.pipeline("arch_router_fused_bf16_n");
-  d.pipeline("arch_hc_step_n");
-  d.pipeline("arch_hc_post_pre_n");
-  d.pipeline("attn_idx_score_dec2_n");
-  d.pipeline("attn_idx_score_dec2_list_n");
-  d.pipeline("attn_dec_cand_union_n");
-  d.pipeline("attn_topk_compact");
-  d.pipeline("attn_topk_final");
-  d.pipeline("attn_topk_compact_u");
-  d.pipeline("attn_topk_final_u");
+  });
 }
 
 int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins, const float* draft_reach) {
@@ -2458,7 +2424,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   const double encode_ms = tenc.ms();
   e0.commit();
   static const float pf_reach_min = (float)env_f("MACSEEK_VERIFY_PF_REACH", 0.50);
-  if (l0_pred_on && !P.mem_pressure) {
+  if (l0_pred_on && !P.mem_pressure.load(std::memory_order_relaxed)) {
     int l0_ids[48], l0_cnt = 0;
     uint8_t seen[384] = {};
     for (int t = 0; t < n; t++) {
@@ -2500,7 +2466,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     return resolve_prefetch_policy(v_pf_env, slot_bytes);
   };
   auto prefetch_next_n = [&](int l) {
-    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure.load(std::memory_order_relaxed)) return;
     const PrefetchPolicy pf_pol = v_pf_policy_for(l + 1);
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
