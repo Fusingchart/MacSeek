@@ -89,42 +89,25 @@ kernel void arch_router_topk_vl(device const float* logits [[buffer(0)]],
   arch_topk6(logits + (ulong)t * ARCH_NEXP, b, p.route_scale, lane, ids + t * ARCH_TOPK, wts + t * ARCH_TOPK);
 }
 
-// Decode: fused F32 matvec x[5120] . W[384][5120] + top-6 in one dispatch (last threadgroup selects).
-// grid: n_groups threadgroups (384 % (n_groups) == 0), any T multiple of 32. Also writes logits [384].
-kernel void arch_router_fused(device const float* x [[buffer(0)]],
-                              device const float* W [[buffer(1)]],
-                              device const float* bias [[buffer(2)]],
-                              coherent(device) device float* logits [[buffer(3)]],
-                              device int* ids [[buffer(4)]],
-                              device float* wts [[buffer(5)]],
-                              device atomic_uint* counter [[buffer(6)]],
-                              constant ArchRouterParams& p [[buffer(7)]],
-                              uint g [[threadgroup_position_in_grid]],
-                              ushort tid [[thread_position_in_threadgroup]],
-                              ushort T [[threads_per_threadgroup]],
-                              ushort sg [[simdgroup_index_in_threadgroup]],
-                              ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint flag;
-  const ushort nsg = T / 32;
-  const uint rows = ARCH_NEXP / p.n_groups;
-  device const float4* xv = (device const float4*)x;
-  for (uint r = sg; r < rows; r += nsg) {
-    uint e = g * rows + r;
-    device const float4* wr = (device const float4*)(W + (ulong)e * ARCH_DIM);
-    float acc = 0.0f;
-    for (uint c = lane; c < ARCH_DIM / 4; c += 32) acc += dot(wr[c], xv[c]);
-    acc = simd_sum(acc);
-    if (lane == 0) logits[e] = acc;
-  }
-  if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
-  if (sg == 0) arch_topk6(logits, bias, p.route_scale, lane, ids, wts);
-  arch_reset_counter(counter, tid);
+// Weight-load helper for fused router matvec: F32 loads float4 directly; BF16 unpacks ushort4 via left-shift by 16.
+template <typename WT>
+static inline float4 arch_router_load_w4(device const WT* row, uint c);
+template <>
+inline float4 arch_router_load_w4<float>(device const float* row, uint c) {
+  return ((device const float4*)row)[c];
+}
+template <>
+inline float4 arch_router_load_w4<ushort>(device const ushort* row, uint c) {
+  return as_type<float4>(uint4(((device const ushort4*)row)[c]) << 16);
 }
 
-// Decode: exact BF16-packed router matvec (for F32 weights whose low 16 bits are all zero) + top-6.
-// Halves router DRAM traffic (7.86 MB -> 3.93 MB/layer) while producing bit-identical float32 values and dot order.
-kernel void arch_router_fused_bf16(device const float* x [[buffer(0)]],
-                                   device const ushort* W [[buffer(1)]],
+// Decode / speculative verify: fused matvec x[n][5120] . W[384][5120] + top-6 in one dispatch (last threadgroup selects).
+// MAX_T == 1: single-token decode (n_groups divides 384, any T multiple of 32). Also writes logits [384].
+// MAX_T == 8: exact multi-token verify (n <= 8, reads W once across all n tokens, requires T >= 256 / 8 simdgroups).
+// WT = float (F32) or ushort (exact BF16-packed weights whose low 16 bits are all zero, halving router DRAM traffic).
+template <typename WT, uint MAX_T>
+kernel void arch_router_fused_impl(device const float* x [[buffer(0)]],
+                                   device const WT* W [[buffer(1)]],
                                    device const float* bias [[buffer(2)]],
                                    coherent(device) device float* logits [[buffer(3)]],
                                    device int* ids [[buffer(4)]],
@@ -142,100 +125,52 @@ kernel void arch_router_fused_bf16(device const float* x [[buffer(0)]],
   device const float4* xv = (device const float4*)x;
   for (uint r = sg; r < rows; r += nsg) {
     uint e = g * rows + r;
-    device const ushort4* wr = (device const ushort4*)(W + (ulong)e * ARCH_DIM);
-    float acc = 0.0f;
-    for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
-      float4 wv = as_type<float4>(uint4(wr[c]) << 16);
-      acc += dot(wv, xv[c]);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0) logits[e] = acc;
-  }
-  if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
-  if (sg == 0) arch_topk6(logits, bias, p.route_scale, lane, ids, wts);
-  arch_reset_counter(counter, tid);
-}
-
-// Exact multi-token BF16 router (n <= 8): reads W ONCE across all n tokens; bit-identical to arch_router_fused_bf16.
-// Requires T >= 256 (8 simdgroups) so last group runs top-6 for all n tokens in parallel.
-kernel void arch_router_fused_bf16_n(device const float* x [[buffer(0)]],
-                                     device const ushort* W [[buffer(1)]],
-                                     device const float* bias [[buffer(2)]],
-                                     coherent(device) device float* logits [[buffer(3)]],
-                                     device int* ids [[buffer(4)]],
-                                     device float* wts [[buffer(5)]],
-                                     device atomic_uint* counter [[buffer(6)]],
-                                     constant ArchRouterParams& p [[buffer(7)]],
-                                     uint g [[threadgroup_position_in_grid]],
-                                     ushort tid [[thread_position_in_threadgroup]],
-                                     ushort T [[threads_per_threadgroup]],
-                                     ushort sg [[simdgroup_index_in_threadgroup]],
-                                     ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint flag;
-  const ushort nsg = T / 32;
-  const uint rows = ARCH_NEXP / p.n_groups;
-  const uint n = p.n_tokens;
-  device const float4* xv = (device const float4*)x;
-  for (uint r = sg; r < rows; r += nsg) {
-    uint e = g * rows + r;
-    device const ushort4* wr = (device const ushort4*)(W + (ulong)e * ARCH_DIM);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
-      float4 wv = as_type<float4>(uint4(wr[c]) << 16);
-      _Pragma("unroll") for (uint t = 0; t < 8; t++)
-        if (t < n) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
-    }
-    _Pragma("unroll") for (uint t = 0; t < 8; t++) {
-      if (t < n) {
-        float v = simd_sum(acc[t]);
-        if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+    device const WT* wr = W + (ulong)e * ARCH_DIM;
+    if constexpr (MAX_T == 1) {
+      float acc = 0.0f;
+      for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
+        acc += dot(arch_router_load_w4<WT>(wr, c), xv[c]);
+      }
+      acc = simd_sum(acc);
+      if (lane == 0) logits[e] = acc;
+    } else {
+      const uint n = p.n_tokens;
+      float acc[MAX_T] = {0};
+      for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
+        float4 wv = arch_router_load_w4<WT>(wr, c);
+        _Pragma("unroll") for (uint t = 0; t < MAX_T; t++)
+          if (t < n) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
+      }
+      _Pragma("unroll") for (uint t = 0; t < MAX_T; t++) {
+        if (t < n) {
+          float v = simd_sum(acc[t]);
+          if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+        }
       }
     }
   }
   if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
-  if (sg < n) arch_topk6(logits + (ulong)sg * ARCH_NEXP, bias, p.route_scale, lane, ids + sg * ARCH_TOPK, wts + sg * ARCH_TOPK);
+  if constexpr (MAX_T == 1) {
+    if (sg == 0) arch_topk6(logits, bias, p.route_scale, lane, ids, wts);
+  } else {
+    if (sg < p.n_tokens)
+      arch_topk6(logits + (ulong)sg * ARCH_NEXP, bias, p.route_scale, lane, ids + sg * ARCH_TOPK, wts + sg * ARCH_TOPK);
+  }
   arch_reset_counter(counter, tid);
 }
 
-// Exact multi-token F32 router fallback (n <= 8): reads W ONCE across all n tokens.
-kernel void arch_router_fused_f32_n(device const float* x [[buffer(0)]],
-                                    device const float* W [[buffer(1)]],
-                                    device const float* bias [[buffer(2)]],
-                                    coherent(device) device float* logits [[buffer(3)]],
-                                    device int* ids [[buffer(4)]],
-                                    device float* wts [[buffer(5)]],
-                                    device atomic_uint* counter [[buffer(6)]],
-                                    constant ArchRouterParams& p [[buffer(7)]],
-                                    uint g [[threadgroup_position_in_grid]],
-                                    ushort tid [[thread_position_in_threadgroup]],
-                                    ushort T [[threads_per_threadgroup]],
-                                    ushort sg [[simdgroup_index_in_threadgroup]],
-                                    ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint flag;
-  const ushort nsg = T / 32;
-  const uint rows = ARCH_NEXP / p.n_groups;
-  const uint n = p.n_tokens;
-  device const float4* xv = (device const float4*)x;
-  for (uint r = sg; r < rows; r += nsg) {
-    uint e = g * rows + r;
-    device const float4* wr = (device const float4*)(W + (ulong)e * ARCH_DIM);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
-      float4 wv = wr[c];
-      _Pragma("unroll") for (uint t = 0; t < 8; t++)
-        if (t < n) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
-    }
-    _Pragma("unroll") for (uint t = 0; t < 8; t++) {
-      if (t < n) {
-        float v = simd_sum(acc[t]);
-        if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
-      }
-    }
-  }
-  if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
-  if (sg < n) arch_topk6(logits + (ulong)sg * ARCH_NEXP, bias, p.route_scale, lane, ids + sg * ARCH_TOPK, wts + sg * ARCH_TOPK);
-  arch_reset_counter(counter, tid);
-}
+template [[host_name("arch_router_fused")]] kernel void arch_router_fused_impl<float, 1>(
+    device const float*, device const float*, device const float*, coherent(device) device float*, device int*,
+    device float*, device atomic_uint*, constant ArchRouterParams&, uint, ushort, ushort, ushort, ushort);
+template [[host_name("arch_router_fused_bf16")]] kernel void arch_router_fused_impl<ushort, 1>(
+    device const float*, device const ushort*, device const float*, coherent(device) device float*, device int*,
+    device float*, device atomic_uint*, constant ArchRouterParams&, uint, ushort, ushort, ushort, ushort);
+template [[host_name("arch_router_fused_f32_n")]] kernel void arch_router_fused_impl<float, 8>(
+    device const float*, device const float*, device const float*, coherent(device) device float*, device int*,
+    device float*, device atomic_uint*, constant ArchRouterParams&, uint, ushort, ushort, ushort, ushort);
+template [[host_name("arch_router_fused_bf16_n")]] kernel void arch_router_fused_impl<ushort, 8>(
+    device const float*, device const ushort*, device const float*, coherent(device) device float*, device int*,
+    device float*, device atomic_uint*, constant ArchRouterParams&, uint, ushort, ushort, ushort, ushort);
 
 // Prefill routing lists, pass 1: counts[e] = #entries (t,k) with ids[t*6+k] == e. grid: 48 x 256 (simdgroup/expert).
 kernel void arch_route_count(device const int* ids [[buffer(0)]],

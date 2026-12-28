@@ -144,8 +144,21 @@ struct MoePrefillArgs {
   int shared_dense = -1;
 };
 size_t moe_prefill_scratch_bytes(int total_entries, int n_tokens, int n_exp = 384);
-// Runs a one-time GPU probe (outside any caller Enc) to check whether the GPU's cooperative-tensor layout matches
-// q_coop_deq. Returns false when MACSEEK_MOEP_PATH != 1 or the layout differs (encode_moe_prefill falls back to path 0).
+// Pure path-selection policy for MoE prefill (shared with CPU unit tests):
+//   requested_path: MoePrefillArgs::path (-1 = use env_path, 0 = TG-memory, 1 = register dequant)
+//   env_path:       MACSEEK_MOEP_PATH (default 1)
+//   layout_check:   MACSEEK_MOEP_LAYOUT_CHECK != 0 (default true)
+//   probe_mismatches: invoked lazily only when effective path == 1 and layout_check is true;
+//                     returns 0 iff the GPU cooperative-tensor layout matches q_coop_deq.
+template <class ProbeFn>
+inline int select_moe_prefill_path(int requested_path, int env_path, bool layout_check, ProbeFn&& probe_mismatches) {
+  int path = requested_path >= 0 ? requested_path : env_path;
+  if (path == 1 && layout_check && probe_mismatches() != 0) path = 0;
+  return path;
+}
+// Runs a one-time GPU probe (outside any caller Enc, gated by MACSEEK_MOEP_LAYOUT_CHECK, default 1) to check whether
+// the GPU's cooperative-tensor layout matches q_coop_deq. Returns false when MACSEEK_MOEP_PATH != 1 or the layout
+// differs (encode_moe_prefill falls back to path 0).
 bool moe_prefill_layout_ok();
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a);
 
