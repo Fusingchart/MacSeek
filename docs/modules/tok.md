@@ -23,14 +23,14 @@ Worst cases (one 2 MB letter run / one 1 MB whitespace run) still 6-7 MB/s. Targ
 ## Tokenizer (`ms::tok::Tokenizer`)
 
 ```cpp
-auto tk = ms::tok::Tokenizer::load_from_gguf(path, &err);   // private GGUF reader, tokenizer.* keys only
+auto tk = ms::tok::Tokenizer::load_from_gguf(path, &err);   // reads tokenizer.* keys via ms::read_gguf_metadata
 std::vector<int32_t> ids = tk->encode(text, /*parse_special=*/true, /*add_bos=*/false);
 std::string_view bytes = tk->piece(id, /*special=*/true);    // raw bytes of one token
 std::string s = tk->decode(ids);
 ms::tok::StreamDecoder dec(*tk); out += dec.push(id); ... out += dec.flush();
 ```
-- Swap point for the shared GGUF parser: fill `ms::tok::VocabData` (tokens, token_type, merges, bos/eos, chat
-  template) from `src/gguf` and call `Tokenizer::init()`; `read_gguf_vocab()` is the private stand-in.
+- Uses the shared GGUF metadata reader (`ms::read_gguf_metadata` in `src/gguf`) via `read_gguf_vocab()` to fill
+  `ms::tok::VocabData` (tokens, token_type, merges, bos/eos, chat template) and call `Tokenizer::init()`.
 - `default_gguf_path()` = `$MACSEEK_GGUF` or the UD-IQ1_S split 00001 (5.8 MB; holds all metadata).
 - The contract is "same ids as `llama_tokenize(parse_special=true, add_special=false)`", because the llama.cpp
   logits oracle (SPEC §6 gate C) tokenizes that way. Details that matter for exactness:
