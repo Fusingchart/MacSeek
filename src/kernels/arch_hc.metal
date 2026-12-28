@@ -18,7 +18,7 @@ struct ArchHcParams {
   int iters;
   uint fused;       // decode: 1 = last threadgroup runs the tail (single dispatch), 0 = separate finalize dispatch
   uint has_pre;     // 0: skip hc_pre + RMSNorm (x_out untouched), e.g. the post-only step before engram
-  uint safe_inplace;  // decode step: write h_out only after every simdgroup has read h_in (h_out == h_in race fix)
+  uint inplace;       // decode step: h_out aliases h_in; write h_out only after every simdgroup has read h_in
   uint row_splits;    // decode step: threadgroups per dim chunk, each computing 24/row_splits mix rows (h_out != h_in)
 };
 
@@ -113,7 +113,7 @@ inline void arch_hc_step_body(device const float* h_in,
       }
     }
     if (sg == 0 && main_split) {
-      if (p.has_post && !p.safe_inplace)
+      if (p.has_post && !p.inplace)
         for (uint i = 0; i < 4; i++) ((device float4*)h_out)[i * (ARCH_DIM / 4) + dv] = hn[i];
       float4 xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
       if (p.has_pre) ((coherent(device) device float4*)x_out)[dv] = xp;
@@ -121,10 +121,10 @@ inline void arch_hc_step_body(device const float* h_in,
       ssx += dot(xp, xp);
     }
   }
-  // h_out usually aliases h_in (decode updates h in place) and every simdgroup reads all of h_in above: simdgroup 0
-  // must not overwrite an element before the others have read it. Safe mode: wait for all simdgroups, then simdgroup 0
-  // recomputes h_new (same arithmetic -> same values) and stores it. (Unsafe legacy mode: MACSEEK_ARCH_HC_SAFE=0.)
-  if (p.has_post && p.safe_inplace) {
+  // h_out may alias h_in (decode updates h in place) and every simdgroup reads all of h_in above: simdgroup 0
+  // must not overwrite an element before the others have read it. Wait for all simdgroups, then simdgroup 0
+  // recomputes h_new (same arithmetic -> same values) and stores it.
+  if (p.has_post && p.inplace) {
     threadgroup_barrier(mem_flags::mem_none);
     if (sg == 0 && main_split)
       for (uint c = lane; c < nv; c += 32) {
@@ -383,13 +383,4 @@ kernel void arch_hc_mixes_rows(device const float* h [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0) arch_hc_split(raw, rstd_h[t], mix_out + (ulong)t * ARCH_MIX, scale, base, lane, p.iters, p.hc_eps,
                              lane < 16);
-}
-
-// dspark helper: mean over the hc copies. out[t][d] = mean_j h[t][j][d]. grid: n*5120 threads.
-kernel void arch_hc_mean(device const float* h [[buffer(0)]], device float* out [[buffer(1)]],
-                         constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  if (i >= n * ARCH_DIM) return;
-  uint t = i / ARCH_DIM, d = i - t * ARCH_DIM;
-  device const float* hp = h + (ulong)t * ARCH_HCD + d;
-  out[i] = 0.25f * (hp[0] + hp[ARCH_DIM] + hp[2 * ARCH_DIM] + hp[3 * ARCH_DIM]);
 }
