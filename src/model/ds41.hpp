@@ -11,6 +11,7 @@
 #include "kernels/quant_types.hpp"
 #include "model/config.hpp"
 #include "model/engram_hash.hpp"
+#include "model/telemetry.hpp"
 #include "model/vision.hpp"
 
 namespace ms {
@@ -151,6 +152,16 @@ class Model {
   std::string stats_report() const;
   ExpertCache& experts() { return *cache_; }
 
+  // Read-only telemetry accessors (no mutation of inference state).
+  const EngramFetcher* engram() const { return ef_.get(); }
+  bool engram_external() const { return engram_g_ != nullptr; }
+  const std::string& engram_filename() const { return engram_filename_; }
+  const Weights* weights() const { return w_.get(); }
+  const TokenEmbd* token_embd() const { return te_.get(); }
+  const QuantProfile& quant_profile() const { return quant_profile_; }
+  const MemStatus& mem_base() const;
+  bool mem_pressure() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> p_;
@@ -170,6 +181,8 @@ class Model {
                   const VlSpan* vl_spans = nullptr, int n_vl_spans = 0, int chunk_offset = 0);
   std::unique_ptr<Gguf> g_;
   std::unique_ptr<Gguf> engram_g_;  // optional external Engram GGUF (must outlive ef_)
+  std::string engram_filename_;
+  QuantProfile quant_profile_;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<TokenEmbd> te_;
   std::unique_ptr<ExpertCache> cache_;

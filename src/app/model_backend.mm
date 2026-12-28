@@ -6,8 +6,12 @@
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "model/telemetry.hpp"
 #include "sample/sampling.hpp"
+#include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/memguard.hpp"
+#include "store/weights.hpp"
 #include "tok/json.hpp"
 
 namespace ms {
@@ -50,6 +54,12 @@ std::string ModelBackend::status_json() const {
   uint64_t arena_bytes = 0;
   int arena_slots = 0, arena_pinned = 0;
   bool arena_resident = false;
+  bool has_engram = false;
+  EngramStats est{};
+  bool has_mem = false;
+  MemStatus mem_cur{};
+  MemStatus mem_base{};
+  bool mem_press = false;
   if (m_) {
     const ExpertCache& ec = m_->experts();
     cs = ec.total_stats();
@@ -57,6 +67,23 @@ std::string ModelBackend::status_json() const {
     arena_slots = ec.n_slots();
     arena_pinned = ec.n_pinned();
     arena_resident = ec.arena_resident();
+    if (const EngramFetcher* ef = m_->engram()) {
+      est = ef->stats();
+      has_engram = true;
+    }
+    {
+      std::lock_guard<std::mutex> mg(mem_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
+        mem_cached_ = mem_status();
+        mem_cached_at_ = now;
+        mem_cached_valid_ = true;
+      }
+      mem_cur = mem_cached_;
+    }
+    mem_base = m_->mem_base();
+    mem_press = m_->mem_pressure();
+    has_mem = true;
   }
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
@@ -104,7 +131,37 @@ std::string ModelBackend::status_json() const {
   sp.set("drafts_accepted", json::Value((long long)drafts_acc_));
   sp.set("drafts_proposed", json::Value((long long)drafts_prop_));
   r.set("spec", std::move(sp));
+  if (has_engram) r.set("engram", ds41::build_engram_stats_json(est));
+  if (has_mem) r.set("memory", ds41::build_memory_stats_json(mem_cur, mem_base, mem_press));
   return r.dump();
+}
+
+json::Value ModelBackend::props_extra() const {
+  if (!m_) return json::Value();
+  ds41::EngramPropsInfo einfo;
+  const ds41::EngramPropsInfo* einfo_ptr = nullptr;
+  if (const EngramFetcher* ef = m_->engram()) {
+    einfo.external = m_->engram_external();
+    einfo.filename = m_->engram_filename();
+    einfo.type = type_name(ef->type());
+    einfo.cache_bytes = ef->options().cache_bytes;
+    einfo.mode = engram_mode_name(ef->options().mode);
+    einfo.threads = ef->options().threads;
+    einfo.nocache = ef->options().nocache;
+    einfo.row_bytes = ef->row_bytes();
+    einfo.n_rows = ef->n_rows();
+    einfo_ptr = &einfo;
+  }
+  ds41::DenseWeightsInfo dinfo;
+  const ds41::DenseWeightsInfo* dinfo_ptr = nullptr;
+  if (const Weights* w = m_->weights()) {
+    dinfo.bytes = w->bytes();
+    dinfo.arena_bytes = w->arena_bytes();
+    dinfo.locked = w->locked();
+    dinfo.token_embd_resident = w->has_token_embd();
+    dinfo_ptr = &dinfo;
+  }
+  return ds41::build_props_telemetry(m_->quant_profile(), einfo_ptr, dinfo_ptr);
 }
 
 server::BackendCapabilities ModelBackend::capabilities() const {

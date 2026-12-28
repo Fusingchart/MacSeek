@@ -311,6 +311,9 @@ function createHarness(initialMsgs = [], opts = {}) {
     "e-hit-rate", "e-hit-prog", "e-hit-bar", "e-hits-misses", "e-evictions", "e-prefetch",
     "e-residency", "e-arena", "e-slots", "e-ssd-read", "e-io-stall",
     "e-spec-status", "e-spec-steps", "e-spec-drafts", "e-spec-acc",
+    "e-pressure", "e-engram", "e-memory", "e-quant",
+    "d-engram-cache", "d-engram-src", "d-engram-fetch", "d-q-rgu", "d-q-rd",
+    "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
     "api-base", "api-curl",
@@ -821,6 +824,110 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("memory pressure banner ignores pre-existing OS swap and triggers only on pressure or swap growth", async () => {
+  const h = createHarness();
+  const GIB = 1073741824;
+  const alertEl = h.byId.get("e-pressure");
+
+  // Pre-existing OS swap (swap_used > 0, swap_delta == 0, pressure == false) must NOT trigger banner.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      phase: "idle",
+      model: "deepseek-v4.1-flash",
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: {},
+      memory: {
+        total: 64 * GIB,
+        available: 14 * GIB,
+        wired: 40 * GIB,
+        compressed: 2 * GIB,
+        swap_used: 2 * GIB,
+        swap_total: 4 * GIB,
+        self_footprint: 44 * GIB,
+        pressure: false,
+        swap_delta: 0,
+        compressed_delta: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, true, "Pre-existing OS swap with swap_delta=0 must not trigger MEMORY PRESSURE");
+
+  // Swap growth (swap_delta > 0) MUST trigger banner.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      phase: "decode",
+      decode_tok_s: 12.5,
+      model: "deepseek-v4.1-flash",
+      context_used: 512,
+      context_max: 200000,
+      requests: 2,
+      last: {},
+      memory: {
+        total: 64 * GIB,
+        available: 8 * GIB,
+        wired: 44 * GIB,
+        compressed: 3 * GIB,
+        swap_used: 2.25 * GIB,
+        swap_total: 4 * GIB,
+        self_footprint: 45 * GIB,
+        pressure: true,
+        swap_delta: 0.25 * GIB,
+        compressed_delta: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Swap growth must display MEMORY PRESSURE banner");
+  assert.ok(alertEl.textContent.includes("SWAP +0.25 GIB"));
+});
+
+test("loadProps renders both BackendCapabilities and Engram/quant telemetry", async () => {
+  const h = createHarness();
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      n_ctx: 200000,
+      default_max_tokens: 4096,
+      modalities: { vision: true },
+      vision_loaded: true,
+      vision_limits: { max_images_per_request: 4 },
+      speculation: { enabled: true, spec_k: 4 },
+      quant_profile: {
+        routed_gate_up: ["IQ1_S", "IQ2_XXS"],
+        routed_down: ["IQ2_S"],
+        shared: ["Q6_K"],
+        token_embd: "Q6_K",
+        engram: "IQ4_NL",
+      },
+      engram: {
+        external: true,
+        filename: "engram.gguf",
+        type: "IQ4_NL",
+        cache_bytes: 512 * 1048576,
+        mode: "exact",
+        threads: 16,
+      },
+      dense_weights: {
+        bytes: 6 * 1073741824,
+        locked: true,
+        token_embd_resident: false,
+      },
+    }),
+  }));
+  await h.api.loadProps();
+  assert.equal(h.byId.get("e-vision").textContent, "ON · MAX 4 IMG");
+  assert.equal(h.byId.get("e-spec").textContent, "ON · K=4");
+  assert.equal(h.byId.get("e-quant").textContent, "IQ1_S+ / IQ4_NL · EXT");
+  assert.equal(h.byId.get("d-engram-cache").textContent, "512 MIB · EXACT · 16T");
+  assert.equal(h.byId.get("d-dense").textContent, "6.00 GIB · WIRED (MLOCK)");
 });
 
 test("sidebar tabs support roving-tabindex ArrowLeft/ArrowRight/Home/End navigation", () => {

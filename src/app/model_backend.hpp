@@ -2,6 +2,7 @@
 // Model-backed generation for `macseek serve`: prefix reuse of the sequence state, CPU sampling with the common
 // OpenAI / llama.cpp parameters, live status for GET /v1/stats.
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -31,6 +32,7 @@ class ModelBackend : public server::Backend {
   server::GenStats last_stats() const override;
   server::GenError last_error() const override;
   std::string status_json() const override;
+  json::Value props_extra() const override;
   int max_context() const override { return max_ctx_; }
   server::BackendCapabilities capabilities() const override;
 
@@ -67,6 +69,12 @@ class ModelBackend : public server::Backend {
   bool spec_active_ = false;
   int spec_steps_ = 0;
   long drafts_acc_ = 0, drafts_prop_ = 0;
+
+  // Guarded separately from smu_ so /v1/stats mem_status() syscalls never stall decode steps.
+  mutable std::mutex mem_mu_;
+  mutable std::chrono::steady_clock::time_point mem_cached_at_{};
+  mutable bool mem_cached_valid_ = false;
+  mutable MemStatus mem_cached_{};
 };
 
 }  // namespace ms

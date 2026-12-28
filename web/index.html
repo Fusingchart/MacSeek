@@ -453,7 +453,22 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
 .row-btns button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: var(--hair); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; }
-.kv span { padding: 5px 10px; min-width: 0; overflow-wrap: anywhere; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
+.kv span { padding: 5px 10px; min-width: 0; overflow-wrap: anywhere; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }
+.alert { border-top: var(--hair); background: var(--ink); color: var(--paper); padding: 6px 10px;
+  font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums; }
+.alert[hidden] { display: none; }
+details.diag { border-top: var(--hair); }
+details.diag summary { cursor: pointer; padding: 6px 10px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase;
+  letter-spacing: .1em; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+details.diag summary::-webkit-details-marker { display: none; }
+details.diag summary::after { content: "+"; font-weight: 700; }
+details.diag[open] summary::after { content: "−"; }
+details.diag[open] summary { background: var(--ink); color: var(--paper); }
+details.diag summary:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+details.diag[open] summary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+details.diag .kv { font-size: var(--fs-2xs); }
+details.diag .kv span:first-child { color: var(--mute); }
+details.diag .kv span + span { font-weight: 500; }
 button.api { display: flex; align-items: center; width: 100%; border: none; border-top: var(--hair); background: var(--paper);
   padding: 8px 10px; font-size: var(--fs-xs); text-align: left; word-break: break-all; cursor: copy; position: relative; }
 button.api code { font: inherit; word-break: break-all; }
@@ -471,6 +486,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .msg .tools button,
   .msg .tools .branch-pos,
   details.think summary,
+  details.diag summary,
   .seg button,
   .row-btns button,
   .schema-bar button,
@@ -539,7 +555,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
-  .msg.user .who {
+  .msg.user .who,
+  .alert {
     forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
@@ -569,7 +586,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .msg-thumb:focus-visible,
   .msg .tools button:focus-visible,
   .body pre .pre-head button:focus-visible,
-  details.think summary:focus-visible {
+  details.think summary:focus-visible,
+  details.diag summary:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
@@ -726,6 +744,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       </section>
     </div>
     <div class="tabpanel" id="tab-engine" role="tabpanel" aria-labelledby="tab-btn-engine" hidden>
+      <div class="alert" id="e-pressure" role="status" hidden>MEMORY PRESSURE</div>
       <section>
         <h2><span>01</span><em>RUNTIME</em></h2>
         <div class="tkv"><span class="k">PHASE</span><span class="v strong" id="e-phase">—</span></div>
@@ -762,8 +781,26 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
         <div class="tkv"><span class="k">DRAFTS</span><span class="v" id="e-spec-drafts">—</span></div>
         <div class="tkv"><span class="k">ACCEPTANCE</span><span class="v" id="e-spec-acc">—</span></div>
       </section>
+      <section id="engine-section">
+        <h2><span>05</span><em>ENGRAM · MEMORY · QUANT</em></h2>
+        <div class="tkv"><span class="k">ENGRAM</span><span class="v" id="e-engram">—</span></div>
+        <div class="tkv"><span class="k">MEMORY</span><span class="v" id="e-memory">—</span></div>
+        <div class="tkv"><span class="k">QUANT</span><span class="v" id="e-quant">—</span></div>
+        <details class="diag" id="e-diag">
+          <summary><span>DIAGNOSTICS</span></summary>
+          <div class="kv"><span>Engram Cache</span><span id="d-engram-cache">—</span></div>
+          <div class="kv"><span>Engram Source</span><span id="d-engram-src">—</span></div>
+          <div class="kv"><span>Engram Fetch</span><span id="d-engram-fetch">—</span></div>
+          <div class="kv"><span>Routed Gate/Up</span><span id="d-q-rgu">—</span></div>
+          <div class="kv"><span>Routed Down</span><span id="d-q-rd">—</span></div>
+          <div class="kv"><span>Shared / Embd</span><span id="d-q-she">—</span></div>
+          <div class="kv"><span>Dense Weights</span><span id="d-dense">—</span></div>
+          <div class="kv"><span>macOS RAM</span><span id="d-ram">—</span></div>
+          <div class="kv"><span>Compressed / Avail</span><span id="d-comp">—</span></div>
+        </details>
+      </section>
       <section>
-        <h2><span>05</span><em>STORAGE</em></h2>
+        <h2><span>06</span><em>STORAGE</em></h2>
         <div class="tkv"><span class="k">STORE</span><span class="v" id="e-storage">IDB · 0 B</span></div>
         <div class="row-btns single"><button type="button" id="sidebar-export-json">EXPORT TRANSCRIPT JSON</button></div>
       </section>
@@ -3203,6 +3240,8 @@ newchat.addEventListener("click", () => {
 // ---------- engine status ----------
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const fmtInt = (v) => isNum(v) ? Math.round(v).toLocaleString() : "—";
+const GIB = 1073741824;
+const fmtGiB = (b, d = 1) => (Number(b || 0) / GIB).toFixed(d);
 function fmtBinaryBytes(b) {
   if (!isNum(b) || b < 0) return "—";
   if (b >= 1073741824) {
@@ -3213,9 +3252,70 @@ function fmtBinaryBytes(b) {
   if (b >= 1024) return (b / 1024).toFixed(1) + " KIB";
   return Math.round(b).toLocaleString() + " B";
 }
+function fmtDecimalBytes(b) {
+  const n = Number(b || 0);
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + " KB";
+  return n + " B";
+}
+function fmtMiB(b) {
+  const n = Number(b || 0);
+  if (n <= 0) return "OFF";
+  if (n >= GIB && n % GIB === 0) return (n / GIB) + " GIB";
+  return Math.round(n / 1048576) + " MIB";
+}
+function fmtQuant(v) {
+  if (Array.isArray(v)) return v.length ? v.join(" / ") : "—";
+  return typeof v === "string" && v ? v : "—";
+}
 function fmtMs(ms) {
   if (!isNum(ms) || ms < 0) return "—";
   return ms >= 1000 ? (ms / 1000).toFixed(2) + " S" : Math.round(ms).toLocaleString() + " MS";
+}
+function setText(sel, val) {
+  const el = $(sel);
+  if (el) el.textContent = val;
+}
+function renderTelemetryProps(p) {
+  const qp = p && p.quant_profile && typeof p.quant_profile === "object" ? p.quant_profile : null;
+  const eg = p && p.engram && typeof p.engram === "object" ? p.engram : null;
+  const dw = p && p.dense_weights && typeof p.dense_weights === "object" ? p.dense_weights : null;
+  if (qp) {
+    const rguList = Array.isArray(qp.routed_gate_up) ? qp.routed_gate_up : (qp.routed_gate_up ? [qp.routed_gate_up] : []);
+    const rguShort = rguList.length > 1 ? `${rguList[0]}+` : (rguList[0] || "—");
+    const engShort = qp.engram || (eg && eg.type) || "—";
+    setText("#e-quant", `${rguShort} / ${engShort}${eg && eg.external ? " · EXT" : ""}`);
+    setText("#d-q-rgu", fmtQuant(qp.routed_gate_up));
+    setText("#d-q-rd", fmtQuant(qp.routed_down));
+    setText("#d-q-she", `${fmtQuant(qp.shared)} / ${qp.token_embd || "—"}`);
+  } else {
+    setText("#e-quant", "—");
+    setText("#d-q-rgu", "—");
+    setText("#d-q-rd", "—");
+    setText("#d-q-she", "—");
+  }
+  if (eg) {
+    const mode = String(eg.mode || "—").toUpperCase();
+    const thr = eg.threads != null ? `${eg.threads}T` : "—";
+    setText("#d-engram-cache", `${fmtMiB(eg.cache_bytes)} · ${mode} · ${thr}`);
+    const srcEl = $("#d-engram-src");
+    if (srcEl) {
+      const etype = eg.type || (qp && qp.engram) || "—";
+      srcEl.textContent = `${eg.external ? "EXTERNAL GGUF" : "EMBEDDED"} (${etype})`;
+      srcEl.title = eg.filename || "";
+    }
+  } else {
+    setText("#d-engram-cache", "—");
+    setText("#d-engram-src", "—");
+  }
+  if (dw) {
+    const lockTxt = dw.locked ? "WIRED (MLOCK)" : "UNLOCKED";
+    const embTxt = dw.token_embd_resident ? " · EMBD" : "";
+    setText("#d-dense", `${fmtGiB(dw.bytes, 2)} GIB · ${lockTxt}${embTxt}`);
+  } else {
+    setText("#d-dense", "—");
+  }
 }
 async function refreshStats() {
   try {
@@ -3312,6 +3412,44 @@ async function refreshStats() {
       ? `${Math.round(sp.drafts_accepted).toLocaleString()} / ${Math.round(sp.drafts_proposed).toLocaleString()}` : "—";
     $("#e-spec-acc").textContent = isNum(sp.drafts_proposed) && sp.drafts_proposed > 0 && isNum(sp.drafts_accepted)
       ? `${((100 * sp.drafts_accepted) / sp.drafts_proposed).toFixed(1)}%` : "—";
+
+    // 05 ENGRAM & MEMORY
+    const eg = s.engram && typeof s.engram === "object" ? s.engram : null;
+    if (eg) {
+      const hitPct = eg.unique > 0 ? (Number(eg.hit_rate || 0) * 100).toFixed(1) : "0.0";
+      setText("#e-engram", `${hitPct}% HIT · ${fmtDecimalBytes(eg.bytes_read || 0)}`);
+      const avgMs = eg.requests > 0 ? (Number(eg.fetch_ms || 0) / eg.requests).toFixed(2) : "0.00";
+      setText("#d-engram-fetch", `${avgMs} MS AVG · ${Number(eg.reads || 0).toLocaleString()} READS`);
+    } else {
+      setText("#e-engram", "—");
+      setText("#d-engram-fetch", "—");
+    }
+
+    const mem = s.memory && typeof s.memory === "object" ? s.memory : null;
+    const alertEl = $("#e-pressure");
+    if (mem && mem.total > 0) {
+      const swapUsed = Number(mem.swap_used || 0);
+      const swapDelta = Number(mem.swap_delta || 0);
+      const compDelta = Number(mem.compressed_delta || 0);
+      const tail = swapUsed > 0 ? ` · ${fmtGiB(swapUsed, 2)}G SWAP` : ` · ${fmtGiB(mem.available, 1)}G AVAIL`;
+      setText("#e-memory", `${fmtGiB(mem.self_footprint, 1)} / ${fmtGiB(mem.total, 1)} GIB${tail}`);
+      setText("#d-ram", `FOOTPRINT ${fmtGiB(mem.self_footprint, 1)}G · WIRED ${fmtGiB(mem.wired, 1)}G`);
+      setText("#d-comp", `${fmtGiB(mem.compressed, 1)}G COMP · ${fmtGiB(mem.available, 1)}G AVAIL`);
+      const stressed = Boolean(mem.pressure) || swapDelta > 0;
+      if (alertEl) {
+        alertEl.hidden = !stressed;
+        if (stressed) {
+          if (swapDelta > 0) alertEl.textContent = `MEMORY PRESSURE · SWAP +${fmtGiB(swapDelta, 2)} GIB`;
+          else if (compDelta > 0) alertEl.textContent = `MEMORY PRESSURE · COMP +${fmtGiB(compDelta, 1)} GIB`;
+          else alertEl.textContent = "MEMORY PRESSURE";
+        }
+      }
+    } else {
+      setText("#e-memory", "—");
+      setText("#d-ram", "—");
+      setText("#d-comp", "—");
+      if (alertEl) alertEl.hidden = true;
+    }
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
   }
@@ -3404,6 +3542,7 @@ async function loadProps() {
     const visionChanged = applyVisionProps(p);
     renderApiBox();
     renderCapabilities();
+    renderTelemetryProps(p);
     if (visionChanged) {
       attachErrDismissed = false;
       renderTray();
