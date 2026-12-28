@@ -1,7 +1,7 @@
 # Module `arch` — model-specific small kernels
 
 Hyper-connections (hc_post / hc_mixes + Sinkhorn / hc_pre + RMSNorm), MoE router, engram (CPU hashing, GPU gate,
-IQ4_NL row dequant), token embedding (Q6_K row dequant), argmax / Gumbel / top-k sampling, log_softmax and RMSNorm.
+9-format row dequant), token embedding (5-format row dequant), argmax / Gumbel / top-k sampling, log_softmax and RMSNorm.
 Decode (1 token) and prefill (n tokens) variants. All kernels have CPU references and ctests.
 
 Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_{common.h,hc,router,engram,sample}.metal`
@@ -52,7 +52,6 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
   kernel (n < 8). The last tile shifts back to stay in bounds.
 - Multi-token exact verify (`exact_verify = true`, `n = 2..8`): `arch_hc_step_n` co-schedules all `n` tokens on the
   same dim chunk so the 2 MB `hc_*_fn` weights stay L2-hot across tokens (`-0.7 ms` K=4, `-1.3 ms` K=6, 0-ULP exact).
-- `encode_hc_mean(h, out, n)`: mean over the copies (dspark main_hidden).
 
 ### Router
 - `encode_router_fused(x, W=ffn_gate_inp [384][5120] BF16|F32, bias=exp_probs_b, ids, w, scratch, bf16)`: decode.
@@ -84,13 +83,17 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 - `encode_engram_gate(h [n][4][5120] in/out, kv [n][25600], w = engram_gate [4][5120], n, scratch, gate_out = {}, vl_mask = {})`.
   kv is the engram_kv matvec output (quant module, Q6_K 6144→25600): key [4][5120], then value [5120]. One group of 1024
   threads per token. Optional `vl_mask [n]` (uchar): non-zero entries shut the gate on image-span tokens.
-- `encode_iq4nl_rows(src, row_stride, dst, n_rows)`: 144-byte IQ4_NL rows → F32 [n_rows][256]. The format is 8
-  blocks of {f16 d, u8 qs[16]}: value j = d·kv[qs[j]&15], value j+16 = d·kv[qs[j]>>4], with kv = kvalues_iq4nl. For
-  one token, pass its 24 rows in hash-column order and the output is the 6144-vector `embed(hash_ids).flatten(-2)`.
+- `encode_engram_rows(gtype, src, row_stride, dst, n_rows)` (predicate `engram_row_supported(gtype)`): dequantizes 256-value
+  Engram rows into F32 `[n_rows][256]` across all 9 supported formats: `IQ4_NL` (144 B), `Q2_K` (84 B), `Q3_K` (110 B),
+  `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (272 B), `BF16` (512 B), and `F8_E4M3` (256 B). `encode_iq4nl_rows`
+  is a convenience wrapper for `IQ4_NL` (8 blocks of `{f16 d, u8 qs[16]}`). For one token, pass its 24 rows in hash-column
+  order and the output is the 6144-vector `embed(hash_ids).flatten(-2)`.
 
 ### Embedding
-- `encode_embed_q6k(rows, row_stride, h, n, copies=4)`: raw Q6_K token_embd rows (4200 B, from pread/mmap into any
-  shared buffer) → `h [n][copies][5120]`. copies = 4 does the hc expand.
+- `encode_embed(gtype, rows, row_stride, h, n, copies=4)` (predicate `embed_supported(gtype)`): raw `token_embd` rows
+  (from pread/mmap into any shared buffer) → `h [n][copies][5120]` (`copies = 4` does the hc expand) across all 5 supported
+  formats: `Q6_K` (4200 B), `Q5_K` (3520 B), `Q8_0` (5440 B), `BF16` (10240 B), and `F16` (10240 B). `encode_embed_q6k` is
+  a convenience wrapper for `Q6_K`.
 - `encode_vl_embed(h, vl_emb, vl_pos, n_vl, copies=4)`: overwrites image-span token positions `vl_pos[0..n_vl)` in
   `h [n][copies][5120]` with projector embeddings `vl_emb [n_vl][5120]` (broadcast across `copies`).
 
@@ -136,7 +139,7 @@ simdgroup per row when dim ≤ 128, or when dim ≤ 1024 and rows ≥ 16. Stride
 |---|---|
 | test_arch_hc | decode fused (T = 128/256/512/1024) / split / rows, with/without post and mixes; 12-step chained decode vs the CPU chain; 300-dispatch race/determinism stress (bit-identical); prefill rows / mma8 / mma32 for n = 2, 7, 8, 31, 32, 37, 256, plus forced variants; real blk.0 hc_attn weights with real token embeddings |
 | test_arch_router | top-6 for n = 1, 5, 2048 incl. the softplus threshold/tiny branches (near-ties accepted only if the key gap < 1e-5); route lists bit-exact vs CPU for n=2048; fused decode router for G = 24/48/96/384, synthetic and real blk.0 ffn_gate_inp + exp_probs_b; 300-dispatch stress |
-| test_arch_engram | engram gate n = 1/3/33 with real engram_gate weights; IQ4_NL rows bit-exact (synthetic + real table rows incl. the first/last row); Q6_K embedding bit-exact (synthetic + real token_embd rows), 4 copies and 1 copy |
+| test_arch_engram | engram gate n = 1/3/33 with real engram_gate weights; all 9 `engram_row_supported` formats bit-exact (synthetic + real IQ4_NL table rows incl. first/last row, strided Q3_K, exhaustive all-256-value F8_E4M3); all 5 `embed_supported` formats (`Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`) bit-exact for 4 copies and 1 copy (incl. real Q6_K token_embd rows) |
 | test_arch_sample | argmax incl. ties, edges, chunk-boundary ties, multi-row, 300-dispatch stress; Gumbel sampling chi² vs softmax(l/T); top-64 + lse exact vs CPU (incl. ties); CPU top-p frequencies; log_softmax (incl. in place); rmsnorm dims 128…20480 strided |
 | test_arch_engram_hash | streaming/chunked/masked hashing vs an independent whole-sequence implementation; state/hash_from/set_history round trips; real metadata (consecutive primes, global offsets, multipliers); golden hashes from the Python port. `--dump tokens split` mode is used by the Python cross-check |
 
@@ -179,7 +182,8 @@ Prefill (per token, chunk 256 / 2048): hc_step (post_pre + mma32) 1.16 / 1.34 µ
   GEMM reads h again. Fusing the post into the GEMM's A-tile load would save one pass (~0.4 ms per chunk per step).
 - top-k (95 µs) does 64 rounds of threadgroup argmax. That is fine for top-p sampling. Temperature-only sampling
   should use Gumbel `encode_argmax` (5 µs).
-- `encode_router_fused` handles 1 token only. Verify blocks (n ≤ 16) use the matvec_n module + `encode_router_topk`.
+- `encode_router_fused` handles 1 token; multi-token verify blocks (`n <= 8`) use `encode_router_fused_n` (0-ULP bit-exact),
+  while larger batches / prefill use matmul + `encode_router_topk`.
 - Image-span tokens are masked in both CPU hashing (`EngramHasher::hash` `mask` = false blocks n-grams) and GPU gating
   (`encode_engram_gate` optional `vl_mask` [n] uchar shuts the gate wherever `vl_mask[t] != 0`).
 - The reference casts dequantized engram rows to bf16 before `wkv`. That is not simulated: IQ4_NL values are passed
