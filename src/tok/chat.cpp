@@ -1,5 +1,6 @@
 #include "tok/chat.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
