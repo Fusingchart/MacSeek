@@ -234,6 +234,9 @@ function createHarness(initialMsgs = []) {
   ]) {
     makeEl(id, id === "input" || id === "system" ? "textarea" : id === "composer" ? "form" : "div");
   }
+  for (const id of ["api-base", "api-curl"]) {
+    byId.get(id).appendChild(new MockElement("code"));
+  }
 
   const storage = new Map();
   if (initialMsgs.length) {
@@ -250,7 +253,12 @@ function createHarness(initialMsgs = []) {
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
-      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+      if (sel.startsWith("#")) {
+        const parts = sel.trim().split(/\s+/);
+        let cur = byId.get(parts[0].slice(1)) || null;
+        for (let i = 1; i < parts.length && cur; i++) cur = cur.querySelector(parts[i]);
+        return cur;
+      }
       return null;
     },
     querySelectorAll: () => [],
@@ -635,7 +643,7 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(uNode.dataset.i, "0");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button data-act="edit" data-i="0">EDIT</button><button data-act="del" data-i="0">DELETE</button></div>'
+    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0">EDIT</button><button type="button" data-act="del" data-i="0">DELETE</button></div>'
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
@@ -650,6 +658,6 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button data-act="copy" data-i="1">COPY</button><button data-act="regen" data-i="1">REGEN</button><button data-act="del" data-i="1">DELETE</button></div>'
+    '<div class="tools"><button type="button" data-act="copy" data-i="1">COPY</button><button type="button" data-act="regen" data-i="1">REGEN</button><button type="button" data-act="del" data-i="1">DELETE</button></div>'
   );
 });

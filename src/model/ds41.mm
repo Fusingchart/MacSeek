@@ -3,6 +3,7 @@
 #include "model/ds41.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -650,23 +651,30 @@ bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset,
     if (err) *err = "null or negative vl_spans";
     return false;
   }
-  if (model_dim <= 0 || chunk_n < 0 || chunk_offset < 0) {
+  if (model_dim <= 0 || chunk_n < 0 || chunk_offset < 0 ||
+      (int64_t)chunk_offset + (int64_t)chunk_n > (int64_t)INT_MAX) {
     if (err) *err = "invalid model_dim or chunk bounds for vl_spans";
     return false;
   }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (int s = 0; s < n_vl_spans; s++) {
     const VlSpan& sp = vl_spans[s];
     if (sp.start < 0 || sp.len < 0) {
       if (err) *err = "negative start or length in VlSpan";
       return false;
     }
-    if (s > 0 && sp.start < prev_end) {
+    const int64_t sp_start = (int64_t)sp.start;
+    const int64_t sp_end = sp_start + (int64_t)sp.len;
+    if (sp_end > (int64_t)INT_MAX) {
+      if (err) *err = "VlSpan end exceeds INT_MAX";
+      return false;
+    }
+    if (s > 0 && sp_start < prev_end) {
       if (err) *err = "overlapping or unsorted VlSpan entries";
       return false;
     }
-    prev_end = sp.start + sp.len;
+    prev_end = sp_end;
     if (sp.len == 0) continue;
     if (!sp.embeds) {
       if (err) *err = "null embedding buffer in non-empty VlSpan";
@@ -699,6 +707,13 @@ void Model::reset() {
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
                        const VlSpan* vl_spans, int n_vl_spans,
                        float temperature, uint64_t seed) {
+  if (n_vl_spans != 0) {
+    std::string vl_err;
+    if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
+      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
+      return -1;
+    }
+  }
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -707,6 +722,10 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
                    last ? temperature : 0.f, last ? seed : 0, nullptr, 0, vl_spans, n_vl_spans, i);
+    if (next < 0) {
+      next_toks_ = nullptr; next_n_ = 0;
+      return -1;
+    }
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -726,6 +745,13 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
 
 int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
                             const VlSpan* vl_spans, int n_vl_spans) {
+  if (n_vl_spans != 0) {
+    std::string vl_err;
+    if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
+      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
+      return -1;
+    }
+  }
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
@@ -734,6 +760,10 @@ int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0,
                    vl_spans, n_vl_spans, i);
+    if (next < 0) {
+      next_toks_ = nullptr; next_n_ = 0;
+      return -1;
+    }
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
     static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
@@ -788,17 +818,21 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   // ---- Optional VL image-span intersection with this chunk [chunk_offset .. chunk_offset + n) ----
   int n_vl_chunk = 0;
   std::vector<uint8_t> eng_mask_u8;  // 1 = text, 0 = image token (DEAD for EngramHasher)
-  if (vl_spans && n_vl_spans > 0) {
+  if (n_vl_spans != 0) {
     std::string vl_err;
     if (!validate_vl_spans(vl_spans, n_vl_spans, chunk_offset, n, cfg_.dim, &vl_err)) {
       fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
-      abort();
+      return -1;
     }
     const size_t dim = (size_t)cfg_.dim;
+    const int64_t chunk_lo = (int64_t)chunk_offset;
+    const int64_t chunk_hi = chunk_lo + (int64_t)n;
     for (int s = 0; s < n_vl_spans; s++) {
-      const int lo = std::max(chunk_offset, vl_spans[s].start);
-      const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
-      if (hi > lo) n_vl_chunk += (hi - lo);
+      const int64_t sp_lo = (int64_t)vl_spans[s].start;
+      const int64_t sp_hi = sp_lo + (int64_t)vl_spans[s].len;
+      const int64_t lo = std::max(chunk_lo, sp_lo);
+      const int64_t hi = std::min(chunk_hi, sp_hi);
+      if (hi > lo) n_vl_chunk += (int)(hi - lo);
     }
     if (n_vl_chunk > 0) {
       const size_t need_emb = (size_t)n_vl_chunk * dim * sizeof(float);
@@ -813,11 +847,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       eng_mask_u8.assign((size_t)n, 1);
       int k = 0;
       for (int s = 0; s < n_vl_spans; s++) {
-        const int lo = std::max(chunk_offset, vl_spans[s].start);
-        const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
-        for (int p = lo; p < hi; p++) {
-          const int t = p - chunk_offset;
-          const int src_row = p - vl_spans[s].start;
+        const int64_t sp_lo = (int64_t)vl_spans[s].start;
+        const int64_t sp_hi = sp_lo + (int64_t)vl_spans[s].len;
+        const int64_t lo = std::max(chunk_lo, sp_lo);
+        const int64_t hi = std::min(chunk_hi, sp_hi);
+        for (int64_t p = lo; p < hi; p++) {
+          const int t = (int)(p - chunk_lo);
+          const int src_row = (int)(p - sp_lo);
           vmask[t] = 1;
           eng_mask_u8[(size_t)t] = 0;
           vpos[k] = t;

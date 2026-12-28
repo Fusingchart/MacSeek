@@ -132,7 +132,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (p.has_seed) rng_.seed(p.seed);
   auto prefix_imgs_match = [&](size_t plen, const std::vector<ImgMeta>& prev) -> bool {
     for (const auto& cur : p.images) {
-      if ((size_t)cur.start < plen && plen < (size_t)(cur.start + cur.n_tokens)) return false;
+      if ((size_t)cur.start < plen && plen < (size_t)((int64_t)cur.start + (int64_t)cur.n_tokens)) return false;
     }
     size_t k = 0;
     for (const auto& cur : p.images) {
@@ -148,7 +148,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   auto to_img_meta = [&](size_t limit) {
     std::vector<ImgMeta> out;
     for (const auto& cur : p.images) {
-      if ((size_t)(cur.start + cur.n_tokens) <= limit)
+      if ((size_t)((int64_t)cur.start + (int64_t)cur.n_tokens) <= limit)
         out.push_back(ImgMeta{cur.start, cur.n_tokens, cur.hash_lo, cur.hash_hi});
     }
     return out;
@@ -216,14 +216,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     const ds41::VlSpan* vp = vsp.empty() ? nullptr : vsp.data();
     const int vn = (int)vsp.size();
     if (need_cpu_logits) {
-      m_->prefill(ptr, len, nullptr, lg.data(), vp, vn);
+      if (m_->prefill(ptr, len, nullptr, lg.data(), vp, vn) < 0) return false;
     } else if (gpu_topk) {
-      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn);
+      if (m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn) < 0) return false;
       first_tok = sample_from_topk(tk_out);
     } else if (gpu_gumbel) {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn, (float)p.temperature, rng_());
+      if (first_tok < 0) return false;
     } else {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn);
+      if (first_tok < 0) return false;
     }
     return true;
   };
@@ -238,8 +240,11 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
     if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
-    m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
-                vsp.empty() ? nullptr : vsp.data(), (int)vsp.size());
+    if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
+                    vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
+      set_phase("idle");
+      return Finish::Error;
+    }
     ckpt_ = m_->checkpoint();
     ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
     ckpt_imgs_ = to_img_meta(cut);
