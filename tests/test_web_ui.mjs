@@ -224,7 +224,8 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "system", "resetdefaults", "greedy",
+    "log", "fields", "f-stop", "system", "tools-json", "tools-bar", "tools-status",
+    "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
     "togglesettings", "main", "composer", "input", "send", "hint-left",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
@@ -232,7 +233,7 @@ function createHarness(initialMsgs = []) {
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" ? "textarea" : id === "composer" ? "form" : "div");
   }
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -314,7 +315,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -664,4 +665,28 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
     aNode.querySelector(".slot-tools").innerHTML,
     '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
   );
+});
+
+test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts", () => {
+  const h = createHarness();
+  const a = { role: "assistant", content: "", reasoning: "Plan tool" };
+  h.api.getMsgs().push(a);
+  h.api.appendMessage(a, 0, true);
+  const activeNode = h.log.children[0];
+
+  a.tool_calls = [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } }];
+  h.api.patchActiveMessage();
+  assert.equal(activeNode.querySelector("details").open, false, "Thinking panel should auto-collapse on tool_calls");
+  assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("TOOL CALL · get_weather"));
+  assert.ok(!activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Live card omits result form");
+
+  h.api.finalizeActiveMessage();
+  assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Finalized card renders result form");
+
+  // Populate draft and clear chat via two-step #newchat
+  h.api.toolDrafts["0:call_1"] = '{"temp":72}';
+  h.byId.get("newchat").click();
+  assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
+  h.byId.get("newchat").click();
+  assert.equal(Object.keys(h.api.toolDrafts).length, 0);
 });
