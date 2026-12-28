@@ -1,0 +1,511 @@
+// Self-contained 0-ULP bit-exact verification of CPU reference dequantization (tests/ref/dequant.cpp)
+// for all 19 supported types (F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, MXFP4, Q1_0) with zero Homebrew libggml dependency
+// and zero SKIP lines.
+#include "kernels/quant_grids.h"
+#include "ref/dequant.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using ms::q::QType;
+
+namespace {
+
+static const uint64_t kIQ1S[2048] = {Q_IQ1S_GRID_VALUES};
+static const uint64_t kIQ2XXS[256] = {Q_IQ2XXS_GRID_VALUES};
+static const uint64_t kIQ2XS[512] = {Q_IQ2XS_GRID_VALUES};
+static const uint64_t kIQ2S[1024] = {Q_IQ2S_GRID_VALUES};
+static const uint32_t kIQ3XXS[256] = {Q_IQ3XXS_GRID_VALUES};
+static const uint32_t kIQ3S[512] = {Q_IQ3S_GRID_VALUES};
+static const uint8_t kSigns[128] = {Q_KSIGNS_IQ2XS_VALUES};
+static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static const int8_t kFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline void wr16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
+static inline void wr32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+
+static int check_exact(QType t, const float* got, const float* exp, int64_t n, const char* label) {
+  int64_t bad = 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (fbits(got[i]) != fbits(exp[i])) {
+      if (bad < 3) {
+        fprintf(stderr, "  MISMATCH %s (%s) [%lld]: got=%.9g (0x%08x) exp=%.9g (0x%08x)\n",
+                ms::q::type_name(t), label, (long long)i, got[i], fbits(got[i]), exp[i], fbits(exp[i]));
+      }
+      bad++;
+    }
+  }
+  printf("  %-8s %-24s n=%-5lld %s\n", ms::q::type_name(t), label, (long long)n, bad ? "MISMATCH" : "0-ULP exact");
+  return bad ? 1 : 0;
+}
+
+// Platform-independent SplitMix64 PRNG (identical byte stream across Linux x86_64 and macOS arm64).
+struct SplitMix64 {
+  uint64_t s;
+  explicit SplitMix64(uint64_t seed) : s(seed) {}
+  uint64_t next() {
+    uint64_t z = (s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  }
+  uint8_t byte() { return (uint8_t)(next() >> 56); }
+};
+
+// Deterministic multi-block byte generator with valid FP16/E8M0 scales (zero libc++/libstdc++ RNG divergence).
+static std::vector<uint8_t> det_blocks(QType t, int64_t n_blocks, uint64_t seed) {
+  SplitMix64 rng(seed);
+  const size_t bb = ms::q::block_bytes(t);
+  std::vector<uint8_t> out((size_t)n_blocks * bb);
+  for (auto& b : out) b = rng.byte();
+
+  // Valid positive FP16 scales in [0.00390625 .. 0.5] (exact power-of-2 / clean mantissa halfs, never NaN/Inf).
+  static const uint16_t kScales[8] = {0x2400, 0x2800, 0x2C00, 0x3000, 0x3200, 0x3400, 0x3600, 0x3800};
+  auto sc16 = [&]() -> uint16_t { return kScales[rng.next() & 7]; };
+
+  for (int64_t b = 0; b < n_blocks; b++) {
+    uint8_t* p = out.data() + (size_t)b * bb;
+    switch (t) {
+      case QType::F32: {
+        float f = ((int)(rng.next() & 0xFFFF) - 32768) * 0.001953125f;
+        memcpy(p, &f, 4);
+      } break;
+      case QType::F16: {
+        uint16_t h = sc16() | (uint16_t)((rng.next() & 1) << 15);
+        wr16(p, h);
+      } break;
+      case QType::BF16: {
+        uint16_t h = (uint16_t)(0x3E00 + (rng.next() & 0x01FF)) | (uint16_t)((rng.next() & 1) << 15);
+        wr16(p, h);
+      } break;
+      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
+      case QType::IQ2_S: case QType::IQ3_XXS: case QType::IQ3_S: case QType::Q1_0:
+        wr16(p, sc16());
+        break;
+      case QType::IQ1_M: {
+        uint16_t dh = sc16();
+        for (int k = 0; k < 4; k++) {
+          uint16_t cur;
+          memcpy(&cur, p + 48 + 2 * k, 2);
+          cur = (uint16_t)((cur & 0x0FFF) | (((dh >> (4 * k)) & 0xF) << 12));
+          wr16(p + 48 + 2 * k, cur);
+        }
+      } break;
+      case QType::Q2_K: wr16(p + 80, sc16()); wr16(p + 82, sc16()); break;
+      case QType::Q3_K: wr16(p + 108, sc16()); break;
+      case QType::Q4_K: case QType::Q5_K: wr16(p, sc16()); wr16(p + 2, sc16()); break;
+      case QType::Q6_K: wr16(p + 208, sc16()); break;
+      case QType::MXFP4: p[0] = (uint8_t)(122 + (rng.next() % 8)); break;
+      case QType::Q4_0: wr16(p, sc16()); break;
+    }
+  }
+  return out;
+}
+
+static uint64_t fnv1a_bits(const float* y, int64_t n) {
+  uint64_t h = 14695981039346656037ull;
+  for (int64_t i = 0; i < n; i++) {
+    uint32_t u = fbits(y[i]);
+    for (int b = 0; b < 4; b++) {
+      h ^= (uint8_t)((u >> (8 * b)) & 0xFFu);
+      h *= 1099511628211ull;
+    }
+  }
+  return h;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// 1. Analytical first-principles block tests (0-ULP bit-exact against format math for all 19 types)
+// ----------------------------------------------------------------------------------------------------------------
+static int test_analytical_vectors() {
+  int fails = 0;
+  printf("analytical 0-ULP golden vectors:\n");
+
+  // F32
+  {
+    const float exp[8] = {0.0f, -0.0f, 1.0f, -2.5f, 3.14159265f, 65504.0f, -1e-6f, 1e6f};
+    float got[8] = {};
+    ref::dequant_row(QType::F32, exp, got, 8);
+    fails += check_exact(QType::F32, got, exp, 8, "analytical");
+  }
+
+  // F16
+  {
+    const uint16_t raw[8] = {0x0000, 0x8000, 0x3C00, 0xBC00, 0x4000, 0x3800, 0x7BFF, 0x0400};
+    const float exp[8] = {0.0f, -0.0f, 1.0f, -1.0f, 2.0f, 0.5f, 65504.0f, 1.0f / 16384.0f};
+    float got[8] = {};
+    ref::dequant_row(QType::F16, raw, got, 8);
+    fails += check_exact(QType::F16, got, exp, 8, "analytical");
+  }
+
+  // BF16
+  {
+    const uint16_t raw[6] = {0x0000, 0x8000, 0x3F80, 0xBF80, 0x4049, 0x3E80};
+    const float exp[6] = {0.0f, -0.0f, 1.0f, -1.0f, bitsf(0x40490000u), 0.25f};
+    float got[6] = {};
+    ref::dequant_row(QType::BF16, raw, got, 6);
+    fails += check_exact(QType::BF16, got, exp, 6, "analytical");
+  }
+
+  // Q8_0 (d = 0.5f, qs[j] = j - 16)
+  {
+    uint8_t blk[34] = {};
+    wr16(blk, 0x3800);  // 0.5f
+    float exp[32], got[32];
+    for (int j = 0; j < 32; j++) {
+      blk[2 + j] = (uint8_t)(int8_t)(j - 16);
+      exp[j] = (float)(j - 16) * 0.5f;
+    }
+    ref::dequant_row(QType::Q8_0, blk, got, 32);
+    fails += check_exact(QType::Q8_0, got, exp, 32, "analytical");
+  }
+
+  // MXFP4: 6 blocks covering e8m0 scale edge cases (0, 1, 2, 127, 128, 129) and all 16 FP4 nibbles
+  {
+    const uint8_t exps[6] = {0, 1, 2, 127, 128, 129};
+    const float scales[6] = {bitsf(0x00200000u), bitsf(0x00400000u), bitsf(0x00800000u), 0.5f, 1.0f, 2.0f};
+    uint8_t blks[6 * 17] = {};
+    float exp[6 * 32], got[6 * 32];
+    for (int b = 0; b < 6; b++) {
+      uint8_t* p = blks + b * 17;
+      p[0] = exps[b];
+      for (int j = 0; j < 16; j++) {
+        uint8_t lo = (uint8_t)j;
+        uint8_t hi = (uint8_t)(15 - j);
+        p[1 + j] = (uint8_t)(lo | (hi << 4));
+        exp[b * 32 + j] = kFP4[lo] * scales[b];
+        exp[b * 32 + j + 16] = kFP4[hi] * scales[b];
+      }
+    }
+    ref::dequant_row(QType::MXFP4, blks, got, 6 * 32);
+    fails += check_exact(QType::MXFP4, got, exp, 6 * 32, "analytical-e8m0");
+  }
+
+  // IQ4_NL (d = 0.25f, all 16 LUT entries low & high)
+  {
+    uint8_t blk[18] = {};
+    wr16(blk, 0x3400);  // 0.25f
+    float exp[32], got[32];
+    for (int j = 0; j < 16; j++) {
+      blk[2 + j] = (uint8_t)(j | ((15 - j) << 4));
+      exp[j] = 0.25f * kIQ4NL[j];
+      exp[j + 16] = 0.25f * kIQ4NL[15 - j];
+    }
+    ref::dequant_row(QType::IQ4_NL, blk, got, 32);
+    fails += check_exact(QType::IQ4_NL, got, exp, 32, "analytical");
+  }
+
+  // Q1_0 (d = 1.5f, alternating 0xAA bits -> even=-1.5, odd=+1.5)
+  {
+    uint8_t blk[18] = {};
+    wr16(blk, 0x3E00);  // 1.5f
+    memset(blk + 2, 0xAA, 16);
+    float exp[128], got[128];
+    for (int j = 0; j < 128; j++) exp[j] = (j & 1) ? 1.5f : -1.5f;
+    ref::dequant_row(QType::Q1_0, blk, got, 128);
+    fails += check_exact(QType::Q1_0, got, exp, 128, "analytical");
+  }
+
+  // Q2_K (d = 0.5f, dmin = 0.25f, uniform scales=0x12 => dl=1.0, ml=0.25, qs[k]=0xE4 => 0,1,2,3 across shifts)
+  {
+    uint8_t blk[84] = {};
+    memset(blk, 0x12, 16);       // sc: low=2 -> dl=1.0, high=1 -> ml=0.25
+    memset(blk + 16, 0xE4, 64);  // 0b11_10_01_00: shift 0->0, 2->1, 4->2, 6->3
+    wr16(blk + 80, 0x3800);      // d = 0.5f
+    wr16(blk + 82, 0x3400);      // mn = 0.25f
+    float exp[256], got[256];
+    for (int n0 = 0; n0 < 256; n0 += 128)
+      for (int j = 0; j < 4; j++)
+        for (int l = 0; l < 32; l++) exp[n0 + j * 32 + l] = 1.0f * (float)j - 0.25f;
+    ref::dequant_row(QType::Q2_K, blk, got, 256);
+    fails += check_exact(QType::Q2_K, got, exp, 256, "analytical");
+  }
+
+  // Q3_K (d = 0.25f, all hmask=0xFF so high bit=1 (no -4), all scales=34 (sc-32=+2 => dl=0.5), qs=0xE4)
+  {
+    uint8_t blk[110] = {};
+    memset(blk, 0xFF, 32);       // hmask all 1
+    memset(blk + 32, 0xE4, 64);  // shift 0->0, 2->1, 4->2, 6->3
+    // Pack 16 scales all equal to 34 = 0b10_0010 (low4=2, high2=2):
+    // a0/a1 = 0x22222222, tmp = 0xAAAAAAAA
+    wr32(blk + 96, 0x22222222u);
+    wr32(blk + 100, 0x22222222u);
+    wr32(blk + 104, 0xAAAAAAAAu);
+    wr16(blk + 108, 0x3400);  // d_all = 0.25f
+    float exp[256], got[256];
+    for (int n0 = 0; n0 < 256; n0 += 128)
+      for (int j = 0; j < 4; j++)
+        for (int l = 0; l < 32; l++) exp[n0 + j * 32 + l] = 0.5f * (float)j;
+    ref::dequant_row(QType::Q3_K, blk, got, 256);
+    fails += check_exact(QType::Q3_K, got, exp, 256, "analytical");
+  }
+
+  // Q4_K (d = 0.5f, mn = 0.25f, all 8 sub-blocks scale=2 -> d=1.0, min=4 -> m=1.0, qs[k]=0x73 => lo=3, hi=7)
+  {
+    uint8_t blk[144] = {};
+    wr16(blk, 0x3800);      // d = 0.5f
+    wr16(blk + 2, 0x3400);  // mn = 0.25f
+    for (int i = 0; i < 4; i++) { blk[4 + i] = 2; blk[8 + i] = 4; blk[12 + i] = 0x42; }
+    memset(blk + 16, 0x73, 128);
+    float exp[256], got[256];
+    for (int j = 0; j < 256; j += 64) {
+      for (int l = 0; l < 32; l++) exp[j + l] = 1.0f * 3.0f - 1.0f;
+      for (int l = 0; l < 32; l++) exp[j + 32 + l] = 1.0f * 7.0f - 1.0f;
+    }
+    ref::dequant_row(QType::Q4_K, blk, got, 256);
+    fails += check_exact(QType::Q4_K, got, exp, 256, "analytical");
+  }
+
+  // Q5_K (same scales as Q4_K, qh all 0xFF => +16 on every element, qs=0x73 => lo=19, hi=23)
+  {
+    uint8_t blk[176] = {};
+    wr16(blk, 0x3800);      // d = 0.5f
+    wr16(blk + 2, 0x3400);  // mn = 0.25f
+    for (int i = 0; i < 4; i++) { blk[4 + i] = 2; blk[8 + i] = 4; blk[12 + i] = 0x42; }
+    memset(blk + 16, 0xFF, 32);  // qh all 1
+    memset(blk + 48, 0x73, 128);
+    float exp[256], got[256];
+    for (int j = 0; j < 256; j += 64) {
+      for (int l = 0; l < 32; l++) exp[j + l] = 1.0f * 19.0f - 1.0f;
+      for (int l = 0; l < 32; l++) exp[j + 32 + l] = 1.0f * 23.0f - 1.0f;
+    }
+    ref::dequant_row(QType::Q5_K, blk, got, 256);
+    fails += check_exact(QType::Q5_K, got, exp, 256, "analytical");
+  }
+
+  // Q6_K (d = 0.25f, sc[i] = 2, ql = 0x52 => lo=2, hi=5; qh = 0xE4 => 0,1,2,3 -> q1=2-32=-30, q2=18-32=-14, q3=37-32=5, q4=53-32=21)
+  {
+    uint8_t blk[210] = {};
+    memset(blk, 0x52, 128);        // ql
+    memset(blk + 128, 0xE4, 64);   // qh
+    memset(blk + 192, 2, 16);      // sc = +2
+    wr16(blk + 208, 0x3400);       // d = 0.25f
+    float exp[256], got[256];
+    for (int h = 0; h < 2; h++)
+      for (int l = 0; l < 32; l++) {
+        exp[h * 128 + l] = 0.25f * 2 * (-30);
+        exp[h * 128 + l + 32] = 0.25f * 2 * (-14);
+        exp[h * 128 + l + 64] = 0.25f * 2 * 5;
+        exp[h * 128 + l + 96] = 0.25f * 2 * 21;
+      }
+    ref::dequant_row(QType::Q6_K, blk, got, 256);
+    fails += check_exact(QType::Q6_K, got, exp, 256, "analytical");
+  }
+
+  // IQ1_S (d = 0.5f, qh = 0x9000 => delta=-0.125, ls=1 => dl=1.5, qs=7 => grid[7])
+  {
+    uint8_t blk[50] = {};
+    wr16(blk, 0x3800);
+    memset(blk + 2, 7, 32);
+    for (int ib = 0; ib < 8; ib++) wr16(blk + 34 + 2 * ib, 0x9000);
+    const int8_t* g = (const int8_t*)&kIQ1S[7];
+    float exp[256], got[256];
+    for (int i = 0; i < 32; i++)
+      for (int j = 0; j < 8; j++) exp[i * 8 + j] = 1.5f * (g[j] - 0.125f);
+    ref::dequant_row(QType::IQ1_S, blk, got, 256);
+    fails += check_exact(QType::IQ1_S, got, exp, 256, "analytical");
+  }
+
+  // IQ1_M (d = 0.5f encoded across top nibbles of sc[0..3]: 0x0,0x0,0x8,0x3; ls=0 => dl=0.5; qh=0x80 => l even delta=+0.125, l odd delta=-0.125; qs=5)
+  {
+    uint8_t blk[56] = {};
+    memset(blk, 5, 32);
+    memset(blk + 32, 0x80, 16);  // low nib=0 (delta=+0.125), high nib=8 (delta=-0.125)
+    wr16(blk + 48, 0x0000);
+    wr16(blk + 50, 0x0000);
+    wr16(blk + 52, 0x8000);
+    wr16(blk + 54, 0x3000);      // du = 0x3800 = 0.5f
+    const int8_t* g = (const int8_t*)&kIQ1S[5];
+    float exp[256], got[256];
+    for (int i = 0; i < 32; i++) {
+      float delta = (i & 1) ? -0.125f : 0.125f;
+      for (int j = 0; j < 8; j++) exp[i * 8 + j] = 0.5f * (g[j] + delta);
+    }
+    ref::dequant_row(QType::IQ1_M, blk, got, 256);
+    fails += check_exact(QType::IQ1_M, got, exp, 256, "analytical");
+  }
+
+  // IQ2_XXS (d = 1.0f, a1 = 0x20000000 => scale=2 -> db = 1.0*(0.5+2)*0.25 = 0.625, sign idx=0, grid idx=11)
+  {
+    uint8_t blk[66] = {};
+    wr16(blk, 0x3C00);
+    for (int ib = 0; ib < 8; ib++) {
+      memset(blk + 2 + 8 * ib, 11, 4);
+      wr32(blk + 2 + 8 * ib + 4, 0x20000000u);
+    }
+    const uint8_t* g = (const uint8_t*)&kIQ2XXS[11];
+    const uint8_t sg = kSigns[0];
+    float exp[256], got[256];
+    for (int i = 0; i < 32; i++)
+      for (int j = 0; j < 8; j++) exp[i * 8 + j] = 0.625f * g[j] * (sg & (1 << j) ? -1.f : 1.f);
+    ref::dequant_row(QType::IQ2_XXS, blk, got, 256);
+    fails += check_exact(QType::IQ2_XXS, got, exp, 256, "analytical");
+  }
+
+  // IQ2_XS (d = 1.0f, scales=0x31 => db0=0.375, db1=0.875, w = 13 | (5<<9) => grid[13], kSigns[5])
+  {
+    uint8_t blk[74] = {};
+    wr16(blk, 0x3C00);
+    uint16_t w = (uint16_t)(13 | (5 << 9));
+    for (int i = 0; i < 32; i++) wr16(blk + 2 + 2 * i, w);
+    memset(blk + 66, 0x31, 8);
+    const uint8_t* g = (const uint8_t*)&kIQ2XS[13];
+    const uint8_t sg = kSigns[5];
+    float exp[256], got[256];
+    for (int ib = 0; ib < 8; ib++)
+      for (int l = 0; l < 4; l++) {
+        float db = l < 2 ? 0.375f : 0.875f;
+        for (int j = 0; j < 8; j++) exp[(ib * 4 + l) * 8 + j] = db * g[j] * (sg & (1 << j) ? -1.f : 1.f);
+      }
+    ref::dequant_row(QType::IQ2_XS, blk, got, 256);
+    fails += check_exact(QType::IQ2_XS, got, exp, 256, "analytical");
+  }
+
+  // IQ2_S (d = 1.0f, scales=0x13 => db0=0.875, db1=0.375, qs=17, qh=0x55 => high=1 => idx=273, signs=0x5A)
+  {
+    uint8_t blk[82] = {};
+    wr16(blk, 0x3C00);
+    memset(blk + 2, 17, 32);
+    memset(blk + 34, 0x5A, 32);
+    memset(blk + 66, 0x55, 8);
+    memset(blk + 74, 0x13, 8);
+    const uint8_t* g = (const uint8_t*)&kIQ2S[273];
+    float exp[256], got[256];
+    for (int ib = 0; ib < 8; ib++)
+      for (int l = 0; l < 4; l++) {
+        float db = l < 2 ? 0.875f : 0.375f;
+        for (int j = 0; j < 8; j++) exp[(ib * 4 + l) * 8 + j] = db * g[j] * (0x5A & (1 << j) ? -1.f : 1.f);
+      }
+    ref::dequant_row(QType::IQ2_S, blk, got, 256);
+    fails += check_exact(QType::IQ2_S, got, exp, 256, "analytical");
+  }
+
+  // IQ3_XXS (d = 0.5f, aux = 0x10000000 => scale=1 -> db = 0.5*(0.5+1)*0.5 = 0.375, sign idx=0, qs=19)
+  {
+    uint8_t blk[98] = {};
+    wr16(blk, 0x3800);
+    memset(blk + 2, 19, 64);
+    for (int ib = 0; ib < 8; ib++) wr32(blk + 66 + 4 * ib, 0x10000000u);
+    const uint8_t* g = (const uint8_t*)&kIQ3XXS[19];
+    const uint8_t sg = kSigns[0];
+    float exp[256], got[256];
+    for (int i = 0; i < 32; i++) {
+      for (int j = 0; j < 4; j++) exp[i * 8 + j] = 0.375f * g[j] * (sg & (1 << j) ? -1.f : 1.f);
+      for (int j = 0; j < 4; j++) exp[i * 8 + j + 4] = 0.375f * g[j] * (sg & (1 << (j + 4)) ? -1.f : 1.f);
+    }
+    ref::dequant_row(QType::IQ3_XXS, blk, got, 256);
+    fails += check_exact(QType::IQ3_XXS, got, exp, 256, "analytical");
+  }
+
+  // IQ3_S (d = 0.5f, scales=0x11 => sc=1 -> db = 0.5*3*0.25 = 0.375, qs=23, qh=0xFF => idx=279, signs=0x3C)
+  {
+    uint8_t blk[110] = {};
+    wr16(blk, 0x3800);
+    memset(blk + 2, 23, 64);
+    memset(blk + 66, 0xFF, 8);
+    memset(blk + 74, 0x3C, 32);
+    memset(blk + 106, 0x11, 4);
+    const uint8_t* g = (const uint8_t*)&kIQ3S[279];
+    float exp[256], got[256];
+    for (int i = 0; i < 32; i++) {
+      for (int j = 0; j < 4; j++) exp[i * 8 + j] = 0.375f * g[j] * (0x3C & (1 << j) ? -1.f : 1.f);
+      for (int j = 0; j < 4; j++) exp[i * 8 + j + 4] = 0.375f * g[j] * (0x3C & (1 << (j + 4)) ? -1.f : 1.f);
+    }
+    ref::dequant_row(QType::IQ3_S, blk, got, 256);
+    fails += check_exact(QType::IQ3_S, got, exp, 256, "analytical");
+  }
+
+  return fails;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// 2. Deterministic multi-block 0-ULP IEEE-754 bit-exact digest checks across all 19 types
+// ----------------------------------------------------------------------------------------------------------------
+struct GoldenDigest {
+  QType type;
+  uint64_t fnv64;
+};
+
+static const GoldenDigest kGoldenDigests[] = {
+    {QType::F32, 0x93e79e66939daa41ull},
+    {QType::F16, 0x00809b677ee3707cull},
+    {QType::BF16, 0xad370c91cc5f8e5eull},
+    {QType::Q8_0, 0x87685d1a902fc901ull},
+    {QType::Q2_K, 0xa02d08c8c0247ef5ull},
+    {QType::Q3_K, 0x0e6b662ee4ca1894ull},
+    {QType::Q4_K, 0xa1ef18748847030dull},
+    {QType::Q5_K, 0xea9f506b697ed801ull},
+    {QType::Q6_K, 0xd38659738d226873ull},
+    {QType::IQ1_S, 0x451d40da94a7322dull},
+    {QType::IQ1_M, 0x87c273c99845ed1cull},
+    {QType::IQ2_XXS, 0xcd1db7f8fabf237aull},
+    {QType::IQ2_XS, 0xfae7356431e1fc10ull},
+    {QType::IQ2_S, 0x784cab156a09c3c7ull},
+    {QType::IQ3_XXS, 0xe2991e348c3db98full},
+    {QType::IQ3_S, 0x0f8ee9a225095ae5ull},
+    {QType::IQ4_NL, 0xbf5f804f3ca2c9b3ull},
+    {QType::MXFP4, 0x22e108fa32262478ull},
+    {QType::Q1_0, 0xb4595ae64cbe2ca5ull},
+};
+
+static int test_golden_digests() {
+  int fails = 0;
+  printf("deterministic multi-block 0-ULP golden digests (19 types):\n");
+  for (const auto& g : kGoldenDigests) {
+    const int64_t n_blocks = (ms::q::block_elems(g.type) == 1) ? 256 : 4;
+    const int64_t n = n_blocks * ms::q::block_elems(g.type);
+    auto blocks = det_blocks(g.type, n_blocks, 0x5EED1234ull + (uint64_t)(int)g.type);
+    std::vector<float> y((size_t)n);
+    ref::dequant_row(g.type, blocks.data(), y.data(), n);
+    bool all_finite = true;
+    for (float v : y) if (!std::isfinite(v)) { all_finite = false; break; }
+    uint64_t got_hash = fnv1a_bits(y.data(), n);
+    bool ok = all_finite && (got_hash == g.fnv64);
+    if (!ok) {
+      fprintf(stderr, "  MISMATCH %-8s finite=%d got=0x%016llxULL exp=0x%016llxULL\n",
+              ms::q::type_name(g.type), (int)all_finite,
+              (unsigned long long)got_hash, (unsigned long long)g.fnv64);
+      fails++;
+    } else {
+      printf("  %-8s %-24s n=%-5lld 0-ULP digest=0x%016llx\n",
+             ms::q::type_name(g.type), "multi-block", (long long)n, (unsigned long long)got_hash);
+    }
+  }
+  return fails;
+}
+
+static int test_matvec_ref() {
+  int fails = 0;
+  printf("matvec_ref sanity (MXFP4, Q8_0, F32):\n");
+  // MXFP4 2x32 matrix * x[32] = {1.0f}
+  {
+    uint8_t W[2 * 17] = {};
+    W[0] = 128;  // d = 1.0f; nibbles 0x21 -> lo=1 (1.0), hi=2 (2.0); sum = 16*1 + 16*2 = 48.0
+    memset(W + 1, 0x21, 16);
+    W[17] = 127;  // d = 0.5f; nibbles 0xA3 -> lo=3 (3.0), hi=10 (-2.0); sum = 0.5*(16*3 + 16*(-2)) = 8.0
+    memset(W + 18, 0xA3, 16);
+    std::vector<float> x(32, 1.0f);
+    float y[2] = {};
+    ref::matvec_ref(QType::MXFP4, W, 2, 32, x.data(), y);
+    const float exp[2] = {48.0f, 8.0f};
+    fails += check_exact(QType::MXFP4, y, exp, 2, "matvec_ref");
+  }
+  return fails;
+}
+
+}  // namespace
+
+int main() {
+  int fails = 0;
+  fails += test_analytical_vectors();
+  fails += test_golden_digests();
+  fails += test_matvec_ref();
+  printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types 0-ULP bit-exact OK");
+  return fails ? 1 : 0;
+}

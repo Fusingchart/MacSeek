@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace ms {
 
@@ -94,8 +95,12 @@ void IoPool::cancel(IoRequest* r) {
 
 void IoPool::run(int id) {
   char name[32]; snprintf(name, sizeof name, "ms.io.%d", id);
+#ifdef __APPLE__
   pthread_setname_np(name);
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+  pthread_setname_np(pthread_self(), name);
+#endif
   // page-aligned scratch so uncached reads can DMA straight into it
   size_t sb = (scratch_ + 16383) & ~(size_t)16383;
   char* scratch = (char*)mmap(nullptr, sb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

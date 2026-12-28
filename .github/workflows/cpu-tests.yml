@@ -1,0 +1,27 @@
+name: CPU Guardrail Tests (Linux)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-tests:
+    name: Build macseek_core and run CPU ctest suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MACSEEK_BUILD_METAL=OFF)
+        run: cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build macseek_core and CPU tests
+        run: cmake --build build-cpu --parallel
+
+      - name: Run CPU ctest suite
+        run: |
+          ctest --test-dir build-cpu -L cpu --output-on-failure
+          echo ""
+          echo "NOTE: All 20 Apple Silicon Metal GPU tests (label: metal_gpu) and GPU benchmarks"
+          echo "are untested on this Linux runner and require local Apple Silicon verification."

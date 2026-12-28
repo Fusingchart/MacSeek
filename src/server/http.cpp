@@ -248,7 +248,9 @@ void Server::accept_loop() {
       break;
     }
     int one = 1;
+#ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     active_++;
     std::thread([this, fd] {
@@ -756,6 +758,11 @@ bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
     if (err) *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
     return false;
   }
+#ifndef MACSEEK_HAS_METAL
+  (void)model_dim; (void)raw_ids; (void)expanded_ids; (void)out_atts;
+  if (err) *err = "vision projector (mmproj) is unavailable in CPU-only builds (MACSEEK_BUILD_METAL=OFF)";
+  return false;
+#else
   if (!ve->validate_for_model_dim(model_dim, err)) {
     return false;
   }
@@ -814,6 +821,7 @@ bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
     expanded_ids.insert(expanded_ids.end(), (size_t)sp->n_tokens, ds41::kImageTokenId);
   }
   return true;
+#endif
 }
 
 bool slice_image_attachments(const std::vector<ImageAttachment>& images,
