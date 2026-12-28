@@ -127,6 +127,9 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  size_t max_header_bytes = 64u << 10;
+  size_t max_header_count = 128;
+  size_t max_request_line_bytes = 8u << 10;
 };
 
 class Server {
@@ -159,7 +162,11 @@ class Server {
 };
 
 // Low-level helpers (exposed for tests).
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err);
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  int* http_status = nullptr,
+                  size_t max_header_bytes = 64u << 10,
+                  size_t max_header_count = 128,
+                  size_t max_request_line_bytes = 8u << 10);
 bool send_all(int fd, const void* p, size_t n);
 
 // Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
