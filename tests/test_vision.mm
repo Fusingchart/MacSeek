@@ -490,8 +490,9 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 }
 
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
-// reference. Runs on any machine (no model files needed); NL=2 checks the math, NL=32 the full-depth layer loop/arena.
-void run_synthetic_parity(int NL) {
+// reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
+// K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
@@ -505,10 +506,23 @@ void run_synthetic_parity(int NL) {
   unlink(tmp_gguf.c_str());
   CHECK(ve && err.empty());
 
-  auto png = make_test_png(120, 80);
   std::vector<float> patches;
   int vh = 0, vw = 0, lh = 0, lw = 0;
-  CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  if (explicit_vh > 0 && explicit_vw > 0) {
+    vh = explicit_vh;
+    vw = explicit_vw;
+    lh = (vh + R - 1) / R;
+    lw = (vw + R - 1) / R;
+    patches.resize((size_t)vh * vw * kPatchDim);
+    uint64_t pseed = 1337ull ^ ((uint64_t)vh << 16) ^ (uint64_t)vw;
+    for (float& v : patches) {
+      pseed = pseed * 6364136223846793005ull + 1442695040888963407ull;
+      v = ((float)(int32_t)(pseed >> 32) / 2147483648.0f);
+    }
+  } else {
+    auto png = make_test_png(120, 80);
+    CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  }
   CHECK(vh > 0 && vw > 0 && lh > 0 && lw > 0);
 
   ds41::EncodedImageSpan span;
@@ -625,10 +639,146 @@ void run_synthetic_parity(int NL) {
   CHECK(std::fabs(span.embeds[(size_t)(span.n_tokens - 1) * PD] - bf16_to_f32(f32_to_bf16(ts[i_en].f32[0]))) < 1e-6f);
 }
 
+inline double ref_bicubic_weight(double x) {
+  x = std::fabs(x);
+  if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
+  if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+  return 0.0;
+}
+
+struct RefCoeffs {
+  int ksize = 0;
+  std::vector<int> bounds;
+  std::vector<float> kk;
+};
+
+RefCoeffs ref_make_bicubic_coeffs(int in_size, int out_size) {
+  RefCoeffs c;
+  const double scale = (double)in_size / (double)out_size;
+  const double filterscale = std::max(1.0, scale);
+  const double support = 2.0 * filterscale;
+  c.ksize = (int)std::ceil(support) * 2 + 1;
+  c.bounds.resize((size_t)out_size * 2);
+  c.kk.assign((size_t)out_size * c.ksize, 0.f);
+  const double ss = 1.0 / filterscale;
+  for (int xx = 0; xx < out_size; xx++) {
+    double center = (xx + 0.5) * scale;
+    int xmin = std::max(0, (int)(center - support + 0.5));
+    int xmax = std::min(in_size, (int)(center + support + 0.5));
+    int cnt = std::max(0, xmax - xmin);
+    double wsum = 0.0;
+    float* k = c.kk.data() + (size_t)xx * c.ksize;
+    for (int x = 0; x < cnt; x++) {
+      double w = ref_bicubic_weight((x + xmin - center + 0.5) * ss);
+      k[x] = (float)w;
+      wsum += w;
+    }
+    if (wsum != 0.0) {
+      for (int x = 0; x < cnt; x++) k[x] = (float)(k[x] / wsum);
+    }
+    c.bounds[xx * 2 + 0] = xmin;
+    c.bounds[xx * 2 + 1] = cnt;
+  }
+  return c;
+}
+
+void resize_rgb_bicubic_scalar_ref(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (in_w == out_w && in_h == out_h) {
+    memcpy(dst, src, (size_t)in_w * (size_t)in_h * 3);
+    return;
+  }
+  RefCoeffs cx = ref_make_bicubic_coeffs(in_w, out_w);
+  RefCoeffs cy = ref_make_bicubic_coeffs(in_h, out_h);
+  std::vector<uint8_t> horiz((size_t)in_h * (size_t)out_w * 3);
+  for (int y = 0; y < in_h; y++) {
+    const uint8_t* srow = src + (size_t)y * (size_t)in_w * 3;
+    uint8_t* drow = horiz.data() + (size_t)y * (size_t)out_w * 3;
+    for (int xx = 0; xx < out_w; xx++) {
+      const int xmin = cx.bounds[xx * 2 + 0];
+      const int cnt = cx.bounds[xx * 2 + 1];
+      const float* k = cx.kk.data() + (size_t)xx * cx.ksize;
+      float r = 0.f, g = 0.f, b = 0.f;
+      for (int i = 0; i < cnt; i++) {
+        const uint8_t* p = srow + (size_t)(xmin + i) * 3;
+        const float w = k[i];
+        r += w * (float)p[0];
+        g += w * (float)p[1];
+        b += w * (float)p[2];
+      }
+      drow[xx * 3 + 0] = (uint8_t)std::clamp((int)std::floor(r + 0.5f), 0, 255);
+      drow[xx * 3 + 1] = (uint8_t)std::clamp((int)std::floor(g + 0.5f), 0, 255);
+      drow[xx * 3 + 2] = (uint8_t)std::clamp((int)std::floor(b + 0.5f), 0, 255);
+    }
+  }
+  for (int yy = 0; yy < out_h; yy++) {
+    const int ymin = cy.bounds[yy * 2 + 0];
+    const int cnt = cy.bounds[yy * 2 + 1];
+    const float* k = cy.kk.data() + (size_t)yy * cy.ksize;
+    uint8_t* drow = dst + (size_t)yy * (size_t)out_w * 3;
+    for (int xx = 0; xx < out_w * 3; xx++) {
+      float acc = 0.f;
+      for (int i = 0; i < cnt; i++) {
+        acc += k[i] * (float)horiz[((size_t)(ymin + i) * (size_t)out_w * 3) + (size_t)xx];
+      }
+      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc + 0.5f), 0, 255);
+    }
+  }
+}
+
+void run_bicubic_resize_parity_tests() {
+  struct Case {
+    const char* name;
+    int in_w, in_h, out_w, out_h;
+  };
+  const Case cases[] = {
+      {"1x1_identity", 1, 1, 1, 1},
+      {"1x1_upscale", 1, 1, 5, 7},
+      {"downscale_to_1x1", 5, 7, 1, 1},
+      {"narrow_w1", 17, 13, 1, 9},
+      {"narrow_w2", 17, 13, 2, 7},
+      {"narrow_w3", 17, 13, 3, 11},
+      {"non_multiple_5x7", 31, 29, 5, 7},
+      {"non_multiple_13x11", 64, 48, 13, 11},
+      {"non_multiple_53x41", 127, 95, 53, 41},
+      {"identity_64x48", 64, 48, 64, 48},
+      {"upscale_small", 17, 13, 65, 49},
+      {"upscale_parallel", 120, 80, 400, 300},
+      {"1080p_downscale", 1920, 1080, 1708, 961},
+      {"4k_downscale", 3840, 2160, 1708, 961},
+  };
+  for (const auto& tc : cases) {
+    const size_t in_bytes = (size_t)tc.in_w * (size_t)tc.in_h * 3;
+    const size_t out_bytes = (size_t)tc.out_w * (size_t)tc.out_h * 3;
+    std::vector<uint8_t> src(in_bytes);
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t)tc.in_w << 32) ^ (uint64_t)tc.in_h;
+    for (size_t i = 0; i < in_bytes; i++) {
+      s = s * 6364136223846793005ull + 1442695040888963407ull;
+      src[i] = (uint8_t)(s >> 56);
+    }
+    std::vector<uint8_t> ref(out_bytes, 0xA5);
+    std::vector<uint8_t> opt(out_bytes, 0x5A);
+    resize_rgb_bicubic_scalar_ref(src.data(), tc.in_w, tc.in_h, ref.data(), tc.out_w, tc.out_h);
+    ds41::resize_rgb_bicubic(src.data(), tc.in_w, tc.in_h, opt.data(), tc.out_w, tc.out_h);
+    int max_diff = 0;
+    for (size_t i = 0; i < out_bytes; i++) {
+      int d = std::abs((int)ref[i] - (int)opt[i]);
+      if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff == 0);
+  }
+  printf("test_vision: Bicubic resize SIMD+GCD parity vs scalar reference (14 cases, up to 4K, max_diff=0) OK\n");
+}
+
 
 }  // namespace
 
 int main() {
+  // 0. CPU bicubic resize exact pixel parity (max_diff == 0) across edge cases, upscaling, 1080p, and 4K
+  run_bicubic_resize_parity_tests();
+
   auto& d = Device::get();
 
   // 1. Metal VL kernels (arch_vl_embed, arch_engram_gate vl_mask, arch_router_topk_vl)
@@ -704,6 +854,15 @@ int main() {
   //    (runs on any machine; 32 layers exercises the full-depth layer loop and weight arena offsets)
   run_synthetic_parity(2);
   run_synthetic_parity(32);
+  // Partial K-tile / Q-tile boundary parity cases for vis_flash_attn paired-lane SIMD softmax masking:
+  //   N=15  (3x5):  single partial tile, N%64=15 in 1..32 (half_c=1 fully masked), partial Q-tile
+  //   N=80  (8x10): 2 tiles (64+16), final K-tile in 1..32, partial Q-tile
+  //   N=110 (10x11): 2 tiles (64+46), final K-tile in 33..63, partial Q-tile
+  //   N=128 (8x16): 2 exact full tiles (64+64), verifies loop-end barrier guard at k0+64 == N
+  run_synthetic_parity(2, 3, 5);
+  run_synthetic_parity(2, 8, 10);
+  run_synthetic_parity(2, 10, 11);
+  run_synthetic_parity(2, 8, 16);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {

@@ -14,14 +14,17 @@ struct AttnSparseArgs {
 
 constant constexpr int ATTN_LDK = 520;  // padded row stride (halves) of the staged rows
 
+inline void attn_store_f2(device float* dst, float2 v) { *(device float2*)dst = v; }
+inline void attn_store_f2(coherent(device) device float* dst, float2 v) { *(coherent(device) device float2*)dst = v; }
+
 // grid (64/(8*HT) head groups, splits, nq), 32*NSG threads. HT = head tiles of 8 per threadgroup; NSG simdgroups,
 // simdgroup s owns latent dims [s*DPS, (s+1)*DPS) with DPS = 512/NSG. Per 16-row chunk: gather rows into threadgroup
 // memory, S = Q K^T (partial over each simdgroup's dims, reduced through threadgroup memory), online softmax with
 // running max/sum per head, O += P V. Per-thread state: Q fragments HT*DPS/8, O fragments HT*DPS/8.
-template <int HT, int NSG>
+template <int HT, int NSG, typename PPart, typename PMl>
 inline void attn_sparse_impl(device const float* q, device const half* ring, device const half* chunk,
                              device const half* ckv, device const int* topk, device const float* sinks,
-                             device const float2* tab, device float* out, device float* part, device float2* ml,
+                             device const float2* tab, device float* out, PPart part, PMl ml,
                              constant AttnSparseArgs& a, uint3 tg, ushort t, ushort sg, ushort ln,
                              threadgroup half* Ks, threadgroup float* Sp, threadgroup half* Ps, threadgroup float* As,
                              threadgroup int* vflag, threadgroup float* Ms, threadgroup float* Ls) {
@@ -161,11 +164,11 @@ inline void attn_sparse_impl(device const float* q, device const half* ring, dev
         *(device float2*)(dst + d) = v;
       }
     } else {
-      device float* dst = part + ((size_t)split * ATTN_H + hgl) * ATTN_D;
+      PPart dst = part + ((size_t)split * ATTN_H + hgl) * ATTN_D;
       for (int dt = 0; dt < KT; dt++) {
         int d = sg * DPS + dt * 8 + fn;
         auto e = o[ht][dt].thread_elements();
-        *(device float2*)(dst + d) = float2(e[0], e[1]);
+        attn_store_f2(dst + d, float2(e[0], e[1]));
       }
       if (sg == 0 && (ln & 0x9) == 0) ml[split * ATTN_H + hgl] = float2(mh, lh);  // lanes with fn==0
     }
@@ -223,6 +226,7 @@ kernel void attn_sparse_combine(device const float* part [[buffer(0)]], device c
 // finish (device atomic counter per head group, reset by that threadgroup) then merges the partials of its heads with
 // exactly attn_sparse_combine's arithmetic (thread t of 128 owns dims 4t..4t+3 of each head) -> bit-identical output.
 inline bool attn_last_group(device atomic_uint* counter, uint n_groups, ushort tid, threadgroup uint* flag) {
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   threadgroup_barrier(mem_flags::mem_device);
   if (tid == 0) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -240,10 +244,9 @@ inline bool attn_last_group(device atomic_uint* counter, uint n_groups, ushort t
                    device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],                   \
                    device const int* topk [[buffer(4)]], device const float* sinks [[buffer(5)]],                  \
                    device const float2* tab [[buffer(6)]], device float* out [[buffer(7)]],                        \
-                   device float* part [[buffer(8)]], device float2* ml [[buffer(9)]],                              \
+                   coherent(device) device float* part [[buffer(8)]],                                              \
+                   coherent(device) device float2* ml [[buffer(9)]],                                               \
                    constant AttnSparseArgs& a [[buffer(10)]], device atomic_uint* cnt [[buffer(11)]],              \
-                   coherent(device) device const float* part_c [[buffer(12)]],                                     \
-                   coherent(device) device const float2* ml_c [[buffer(13)]],                                      \
                    uint3 tg [[threadgroup_position_in_grid]],                                                      \
                    ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],         \
                    ushort ln [[thread_index_in_simdgroup]]) {                                                      \
@@ -263,14 +266,14 @@ inline bool attn_last_group(device atomic_uint* counter, uint n_groups, ushort t
         const int hgl = hb + hh;                                                                                   \
         float sink = sinks[hgl];                                                                                   \
         float M = sink;                                                                                            \
-        for (int s = 0; s < a.splits; s++) M = max(M, ml_c[s * ATTN_H + hgl].x);                                   \
+        for (int s = 0; s < a.splits; s++) M = max(M, ml[s * ATTN_H + hgl].x);                                     \
         float L = exp(sink - M);                                                                                   \
         float4 acc = 0;                                                                                            \
         for (int s = 0; s < a.splits; s++) {                                                                       \
-          float2 v = ml_c[s * ATTN_H + hgl];                                                                       \
+          float2 v = ml[s * ATTN_H + hgl];                                                                         \
           float w = exp(v.x - M);                                                                                  \
           L += w * v.y;                                                                                            \
-          acc += w * ((coherent(device) device const float4*)(part_c + ((size_t)s * ATTN_H + hgl) * ATTN_D))[t];   \
+          acc += w * ((coherent(device) device const float4*)(part + ((size_t)s * ATTN_H + hgl) * ATTN_D))[t];     \
         }                                                                                                          \
         float4 o = acc / L;                                                                                        \
         if (t >= 112) {                                                                                            \
@@ -294,10 +297,9 @@ ATTN_SPARSE_LC_KERNEL(attn_sparse_lc_h16, 2, 8)
                    device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],                   \
                    device const int* topk [[buffer(4)]], device const float* sinks [[buffer(5)]],                  \
                    device const float2* tab [[buffer(6)]], device float* out [[buffer(7)]],                        \
-                   device float* part [[buffer(8)]], device float2* ml [[buffer(9)]],                              \
+                   coherent(device) device float* part [[buffer(8)]],                                              \
+                   coherent(device) device float2* ml [[buffer(9)]],                                               \
                    constant AttnSparseArgs& a [[buffer(10)]], device atomic_uint* cnt [[buffer(11)]],              \
-                   coherent(device) device const float* part_c [[buffer(12)]],                                     \
-                   coherent(device) device const float2* ml_c [[buffer(13)]],                                      \
                    uint3 tg [[threadgroup_position_in_grid]],                                                      \
                    ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],         \
                    ushort ln [[thread_index_in_simdgroup]]) {                                                      \
@@ -319,8 +321,8 @@ ATTN_SPARSE_LC_KERNEL(attn_sparse_lc_h16, 2, 8)
       constexpr int HG = 8 * HT;                                                                                   \
       const int hb = int(tg.x) * HG;                                                                               \
       const int p = a.start + qi;                                                                                  \
-      coherent(device) device const float* pc = part_c + part_off;                                                 \
-      coherent(device) device const float2* mc = ml_c + ml_off;                                                    \
+      coherent(device) device const float* pc = part + part_off;                                                   \
+      coherent(device) device const float2* mc = ml + ml_off;                                                      \
       device float* out_q = out + (size_t)qi * ATTN_H * ATTN_D;                                                    \
       for (int hh = 0; hh < HG; hh++) {                                                                            \
         const int hgl = hb + hh;                                                                                   \
