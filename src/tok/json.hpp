@@ -51,18 +51,7 @@ class Value {
 
   bool as_bool(bool d = false) const { return t_ == Type::Bool ? b_ : d; }
   double as_double(double d = 0) const { return t_ == Type::Number ? n_ : d; }
-  long long as_int(long long d = 0) const {
-    if (t_ != Type::Number) return d;
-    if (is_int_ && !s_.empty()) {
-      long long v = 0;
-      const char* beg = s_.data();
-      const char* end = beg + s_.size();
-      auto res = std::from_chars(beg, end, v);
-      return (res.ec == std::errc() && res.ptr == end) ? v : d;
-    }
-    if (!std::isfinite(n_) || n_ < -9223372036854775808.0 || n_ >= 9223372036854775808.0) return d;
-    return static_cast<long long>(n_);
-  }
+  long long as_int(long long d = 0) const;
   // Strict integer extraction: requires a finite number with zero fractional part within [min_val, max_val].
   template <typename Int = long long>
   bool try_as_int(Int& out,
@@ -108,7 +97,7 @@ class Value {
   Array& arr() { return a_; }
   size_t size() const { return t_ == Type::Array ? a_.size() : t_ == Type::Object ? o_.size() : 0; }
   const Value& operator[](size_t i) const { return a_[i]; }
-  void push_back(Value v) { if (t_ == Type::Null) t_ = Type::Array; a_.push_back(std::move(v)); }
+  void push_back(Value v) { if (t_ == Type::Null) t_ = Type::Array; if (t_ == Type::Array) a_.push_back(std::move(v)); }
 
   // objects
   const Object& obj() const { return o_; }
@@ -129,14 +118,22 @@ class Value {
   Type t_ = Type::Null;
   bool b_ = false;
   bool is_int_ = false;
+  bool has_i64_ = false;
+  int64_t i_ = 0;
   double n_ = 0;
   std::string s_;  // string value, or number text
   Array a_;
   Object o_;
 };
 
+struct ParseOptions {
+  bool allow_non_finite = false;  // allow NaN / Infinity / -Infinity (non-RFC 8259)
+  int max_depth = 128;
+  size_t max_nodes = 1000000;
+};
+
 // Parse JSON text. On error returns false and sets *err (with byte offset).
-bool parse(std::string_view text, Value& out, std::string* err = nullptr);
+bool parse(std::string_view text, Value& out, std::string* err = nullptr, const ParseOptions& opt = {});
 Value parse_or_null(std::string_view text);
 
 // Python repr() of a float, e.g. 1.0, 0.1, 1e-05, 1e+16, inf.

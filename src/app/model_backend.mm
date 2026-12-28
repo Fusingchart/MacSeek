@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
@@ -29,6 +28,7 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
   assistant_id_ = tok_.find_token("<｜Assistant｜>");
   for (int32_t i = 0; i < tok_.n_vocab(); i++)
     if (tok_.is_eog(i)) eog_.push_back(i);
+  sampler_ = sample::CpuSampler(m_->config().vocab, eog_);
   m_->set_progress([this](int done, int total) {
     std::lock_guard<std::mutex> g(smu_);
     pf_done_ = done; pf_total_ = total;
@@ -94,35 +94,6 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                   int* http_status) {
   return server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
                                            out_atts, err, http_status);
-}
-
-int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const std::vector<int32_t>& gen) {
-  const int V = (int)lg.size();
-  if (V <= 0) return 0;
-  for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
-  if (p.ignore_eos) for (int32_t e : eog_) if (e >= 0 && e < V) lg[e] = -INFINITY;
-  // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 && p.repetition_penalty != 1.0 &&
-      (p.repeat_last_n > 0 || p.repeat_last_n == -1)) {
-    const size_t n = p.repeat_last_n == -1 ? hist_.size() : std::min(hist_.size(), (size_t)p.repeat_last_n);
-    if (n > 0) {
-      std::vector<int32_t> seen(hist_.end() - n, hist_.end());
-      std::sort(seen.begin(), seen.end());
-      seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-      for (int32_t id : seen)
-        if (id >= 0 && id < V) lg[id] = lg[id] > 0 ? lg[id] / (float)p.repetition_penalty : lg[id] * (float)p.repetition_penalty;
-    }
-  }
-  // presence / frequency penalties (OpenAI): over the tokens generated in this request
-  const double pres = std::isfinite(p.presence_penalty) ? p.presence_penalty : 0.0;
-  const double freq = std::isfinite(p.frequency_penalty) ? p.frequency_penalty : 0.0;
-  if (pres != 0.0 || freq != 0.0) {
-    std::unordered_map<int32_t, int> cnt;
-    for (int32_t id : gen) cnt[id]++;
-    for (auto& [id, c] : cnt)
-      if (id >= 0 && id < V) lg[id] -= (float)(freq * c + pres);
-  }
-  return sample::sample_logits_cpu(lg.data(), V, p, rng_, cand_, probs_);
 }
 
 Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParams& p,
@@ -201,25 +172,28 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     return true;
   };
 
-  // reuse the longest cached prefix: the live state (previous prompt + reply) or the snapshot taken right after the
-  // previous prompt's prefill (chat templates drop earlier reasoning, so the live state often diverges)
+  // reuse the longest cached prefix: the live state (previous prompt + reply) or the rollback checkpoint taken at the
+  // previous prompt's cut point (chat templates drop earlier reasoning, so the live state often diverges)
   size_t live = (is_prefix(hist_, prompt) && hist_.size() < prompt.size() && prefix_imgs_match(hist_.size(), hist_imgs_))
                     ? hist_.size()
                     : 0;
-  size_t sn = (snap_ && is_prefix(snap_toks_, prompt) && snap_toks_.size() < prompt.size() &&
-               prefix_imgs_match(snap_toks_.size(), snap_imgs_))
-                  ? snap_toks_.size()
+  size_t ck = (ckpt_ && is_prefix(ckpt_toks_, prompt) && ckpt_toks_.size() < prompt.size() &&
+               prefix_imgs_match(ckpt_toks_.size(), ckpt_imgs_))
+                  ? ckpt_toks_.size()
                   : 0;
   size_t cached = 0;
-  if (live > 0 && live >= sn) {
+  if (live > 0 && live >= ck) {
     cached = live;
-  } else if (sn > 0 && m_->restore(*snap_)) {
-    hist_ = snap_toks_;
+  } else if (ck > 0 && m_->rollback(*ckpt_)) {
+    hist_ = ckpt_toks_;
     context_used_.store(hist_.size(), std::memory_order_relaxed);
-    hist_imgs_ = snap_imgs_;
-    cached = sn;
+    hist_imgs_ = ckpt_imgs_;
+    cached = ck;
   } else {
     m_->reset();
+    ckpt_.reset();
+    ckpt_toks_.clear();
+    ckpt_imgs_.clear();
     hist_.clear();
     context_used_.store(0, std::memory_order_relaxed);
     hist_imgs_.clear();
@@ -236,7 +210,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     int32_t tok = -1;
     if (sample::try_sample_from_topk(tk, V, p, rng_, &tok)) return tok;
     const float* last_lg = m_->last_logits();
-    if (last_lg) return sample::sample_logits_cpu(last_lg, V, p, rng_, cand_, probs_);
+    if (last_lg) return sampler_.sample_logits(last_lg, V, p, rng_);
     return (int32_t)tk.ids[0];
   };
 
@@ -281,9 +255,9 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
-    snap_ = m_->snapshot();
-    snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
-    snap_imgs_ = to_img_meta(cut);
+    ckpt_ = m_->checkpoint();
+    ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
+    ckpt_imgs_ = to_img_meta(cut);
     if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) {
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
@@ -293,12 +267,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
-    if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; snap_imgs_ = to_img_meta(prompt.size()); }
+    if (cut == 0) { ckpt_ = m_->checkpoint(); ckpt_toks_ = prompt; ckpt_imgs_ = to_img_meta(prompt.size()); }
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
   context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
+  if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
     std::lock_guard<std::mutex> g(smu_);
     last_.cached_n = (int)cached;
@@ -321,7 +296,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   long drafts_acc = 0, drafts_prop = 0;
   const int max_tokens = std::max(0, p.max_tokens);
   while ((int)gen.size() < max_tokens) {
-    int32_t t = need_cpu_logits ? sample(lg, p, gen) : next_gpu_tok;
+    int32_t t = need_cpu_logits ? sampler_.sample(lg, p, rng_) : next_gpu_tok;
     gen.push_back(t);
     const bool eog = tok_.is_eog(t);
     {
@@ -335,8 +310,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if ((int)gen.size() >= max_tokens) { fin = Finish::Length; break; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
+      int32_t evicted_rep_tok = -1;
+      if (p.repeat_last_n > 0 && hist_.size() >= (size_t)p.repeat_last_n) {
+        evicted_rep_tok = hist_[hist_.size() - (size_t)p.repeat_last_n];
+      }
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
+      sampler_.observe_token(t, evicted_rep_tok);
     } else if (use_spec) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];

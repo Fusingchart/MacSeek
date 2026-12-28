@@ -218,8 +218,9 @@ residency on 1214 `UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headr
   vs the pinned baseline: top-1 agreement and mean KL. First vs the llama.cpp oracle (pins "baseline v0"), then each
   change vs the engine's own pinned baseline. Quick proxy per change; full gate (long-context needle at 200K, a few
   task prompts, sustained thermals: 10-min decode) every N wins / before commit.
-- fp8/fp4 activation-quant simulation (reference behaviour) is a switch: `MACSEEK_ACTQ=0|1`; default = whichever
-  matches the oracle best on the gate.
+- fp8/fp4 activation-quant simulation (reference behaviour) is controlled by `MACSEEK_ACTQ=0|1` (default `0`, matching
+  the llama.cpp oracle best; `src/kernels/attn.mm`) and `MACSEEK_ACTQ_OUT=0|1` (defaults to `MACSEEK_ACTQ`, i.e. `0`;
+  `src/model/ds41.mm`).
 
 ## 7. Speed loop (after integration)
 Quick check (~1 min): load 200K snapshot -> decode 128 tokens (tok/s, ms/token split) -> 2048-token prefill chunk at depth
