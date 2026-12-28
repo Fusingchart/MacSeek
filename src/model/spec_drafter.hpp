@@ -34,7 +34,10 @@ class SpecDrafter {
     bool use_rare = true;    // enable Tier 7 IDF rare-token + subword identifier completion
     bool use_indent = true;  // enable Tier 8 structural line-indentation carry-over
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
+    size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
   };
+
+  enum class SyncMode { Incremental, RolledBack, FullReset };
 
   SpecDrafter() : SpecDrafter(Options{}, nullptr) {}
   explicit SpecDrafter(Options o, const tok::Tokenizer* tok = nullptr) : o_(o), tok_(tok) {
@@ -54,6 +57,130 @@ class SpecDrafter {
     if (tok_ && o_.use_byte && head_b6_.empty()) head_b6_.assign(kByteSize, -1);
   }
 
+  void reset_cursor() {
+    cursor_pos_ = -1;
+    cursor_stale_ = 0;
+    last_prop_pos_ = -1;
+    c2_cand_ = -1;
+    for (int i = 0; i < 8; i++) last_tier_of_[i] = 0;
+  }
+
+  void clear_checkpoint() {
+    ckpt_valid_ = false;
+    ckpt_overflowed_ = false;
+    ckpt_len_ = 0;
+    ckpt_byte_len_ = 0;
+    undo_top4_.clear();
+    undo_uni_inc_.clear();
+  }
+
+  void set_checkpoint() {
+    ckpt_len_ = hist_.size();
+    ckpt_byte_len_ = bytes_.size();
+    ckpt_indent_ = IndentState{at_line_start_, prev_was_opener_, prev_was_dedent_, line_has_code_,
+                               cur_indent_, last_non_ws_, last_indent_tok_, last_open_indent_tok_};
+    undo_top4_.clear();
+    undo_uni_inc_.clear();
+    ckpt_valid_ = true;
+    ckpt_overflowed_ = false;
+  }
+
+  bool has_checkpoint() const { return ckpt_valid_; }
+  size_t checkpoint_len() const { return ckpt_len_; }
+  bool checkpoint_overflowed() const { return ckpt_overflowed_; }
+
+  size_t hist_size() const { return hist_.size(); }
+  const std::vector<int32_t>& history() const { return hist_; }
+
+  size_t common_prefix_len(const int32_t* toks, size_t n) const {
+    const size_t lim = std::min(hist_.size(), n);
+    size_t i = 0;
+    while (i < lim && hist_[i] == toks[i]) i++;
+    return i;
+  }
+
+  bool rollback_to(size_t target_len) {
+    if (target_len == hist_.size()) {
+      reset_cursor();
+      return true;
+    }
+    if (!ckpt_valid_ || target_len != ckpt_len_ || target_len > hist_.size()) return false;
+    for (size_t pos = hist_.size(); pos-- > target_len; ) {
+      if (pos >= 3) {
+        const size_t s = pos - 3;
+        const size_t idx = (size_t)hash3(hist_[s], hist_[s + 1], hist_[s + 2]) & (kSufSize - 1);
+        head3_[idx] = prev_occ_[s];
+        prev_occ_[s] = -1;
+      }
+      const size_t ui = (size_t)(uint32_t)hist_[pos] & (kUniSize - 1);
+      if (undo_uni_inc_[pos - target_len]) uni_cnt_[ui]--;
+    }
+    if (!head_b6_.empty() && bytes_.size() > ckpt_byte_len_) {
+      if (bytes_.size() >= 6) {
+        const size_t first_new_i = (ckpt_byte_len_ >= 6) ? (ckpt_byte_len_ - 5) : 0;
+        const size_t last_new_i = bytes_.size() - 6;
+        for (size_t i = last_new_i + 1; i-- > first_new_i; ) {
+          const size_t idx = (size_t)hash6_ci(bytes_.data() + i) & (kByteSize - 1);
+          head_b6_[idx] = prev_b6_[i];
+          prev_b6_[i] = -1;
+        }
+      }
+      bytes_.resize(ckpt_byte_len_);
+      prev_b6_.resize(ckpt_byte_len_);
+    }
+    for (size_t i = undo_top4_.size(); i-- > 0; ) {
+      const Top4Undo& u = undo_top4_[i];
+      if (u.table == TableId::Bi) bi_[u.idx] = u.prev;
+      else if (u.table == TableId::Tri) tri_[u.idx] = u.prev;
+      else ident_[u.idx] = u.prev;
+    }
+    hist_.resize(target_len);
+    prev_occ_.resize(target_len);
+    at_line_start_ = ckpt_indent_.at_line_start;
+    prev_was_opener_ = ckpt_indent_.prev_was_opener;
+    prev_was_dedent_ = ckpt_indent_.prev_was_dedent;
+    line_has_code_ = ckpt_indent_.line_has_code;
+    cur_indent_ = ckpt_indent_.cur_indent;
+    last_non_ws_ = ckpt_indent_.last_non_ws;
+    last_indent_tok_ = ckpt_indent_.last_indent_tok;
+    last_open_indent_tok_ = ckpt_indent_.last_open_indent_tok;
+    undo_top4_.clear();
+    undo_uni_inc_.clear();
+    reset_cursor();
+    return true;
+  }
+
+  // Synchronize drafter state to `toks[0..n)` using prefix reuse or checkpoint rollback when possible,
+  // placing the new checkpoint at `ckpt_pos`, resetting per-request cursor fields, and marking prompt end.
+  SyncMode sync_prompt(const int32_t* toks, size_t n, size_t ckpt_pos) {
+    if (ckpt_pos > n) ckpt_pos = n;
+    const size_t lcp = common_prefix_len(toks, n);
+    SyncMode mode = SyncMode::FullReset;
+    if (lcp == hist_.size()) {
+      mode = SyncMode::Incremental;
+    } else if (ckpt_valid_ && lcp >= ckpt_len_ && rollback_to(ckpt_len_)) {
+      mode = SyncMode::RolledBack;
+    } else {
+      reset();
+      mode = SyncMode::FullReset;
+    }
+    const size_t cur = hist_.size();
+    if (ckpt_pos >= cur) {
+      if (!ckpt_valid_ || ckpt_len_ != ckpt_pos) {
+        clear_checkpoint();
+        if (ckpt_pos > cur) observe(toks + cur, (int)(ckpt_pos - cur), false);
+        set_checkpoint();
+      }
+      if (n > ckpt_pos) observe(toks + ckpt_pos, (int)(n - ckpt_pos), false);
+    } else {
+      if (!ckpt_valid_ || ckpt_len_ != ckpt_pos) clear_checkpoint();
+      if (n > cur) observe(toks + cur, (int)(n - cur), false);
+    }
+    reset_cursor();
+    mark_prompt_end();
+    return mode;
+  }
+
   void reset() {
     hist_.clear();
     prev_occ_.clear();
@@ -61,9 +188,8 @@ class SpecDrafter {
     prev_b6_.clear();
     prompt_end_ = 0;
     prompt_byte_end_ = 0;
-    cursor_pos_ = -1;
-    cursor_stale_ = 0;
-    last_prop_pos_ = -1;
+    reset_cursor();
+    clear_checkpoint();
     std::fill(head3_.begin(), head3_.end(), -1);
     if (!head_b6_.empty()) std::fill(head_b6_.begin(), head_b6_.end(), -1);
     std::fill(tri_.begin(), tri_.end(), Top4Entry{});
@@ -78,7 +204,6 @@ class SpecDrafter {
     last_non_ws_ = 0;
     last_indent_tok_ = -1;
     last_open_indent_tok_ = -1;
-    for (int i = 0; i < 8; i++) last_tier_of_[i] = 0;
     reset_stats();
   }
 
@@ -116,11 +241,19 @@ class SpecDrafter {
   // margin >= 0: top1 - second-chunk-max logit margin from model output.
   // Smooth confidence tagging: forced (>= 1.6f), neutral [0.9..1.6), ambiguous (< 0.9f).
   void observe_one(int32_t tok, bool online = true, float margin = -1.f) {
+    if (ckpt_valid_ && (hist_.size() - ckpt_len_) >= o_.max_undo_tokens) {
+      ckpt_valid_ = false;
+      ckpt_overflowed_ = true;
+      undo_top4_.clear();
+      undo_uni_inc_.clear();
+    }
     const int pos = (int)hist_.size();
     hist_.push_back(tok);
     prev_occ_.push_back(-1);
     const size_t ui = (size_t)(uint32_t)tok & (kUniSize - 1);
-    if (uni_cnt_[ui] < 65000u) uni_cnt_[ui]++;
+    const bool uni_inc = (uni_cnt_[ui] < 65000u);
+    if (uni_inc) uni_cnt_[ui]++;
+    if (ckpt_valid_) undo_uni_inc_.push_back(uni_inc ? 1u : 0u);
     const bool forced = (margin >= 1.6f);
     const bool ambig = (margin >= 0.f && margin < 0.9f);
     const uint16_t w = online ? (forced ? 4u : ambig ? 1u : 2u) : 1u;
@@ -128,11 +261,15 @@ class SpecDrafter {
     const uint16_t aw = ambig ? w : 0u;
     if (pos >= 1) {
       const uint64_t bkey = (uint64_t)(uint32_t)hist_[pos - 1] + 1ull;
-      update_top4(bi_[mix64(bkey) & (kBiSize - 1)], bkey, tok, w, fw, aw);
+      const size_t bidx = (size_t)mix64(bkey) & (kBiSize - 1);
+      if (ckpt_valid_) undo_top4_.push_back(Top4Undo{bi_[bidx], (uint32_t)bidx, TableId::Bi});
+      update_top4(bi_[bidx], bkey, tok, w, fw, aw);
     }
     if (pos >= 2) {
       const uint64_t tkey = ((uint64_t)(uint32_t)hist_[pos - 2] << 32) | (uint32_t)hist_[pos - 1];
-      update_top4(tri_[mix64(tkey) & (kTriSize - 1)], tkey ^ 0x9e3779b97f4a7c15ull, tok, w, fw, aw);
+      const size_t tidx = (size_t)mix64(tkey) & (kTriSize - 1);
+      if (ckpt_valid_) undo_top4_.push_back(Top4Undo{tri_[tidx], (uint32_t)tidx, TableId::Tri});
+      update_top4(tri_[tidx], tkey ^ 0x9e3779b97f4a7c15ull, tok, w, fw, aw);
     }
     if (pos >= 3) {
       const int s = pos - 3;
@@ -148,8 +285,10 @@ class SpecDrafter {
           std::string_view prev_pc = tok_->piece(hist_[pos - 1], false);
           if (is_ident_head(prev_pc)) {
             const uint64_t ikey = (uint64_t)(uint32_t)hist_[pos - 1] + 0x517cc1b727220a95ull;
+            const size_t iidx = (size_t)mix64(ikey) & (kIdentSize - 1);
             const int32_t val = is_ident_cont(pc) ? tok : -2;  // -2 = word ended sentinel -> true P(cont | head)!
-            update_top4(ident_[mix64(ikey) & (kIdentSize - 1)], ikey, val, w, fw, aw);
+            if (ckpt_valid_) undo_top4_.push_back(Top4Undo{ident_[iidx], (uint32_t)iidx, TableId::Ident});
+            update_top4(ident_[iidx], ikey, val, w, fw, aw);
           }
         }
         if (o_.use_indent) {
@@ -607,6 +746,23 @@ class SpecDrafter {
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
 
+  int cursor_pos() const { return cursor_pos_; }
+  int cursor_stale() const { return cursor_stale_; }
+  int last_prop_pos() const { return last_prop_pos_; }
+
+  bool state_equals(const SpecDrafter& o) const {
+    return hist_ == o.hist_ && prev_occ_ == o.prev_occ_ && head3_ == o.head3_ &&
+           bytes_ == o.bytes_ && prev_b6_ == o.prev_b6_ && head_b6_ == o.head_b6_ &&
+           tri_ == o.tri_ && bi_ == o.bi_ && ident_ == o.ident_ && uni_cnt_ == o.uni_cnt_ &&
+           at_line_start_ == o.at_line_start_ && prev_was_opener_ == o.prev_was_opener_ &&
+           prev_was_dedent_ == o.prev_was_dedent_ && line_has_code_ == o.line_has_code_ &&
+           cur_indent_ == o.cur_indent_ && last_non_ws_ == o.last_non_ws_ &&
+           last_indent_tok_ == o.last_indent_tok_ && last_open_indent_tok_ == o.last_open_indent_tok_ &&
+           prompt_end_ == o.prompt_end_ && prompt_byte_end_ == o.prompt_byte_end_ &&
+           cursor_pos_ == o.cursor_pos_ && cursor_stale_ == o.cursor_stale_ &&
+           last_prop_pos_ == o.last_prop_pos_;
+  }
+
  private:
   static constexpr int kNumTiers = 9;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Ind
   static constexpr size_t kSufSize  = 1 << 18;  // 262K 3-gram heads
@@ -623,6 +779,26 @@ class SpecDrafter {
     uint16_t forced[4] = {0, 0, 0, 0};
     uint16_t ambig[4] = {0, 0, 0, 0};
     uint32_t total = 0;
+    bool operator==(const Top4Entry&) const = default;
+  };
+
+  enum class TableId : uint8_t { Bi = 0, Tri = 1, Ident = 2 };
+
+  struct Top4Undo {
+    Top4Entry prev;
+    uint32_t idx = 0;
+    TableId table = TableId::Bi;
+  };
+
+  struct IndentState {
+    bool at_line_start = false;
+    bool prev_was_opener = false;
+    bool prev_was_dedent = false;
+    bool line_has_code = false;
+    int cur_indent = 0;
+    char last_non_ws = 0;
+    int32_t last_indent_tok = -1;
+    int32_t last_open_indent_tok = -1;
   };
 
   static inline bool is_id_ch(char c) {
@@ -759,6 +935,13 @@ class SpecDrafter {
   long tier_hits_[kNumTiers] = {};
   float tier_pred_sum_[kNumTiers] = {};
   float tier_hit_sum_[kNumTiers] = {};
+  bool ckpt_valid_ = false;
+  bool ckpt_overflowed_ = false;
+  size_t ckpt_len_ = 0;
+  size_t ckpt_byte_len_ = 0;
+  IndentState ckpt_indent_{};
+  std::vector<Top4Undo> undo_top4_;
+  std::vector<uint8_t> undo_uni_inc_;
 };
 
 }  // namespace ms::ds41

@@ -296,15 +296,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   fprintf(stderr, "serve: prompt %zu tokens (%zu cached) prefill %.0f ms\n", prompt.size(), cached, pf_ms);
   std::vector<int32_t> gen;
-  Timer td;
   Finish fin = Finish::Length;
   int32_t next_gpu_tok = first_tok;
   const bool use_spec = gpu_greedy && spec_k_ >= 2 && (bool)drafter_;
   if (use_spec) {
-    drafter_->reset();
-    if (!prompt.empty()) drafter_->observe(prompt.data(), (int)prompt.size(), false);
-    drafter_->mark_prompt_end();
+    const size_t ckpt_pos = (cut > 0 && cut <= prompt.size()) ? cut : prompt.size();
+    drafter_->sync_prompt(prompt.data(), prompt.size(), ckpt_pos);
+  } else if (drafter_) {
+    drafter_->clear_checkpoint();
   }
+  Timer td;
   float last_m = -1.f;
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
