@@ -35,7 +35,7 @@ header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover, header .acts button[aria-pressed="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
@@ -95,16 +95,18 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 
 /* markdown */
 .body p { margin: 0 0 .8em; } .body p:last-child { margin-bottom: 0; }
-.body h1, .body h2, .body h3, .body h4 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; margin: 1.2em 0 .5em;
+.body h1, .body h2, .body h3, .body h4, .body h5, .body h6 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; margin: 1.2em 0 .5em;
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
+.body li > ul, .body li > ol { margin-bottom: 0; }
 .body code { background: #ececec; padding: 0 3px; font-size: 13px; }
 .body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
 .body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
   padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
-.body table { border-collapse: collapse; margin: 0 0 .8em; }
+.body .table-wrap { overflow-x: auto; margin: 0 0 .8em; }
+.body table { border-collapse: collapse; margin: 0; overflow-wrap: normal; }
 .body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
@@ -226,6 +228,53 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   #attach { min-width: 76px; padding: 0 12px; }
   #send { min-width: 80px; padding: 0 14px; }
 }
+
+@media (forced-colors: active) {
+  .dot { forced-color-adjust: none; background: CanvasText; }
+  .dot.off { background: Canvas; outline: 1px solid CanvasText; }
+  .progress i { forced-color-adjust: none; background: Highlight; }
+  header .acts button[aria-pressed="true"],
+  .seg button[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: CanvasText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .msg.user .who {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: CanvasText;
+    border-left: 4px solid Highlight;
+  }
+  #input:focus,
+  .field input:focus,
+  textarea.box:focus {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  header .acts button:focus-visible,
+  .seg button:focus-visible,
+  .row-btns button:focus-visible,
+  #attach:focus-visible,
+  #send:focus-visible,
+  .tile-rm:focus-visible,
+  #attach-err button:focus-visible,
+  .zoom-bar button:focus-visible,
+  .msg-thumb:focus-visible,
+  .msg .tools button:focus-visible,
+  details.think summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  header .acts button[aria-pressed="true"]:focus-visible,
+  .seg button[aria-pressed="true"]:focus-visible {
+    outline: 2px solid HighlightText;
+    outline-offset: -4px;
+  }
+}
 </style>
 </head>
 <body>
@@ -239,7 +288,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span id="vision-cell"><b id="vision-status">VISION —</b></span>
   </div>
   <div class="acts">
-    <button id="newchat" title="New chat (Ctrl+K)">NEW</button>
+    <button id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
     <button id="togglesettings" aria-pressed="true">SETTINGS</button>
   </div>
 </header>
@@ -295,6 +344,8 @@ code.api:hover { background: var(--ink); color: var(--paper); }
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
       <div class="kv"><span>Context</span><span id="e-ctx">—</span></div>
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
+      <div class="kv"><span>Vision</span><span id="e-vision">—</span></div>
+      <div class="kv"><span>Spec</span><span id="e-spec">—</span></div>
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
@@ -335,7 +386,11 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); return true; } catch { return false; } },
 };
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
+const savedPrefs = store.get("prefs", null);
+const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
+let userEditedMaxTokens = false;
+let serverProps = null;
+let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
 const savedMsgs = store.get("chat", []);
 let msgs = Array.isArray(savedMsgs) ? savedMsgs : [];   // {role, content, images?, reasoning?, meta?}
 
@@ -395,6 +450,8 @@ function setAttachError(msg) {
 }
 function updateHintLeft() {
   if (busy) { $("#hint-left").textContent = "GENERATING"; return; }
+  const nc = $("#newchat");
+  if (nc && nc.dataset.confirm === "true") return;
   if (visionEnabled === false) { $("#hint-left").textContent = "VISION OFF — NO MMPROJ LOADED"; return; }
   $("#hint-left").textContent = "READY";
 }
@@ -533,11 +590,19 @@ async function addImageFiles(fileList) {
   renderTray();
 }
 
+function currentModel() {
+  return (serverProps && typeof serverProps.model === "string" && serverProps.model) ? serverProps.model : "macseek";
+}
+
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
     `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
-  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => { prefs[k] = e.target.value === "" ? "" : Number(e.target.value); savePrefs(); });
+  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => {
+    if (k === "max_tokens") userEditedMaxTokens = true;
+    prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
+    savePrefs();
+  });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
   for (const seg of ["mode", "effort"])
@@ -560,47 +625,110 @@ $("#togglesettings").addEventListener("click", (e) => {
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function inline(s) {
-  return s.replace(/`([^`\n]+)`/g, (_, c) => `<code>${c}</code>`)
+  const codes = [];
+  let tok = "\uE000";
+  while (s.includes(tok)) tok += "\uE000";
+  const protectedText = s.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/g, (_, ticks, c) => {
+    const body = ticks.length > 1 && c.length >= 2 && c.startsWith(" ") && c.endsWith(" ") && /[^ ]/.test(c) ? c.slice(1, -1) : c;
+    const idx = codes.length;
+    codes.push(`<code>${body}</code>`);
+    return `${tok}C${idx}${tok}`;
+  });
+  const formatted = protectedText
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  if (!codes.length) return formatted;
+  return formatted.replace(new RegExp(`${tok}C(\\d+)${tok}`, "g"), (_, idx) => codes[Number(idx)]);
 }
-function md(src) {
-  const out = []; const lines = src.split("\n"); let i = 0;
+const MAX_QUOTE_DEPTH = 16;
+const headingRe = /^ {0,3}(#{1,6})\s+(.*)$/;
+const hrRe = /^ {0,3}(-{3,}|\*{3,}|_{3,})\s*$/;
+const listItemRe = /^([ \t]*)([-*+]|\d+[.)])\s+(.*)$/;
+const quoteRe = /^ {0,3}> ?/;
+const isTableRow = (s) => /^ {0,3}\|.*\|\s*$/.test(s);
+const isTableSep = (s) => /^ {0,3}\|[\s:|-]+\|\s*$/.test(s) && /-/.test(s);
+const isTableStart = (lines, idx) => idx + 1 < lines.length && isTableRow(lines[idx]) && isTableSep(lines[idx + 1]);
+function matchFenceOpen(line) {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/);
+  if (!m) return null;
+  const marker = m[1], rest = m[2].trim();
+  if (marker[0] === "`" && rest.includes("`")) return null;
+  const langMatch = rest.match(/^([\w#.+-]+)/);
+  return { ch: marker[0], len: marker.length, lang: langMatch ? langMatch[1] : "" };
+}
+function md(src, depth = 0) {
+  const out = []; const lines = src.replace(/\r\n?/g, "\n").split("\n"); let i = 0;
   while (i < lines.length) {
-    let l = lines[i];
-    const fence = l.match(/^```\s*([\w+-]*)/);
+    const l = lines[i];
+    const fence = matchFenceOpen(l);
     if (fence) {
+      const closeRe = new RegExp(`^ {0,3}${fence.ch}{${fence.len},}[ \\t]*$`);
       const buf = []; i++;
-      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
-      i++;
-      out.push(`<pre>${fence[1] ? `<span class="lang">${esc(fence[1])}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
+      while (i < lines.length && !closeRe.test(lines[i])) buf.push(lines[i++]);
+      if (i < lines.length) i++;
+      out.push(`<pre>${fence.lang ? `<span class="lang">${esc(fence.lang)}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
-    const h = l.match(/^(#{1,4})\s+(.*)/);
+    const h = l.match(headingRe);
     if (h) { out.push(`<h${h[1].length}>${inline(esc(h[2]))}</h${h[1].length}>`); i++; continue; }
-    if (/^(-{3,}|\*{3,})\s*$/.test(l)) { out.push("<hr>"); i++; continue; }
-    if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
-      const ordered = /^\s*\d/.test(l); const items = [];
-      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, ""));
-      out.push(`<${ordered ? "ol" : "ul"}>${items.map((t) => `<li>${inline(esc(t))}</li>`).join("")}</${ordered ? "ol" : "ul"}>`);
+    if (hrRe.test(l)) { out.push("<hr>"); i++; continue; }
+    if (listItemRe.test(l)) {
+      const stack = [];
+      let html = "";
+      while (i < lines.length && !hrRe.test(lines[i])) {
+        const m = lines[i].match(listItemRe);
+        if (!m) break;
+        const indent = m[1].replace(/\t/g, "    ").length;
+        const tag = /^\d/.test(m[2]) ? "ol" : "ul";
+        const text = inline(esc(m[3]));
+        while (stack.length && indent < stack[stack.length - 1].indent) html += `</li></${stack.pop().tag}>`;
+        if (!stack.length || indent > stack[stack.length - 1].indent) {
+          stack.push({ tag, indent });
+          html += `<${tag}><li>${text}`;
+        } else if (stack[stack.length - 1].tag !== tag) {
+          html += `</li></${stack.pop().tag}>`;
+          stack.push({ tag, indent });
+          html += `<${tag}><li>${text}`;
+        } else {
+          html += `</li><li>${text}`;
+        }
+        i++;
+      }
+      while (stack.length) html += `</li></${stack.pop().tag}>`;
+      out.push(html);
       continue;
     }
-    if (/^>\s?/.test(l)) {
+    if (quoteRe.test(l)) {
       const buf = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^>\s?/, ""));
-      out.push(`<blockquote>${inline(esc(buf.join(" ")))}</blockquote>`); continue;
+      while (i < lines.length && quoteRe.test(lines[i])) buf.push(lines[i++].replace(quoteRe, ""));
+      const inner = depth < MAX_QUOTE_DEPTH
+        ? md(buf.join("\n"), depth + 1)
+        : `<p>${inline(esc(buf.join("\n"))).replace(/\n/g, "<br>")}</p>`;
+      out.push(`<blockquote>${inner}</blockquote>`);
+      continue;
     }
-    if (/^\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+    if (isTableStart(lines, i)) {
       const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
       const head = row(l); i += 2; const body = [];
-      while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
-      out.push(`<table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      while (i < lines.length && isTableRow(lines[i])) body.push(row(lines[i++]));
+      out.push(`<div class="table-wrap"><table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table></div>`);
       continue;
     }
     const buf = [];
-    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^```|^#{1,4}\s|^\s*([-*+]|\d+[.)])\s+|^>/.test(lines[i])) buf.push(lines[i++]);
+    do {
+      buf.push(lines[i++]);
+    } while (
+      i < lines.length &&
+      !/^\s*$/.test(lines[i]) &&
+      !matchFenceOpen(lines[i]) &&
+      !headingRe.test(lines[i]) &&
+      !hrRe.test(lines[i]) &&
+      !listItemRe.test(lines[i]) &&
+      !quoteRe.test(lines[i]) &&
+      !isTableStart(lines, i)
+    );
     out.push(`<p>${inline(esc(buf.join("\n"))).replace(/\n/g, "<br>")}</p>`);
   }
   return out.join("");
@@ -754,6 +882,7 @@ chatEl.addEventListener("drop", (e) => {
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
+  if (b) resetNewchatConfirm();
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   syncComposerState();
@@ -784,7 +913,7 @@ function buildMessagesPayload(extraImages) {
 function buildBody() {
   const out = buildMessagesPayload();
   const body = {
-    model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
+    model: currentModel(), messages: out, stream: true, stream_options: { include_usage: true },
     chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
   };
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
@@ -850,12 +979,24 @@ $("#composer").addEventListener("submit", (e) => {
   if (!text.trim() && !staged.length) return;
   const blocked = validateStagedForSend();
   if (blocked) { setAttachError(blocked); syncComposerState(); return; }
+  resetNewchatConfirm();
   const msg = { role: "user", content: text };
   if (staged.length) msg.images = staged.slice();
   msgs.push(msg);
   $("#input").value = ""; staged = []; setAttachError(""); autosize(); renderTray(); save(); generate();
 });
 const input = $("#input");
+const newchat = $("#newchat");
+let newchatConfirmTimer = null;
+function resetNewchatConfirm() {
+  const armed = newchat.dataset.confirm === "true" || newchatConfirmTimer !== null;
+  if (newchatConfirmTimer !== null) { clearTimeout(newchatConfirmTimer); newchatConfirmTimer = null; }
+  if (!armed) return;
+  delete newchat.dataset.confirm;
+  newchat.textContent = "NEW";
+  newchat.removeAttribute("aria-label");
+  updateHintLeft();
+}
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
@@ -863,10 +1004,27 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if ($("#zoom-modal").classList.contains("show")) { closeZoom(); return; }
     if (busy) ctrl && ctrl.abort();
+    else resetNewchatConfirm();
   }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
+  if (!busy && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key.toLowerCase() === "n" || e.code === "KeyN")) {
+    e.preventDefault();
+    newchat.click();
+  }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; staged = []; setAttachError(""); save(); render(); renderTray(); input.focus(); });
+newchat.addEventListener("click", () => {
+  if (busy) return;
+  if (msgs.length === 0 && staged.length === 0) { resetNewchatConfirm(); setAttachError(""); input.focus(); return; }
+  if (newchat.dataset.confirm !== "true") {
+    newchat.dataset.confirm = "true";
+    newchat.textContent = "CLEAR?";
+    newchat.setAttribute("aria-label", "Confirm clearing chat");
+    $("#hint-left").textContent = "CLICK AGAIN TO CLEAR · ESC CANCEL";
+    newchatConfirmTimer = setTimeout(resetNewchatConfirm, 4000);
+    return;
+  }
+  resetNewchatConfirm();
+  msgs = []; staged = []; setAttachError(""); save(); render(); renderTray(); input.focus();
+});
 
 // ---------- engine status ----------
 async function refreshStats() {
@@ -902,12 +1060,56 @@ async function refreshStats() {
 }
 setInterval(refreshStats, 1500);
 
+// ---------- server props & capabilities ----------
+function renderApiBox() {
+  const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
+  $("#api-base").textContent = BASE + "/v1";
+  $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+}
+function renderCapabilities() {
+  if (!serverProps) return;
+  const v = serverProps.modalities && typeof serverProps.modalities.vision === "boolean"
+    ? serverProps.modalities.vision
+    : (typeof serverProps.vision_loaded === "boolean" ? serverProps.vision_loaded : null);
+  if (v !== null) {
+    const lim = serverProps.vision_limits;
+    $("#e-vision").textContent = v
+      ? (lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON")
+      : "OFF";
+  }
+  const sp = serverProps.speculation;
+  if (sp && typeof sp.enabled === "boolean") {
+    $("#e-spec").textContent = sp.enabled ? `ON · K=${sp.spec_k}` : "OFF";
+  }
+}
+async function loadProps() {
+  try {
+    const r = await fetch(BASE + "/props");
+    if (!r.ok) return;
+    const p = await r.json();
+    if (!p || typeof p !== "object") return;
+    serverProps = p;
+    if (typeof p.default_max_tokens === "number" && p.default_max_tokens > 0) {
+      DEFAULTS.max_tokens = p.default_max_tokens;
+      if (!hasSavedMaxTokens && !userEditedMaxTokens) {
+        prefs.max_tokens = p.default_max_tokens;
+        const el = $("#f-max_tokens");
+        if (el) el.value = prefs.max_tokens;
+      }
+    }
+    if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
+    if (typeof p.n_ctx === "number" && p.n_ctx > 0 && $("#ctxmax").textContent === "—")
+      $("#ctxmax").textContent = p.n_ctx.toLocaleString();
+    renderApiBox();
+    renderCapabilities();
+  } catch {}
+}
+
 // ---------- API box ----------
-$("#api-base").textContent = BASE + "/v1";
-$("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
+renderApiBox();
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); renderTray(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); renderTray(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>
