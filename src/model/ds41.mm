@@ -135,6 +135,47 @@ struct Model::Impl {
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
+    void ensure_init(const Config& cfg, const attn::State& ast) {
+      if (init) return;
+      auto& d = Device::get();
+      auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+      constexpr int M = 8;
+      h = AV(M * 20480ull * 4, "v.h");
+      h2 = AV(M * 20480ull * 4, "v.h2");
+      x = AV(M * 5120ull * 4, "v.x");
+      sub = AV(M * 5120ull * 4, "v.sub");
+      mixA = AV(M * 24ull * 4, "v.mixA");
+      mixF = AV(M * 24ull * 4, "v.mixF");
+      qa = AV(M * 1280ull * 4, "v.qa");
+      qrn = AV(M * 1280ull * 4, "v.qrn");
+      q = AV(M * 32768ull * 4, "v.q");
+      kv = AV(M * 512ull * 4, "v.kv");
+      for (int i = 0; i < 4; i++) {
+        ckv[i] = AV(M * 512ull * 4, "v.ckv");
+        cgate[i] = AV(M * 512ull * 4, "v.cgate");
+        cst_bak[i].resize(ast.cst[i].size);
+      }
+      iq = AV(M * 4096ull * 4, "v.iq");
+      iw = AV(M * 32ull * 4, "v.iw");
+      aout = AV(M * 32768ull * 4, "v.aout");
+      oa = AV(M * 8192ull * 4, "v.oa");
+      rids = AV(M * 6ull * 4, "v.rids");
+      rw = AV(M * 6ull * 4, "v.rw");
+      plog = AV(M * 384ull * 4, "v.plog");
+      plog2 = AV(M * 384ull * 4, "v.plog2");
+      ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
+      ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
+      edeq = AV(M * 24ull * 256 * 4, "v.edeq");
+      kv_stage = AV((size_t)cfg.n_layers * M * 512ull * 2, "v.kv_stage");
+      moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
+      ptr_tbl = AV((size_t)cfg.n_layers * 4096ull, "v.ptr_tbl");
+      uniq_tbl = AV((size_t)cfg.n_layers * 8192ull, "v.uniq_tbl");
+      ind_tbl = AV((size_t)cfg.n_layers * 64ull, "v.ind_tbl");
+      logits = AV((size_t)M * cfg.vocab * 4, "v.logits");
+      arg = AV(M * 4ull, "v.arg");
+      arg_val = AV(M * 4ull, "v.arg_val");
+      init = true;
+    }
   } vbuf;
 };
 
@@ -1758,45 +1799,7 @@ void Model::warmup_verify(int max_k) {
   auto& P = *p_;
   auto& V = P.vbuf;
   auto& d = Device::get();
-  if (!V.init) {
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
   // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
   const int lim = std::min(std::max(max_k, 2), 8);
   for (int nt : {2, 4, 6, 8}) {
@@ -1856,46 +1859,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     fprintf(stderr, "macseek: verify_step pos %d + n %d > max_pos %d\n", pos_, n, P.ast.opt.max_pos);
     abort();
   }
-  if (!V.init) {
-    auto& d = Device::get();
-    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
-    constexpr int M = 8;
-    V.h = AV(M * 20480ull * 4, "v.h");
-    V.h2 = AV(M * 20480ull * 4, "v.h2");
-    V.x = AV(M * 5120ull * 4, "v.x");
-    V.sub = AV(M * 5120ull * 4, "v.sub");
-    V.mixA = AV(M * 24ull * 4, "v.mixA");
-    V.mixF = AV(M * 24ull * 4, "v.mixF");
-    V.qa = AV(M * 1280ull * 4, "v.qa");
-    V.qrn = AV(M * 1280ull * 4, "v.qrn");
-    V.q = AV(M * 32768ull * 4, "v.q");
-    V.kv = AV(M * 512ull * 4, "v.kv");
-    for (int i = 0; i < 4; i++) {
-      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
-      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
-      V.cst_bak[i].resize(P.ast.cst[i].size);
-    }
-    V.iq = AV(M * 4096ull * 4, "v.iq");
-    V.iw = AV(M * 32ull * 4, "v.iw");
-    V.aout = AV(M * 32768ull * 4, "v.aout");
-    V.oa = AV(M * 8192ull * 4, "v.oa");
-    V.rids = AV(M * 6ull * 4, "v.rids");
-    V.rw = AV(M * 6ull * 4, "v.rw");
-    V.plog = AV(M * 384ull * 4, "v.plog");
-    V.plog2 = AV(M * 384ull * 4, "v.plog2");
-    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
-    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
-    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
-    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
-    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
-    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
-    V.uniq_tbl = AV((size_t)cfg_.n_layers * 8192ull, "v.uniq_tbl");
-    V.ind_tbl = AV((size_t)cfg_.n_layers * 64ull, "v.ind_tbl");
-    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
-    V.arg = AV(M * 4ull, "v.arg");
-    V.arg_val = AV(M * 4ull, "v.arg_val");
-    V.init = true;
-  }
+  V.ensure_init(cfg_, P.ast);
 
   Timer tt;
   const int start = pos_;
