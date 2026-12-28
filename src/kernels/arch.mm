@@ -11,7 +11,7 @@
 namespace ms::arch {
 namespace {
 
-struct HcParams { uint32_t n_groups, has_post, has_mixes, n_tokens; float norm_eps, hc_eps; int32_t iters; uint32_t fused, has_pre, safe_inplace, row_splits; };
+struct HcParams { uint32_t n_groups, has_post, has_mixes, n_tokens; float norm_eps, hc_eps; int32_t iters; uint32_t fused, has_pre, inplace, row_splits; };
 struct RouterParams { uint32_t n_tokens, n_groups; float route_scale; uint32_t pad; };
 struct EngramParams { uint32_t n_tokens; float eps, clamp; uint32_t pad; };
 struct EmbedParams { uint32_t n_tokens, row_stride, copies, dim; };
@@ -88,9 +88,8 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   ARCH_PSO(p_rows, "arch_hc_mixes_rows");
   ARCH_PSO(p_mma32, "arch_hc_mixes_mma32");
   const bool has_post = (bool)a.x_sub, has_mixes = (bool)a.fn, has_pre = (bool)a.x_out;
-  static const bool safe = env_int("MACSEEK_ARCH_HC_SAFE", 1) != 0;
   HcParams P{0, has_post ? 1u : 0u, has_mixes ? 1u : 0u, (uint32_t)a.n, kNormEps, kHcEps, kSinkhornIters, 1,
-             has_pre ? 1u : 0u, safe ? 1u : 0u, 1u};
+             has_pre ? 1u : 0u, 0u, 1u};
   const Buffer h_new = has_post ? a.h_out : a.h_in;
   HcMode mode = hc_mode();
   if ((a.n == 1 || (a.exact_verify && a.n <= 8)) && mode != HcMode::Rows) {
@@ -101,7 +100,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
     P.fused = (multi ? 1u : (mode == HcMode::Fused ? 1u : 0u)) | (a.broadcast_mix_prev ? 2u : 0u);
     int S = a.row_splits > 0 ? a.row_splits : options().hc_row_splits;
     const bool inplace = has_post && a.h_in.buf == a.h_out.buf && a.h_in.off == a.h_out.off;
-    P.safe_inplace = (safe && inplace) ? 1u : 0u;
+    P.inplace = inplace ? 1u : 0u;
     if (S < 1 || 24 % S != 0 || !has_mixes || inplace || (!multi && mode != HcMode::Fused)) S = 1;
     P.row_splits = (uint32_t)S;
     uint32_t T = chunk;
@@ -164,16 +163,6 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   if (kind == 2) e.dispatch_groups((a.n + 31) / 32, 1, 1, 256);
   else if (kind == 1) e.dispatch_groups((a.n + 7) / 8, 1, 1, 128);
   else e.dispatch_groups(a.n, 1, 1, 256);
-}
-
-void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n) {
-  ARCH_PSO(p, "arch_hc_mean");
-  uint32_t nn = n;
-  e.set_pipeline(p);
-  e.set_buffer(0, h);
-  e.set_buffer(1, out);
-  e.set_value(2, nn);
-  e.dispatch_threads(n * kDim, 1, 1, 256);
 }
 
 void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s, bool bf16) {
