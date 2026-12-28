@@ -43,6 +43,50 @@ static bool check_token(const float* logits, const float* bias, const int* gid, 
   return true;
 }
 
+// Verify encode_router_fused_n matches n repeated single-token calls bit-for-bit (and BF16 == F32 when has_bf16).
+static bool check_fused_n_bitwise(const char* label, Buffer bW, Buffer bWbf, bool has_bf16, Buffer bb,
+                                  const arch::Scratch& s, arch_test::Rng& r) {
+  auto& d = Device::get();
+  Buffer bx_n = d.alloc(8 * 5120 * 4);
+  Buffer bid_1 = d.alloc(24), bw_1 = d.alloc(24);
+  Buffer bid_n = d.alloc(8 * 24), bw_n = d.alloc(8 * 24);
+  Buffer bid_n_bf = d.alloc(8 * 24), bw_n_bf = d.alloc(8 * 24);
+  std::vector<float> x_n(8 * 5120), ref_log(8 * 384), ref_w(8 * 6);
+  std::vector<int> ref_id(8 * 6);
+  bool all_ok = true;
+  for (int n = 2; n <= 8; n++) {
+    r.fill_normal(x_n.data(), (size_t)n * 5120, 1.0f);
+    memcpy(bx_n.cpu(), x_n.data(), (size_t)n * 5120 * 4);
+    for (int t = 0; t < n; t++) {
+      { Enc e; arch::encode_router_fused(e, bx_n.sub((size_t)t * 5120 * 4, 5120 * 4), bW, bb, bid_1, bw_1, s, false); e.wait(); }
+      memcpy(&ref_log[(size_t)t * 384], s.router_logits.cpu(), 384 * 4);
+      memcpy(&ref_id[(size_t)t * 6], bid_1.cpu(), 24);
+      memcpy(&ref_w[(size_t)t * 6], bw_1.cpu(), 24);
+    }
+    { Enc e; arch::encode_router_fused_n(e, bx_n, bW, bb, bid_n, bw_n, n, s, false); e.wait(); }
+    bool f32_exact = memcmp(ref_log.data(), s.router_logits.cpu(), (size_t)n * 384 * 4) == 0 &&
+                     memcmp(ref_id.data(), bid_n.cpu(), (size_t)n * 24) == 0 &&
+                     memcmp(ref_w.data(), bw_n.cpu(), (size_t)n * 24) == 0;
+    bool bf16_exact = true;
+    if (has_bf16) {
+      { Enc e; arch::encode_router_fused_n(e, bx_n, bWbf, bb, bid_n_bf, bw_n_bf, n, s, true); e.wait(); }
+      bf16_exact = memcmp(ref_log.data(), s.router_logits.cpu(), (size_t)n * 384 * 4) == 0 &&
+                   memcmp(ref_id.data(), bid_n_bf.cpu(), (size_t)n * 24) == 0 &&
+                   memcmp(ref_w.data(), bw_n_bf.cpu(), (size_t)n * 24) == 0 &&
+                   memcmp(bid_n.cpu(), bid_n_bf.cpu(), (size_t)n * 24) == 0 &&
+                   memcmp(bw_n.cpu(), bw_n_bf.cpu(), (size_t)n * 24) == 0;
+    }
+    if (!f32_exact || !bf16_exact) {
+      printf("  router_fused_n %s n=%d: FAIL (f32_vs_1=%s bf16_vs_f32=%s)\n", label, n, f32_exact ? "ok" : "FAIL",
+             bf16_exact ? "ok" : "FAIL");
+      all_ok = false;
+    }
+  }
+  printf("router_fused_n %s n=2..8 bitwise (vs single-token%s): %s\n", label, has_bf16 ? " & BF16==F32" : "",
+         all_ok ? "ok" : "FAIL");
+  return all_ok;
+}
+
 int main() {
   arch_test::Rng r(42);
   auto& d = Device::get();
@@ -121,6 +165,21 @@ int main() {
     for (int i = 1; i < R; i++) bad += memcmp((char*)sid.cpu() + i * 24, sid.cpu(), 24) || memcmp((char*)sw.cpu() + i * 24, sw.cpu(), 24);
     printf("router_fused %d-dispatch stress: %s (%d differ)\n", R, bad ? "FAIL" : "ok", bad);
     ok &= bad == 0;
+    if (pass == 0) {
+      ok &= check_fused_n_bitwise("synthetic f32", bW, Buffer{}, false, bb, s, r);
+      // Exact-BF16 synthetic weights: zero out low 16 bits of W so F32 and BF16 paths must be bit-identical.
+      std::vector<float> Wbf_f32(W.size());
+      std::vector<uint16_t> Wbf(W.size());
+      const uint32_t* wu = (const uint32_t*)W.data();
+      uint32_t* wbf_u = (uint32_t*)Wbf_f32.data();
+      for (size_t i = 0; i < W.size(); i++) {
+        wbf_u[i] = wu[i] & 0xFFFF0000u;
+        Wbf[i] = (uint16_t)(wu[i] >> 16);
+      }
+      Buffer bWbf_f32 = up(Wbf_f32.data(), Wbf_f32.size() * 4);
+      Buffer bWbf = up(Wbf.data(), Wbf.size() * 2);
+      ok &= check_fused_n_bitwise("synthetic bf16", bWbf_f32, bWbf, true, bb, s, r);
+    }
     if (pass == 1) {
       // Bitwise check: verify real blk.0.ffn_gate_inp is exact BF16 and arch_router_fused_bf16 is bit-identical to F32.
       uint32_t lo = 0;
@@ -138,8 +197,10 @@ int main() {
                      memcmp(bid.cpu(), bid_bf.cpu(), 24) == 0 && memcmp(bw.cpu(), bw_bf.cpu(), 24) == 0;
         printf("router_fused_bf16 real blk.0 bitwise == F32: %s\n", exact ? "ok" : "FAIL");
         ok &= exact;
+        ok &= check_fused_n_bitwise("real blk.0", bW, bWbf, true, bb, s, r);
       } else {
         printf("router_fused_bf16 skipped (real blk.0 has non-zero low 16 bits)\n");
+        ok &= check_fused_n_bitwise("real blk.0 f32", bW, Buffer{}, false, bb, s, r);
       }
     }
   }
