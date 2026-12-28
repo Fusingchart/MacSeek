@@ -1,0 +1,499 @@
+// CPU unit tests for startup optimization helpers:
+//   1. Adaptive memory settling target calculation and state transitions (vs legacy 250 ms loop)
+//   2. Precompiled metallib path resolution and .metal source fallback
+//   3. Bit-exact parallel router BF16 check, F32->BF16 copy, and pred_w Q4_0 / Q8_0 quantization
+//   4. Model-aware warmup_verify pipeline selection from ExpertLayout
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "core/startup.hpp"
+#include "store/memguard.hpp"
+
+using namespace ms;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+      std::abort();                                                                      \
+    }                                                                                    \
+  } while (0)
+
+namespace {
+
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kGiB = 1ull << 30;
+
+// ---- 1. Adaptive memory settling ----
+
+void test_adaptive_settling() {
+  SettleConfig cfg;
+  CHECK(!cfg.adaptive);  // MACSEEK_SETTLE_ADAPTIVE defaults to 0 (opt-in legacy 250 ms loop)
+  cfg.planned = 2 * kGiB;
+  cfg.headroom = 3 * kGiB;
+  cfg.cap = (uint64_t)(45.5 * (double)kGiB);
+  cfg.gpu_budget = 60 * kGiB;
+  cfg.adaptive = true;
+
+  // 1a. Target calculation: small self_footprint -> capped by cfg.cap (45.5 + 2 + 3 = 50.5 GiB).
+  {
+    MemStatus m;
+    m.self_footprint = 8 * kGiB;  // gpu_budget - self - planned = 50 GiB > 45.5 GiB
+    CHECK(settle_target_bytes(m, cfg) == cfg.cap + cfg.planned + cfg.headroom);
+  }
+
+  // 1b. Target calculation: larger self_footprint (15 GiB) reduces effective cap to 43 GiB -> target 48 GiB.
+  {
+    MemStatus m;
+    m.self_footprint = 15 * kGiB;  // gpu_budget - 15 - 2 = 43 GiB < 45.5 GiB
+    CHECK(settle_target_bytes(m, cfg) == 43 * kGiB + 2 * kGiB + 3 * kGiB);
+  }
+
+  // 1c. Target calculation: underflow guard when self_footprint + planned >= gpu_budget -> effective_cap = 0.
+  {
+    MemStatus m;
+    m.self_footprint = 59 * kGiB;
+    CHECK(settle_target_bytes(m, cfg) == cfg.planned + cfg.headroom);
+  }
+
+  // 1d. Legacy target ignores self_footprint and gpu_budget.
+  {
+    SettleConfig lcfg = cfg;
+    lcfg.adaptive = false;
+    MemStatus m;
+    m.self_footprint = 20 * kGiB;
+    CHECK(settle_target_bytes(m, lcfg) == lcfg.planned + lcfg.headroom + lcfg.cap);
+  }
+
+  // 1e. Immediate exit (0 probes, 0 sleep) when already at or above adaptive target.
+  {
+    MemStatus m0;
+    m0.self_footprint = 15 * kGiB;  // target = 48 GiB
+    m0.available = 48 * kGiB;
+    int probes = -1;
+    int total_sleep = 0;
+    MemStatus res = settle_memory(
+        m0, cfg,
+        []() {
+          CHECK(false && "should not probe when already above target");
+          return MemStatus{};
+        },
+        [&](int us) { total_sleep += us; }, &probes);
+    CHECK(probes == 0);
+    CHECK(total_sleep == 0);
+    CHECK(res.available == 48 * kGiB);
+  }
+
+  // 1f. Already-stable memory below target exits after 2 consecutive 50 ms probes (100 ms total).
+  {
+    MemStatus m0;
+    m0.self_footprint = 9 * kGiB;
+    m0.available = 44 * kGiB;
+    std::vector<uint64_t> seq = {
+        44 * kGiB + 10 * kMiB,  // delta 10 MiB < 64 MiB -> stable_count = 1
+        44 * kGiB + 20 * kMiB,  // delta 10 MiB < 64 MiB -> stable_count = 2 -> exit
+        44 * kGiB + 30 * kMiB,  // should not be reached
+    };
+    size_t idx = 0;
+    std::vector<int> sleeps;
+    int probes = 0;
+    MemStatus res = settle_memory(
+        m0, cfg,
+        [&]() {
+          MemStatus m = m0;
+          m.available = seq[idx++];
+          return m;
+        },
+        [&](int us) { sleeps.push_back(us); }, &probes);
+    CHECK(probes == 2);
+    CHECK(sleeps.size() == 2);
+    CHECK(sleeps[0] == 50000 && sleeps[1] == 50000);
+    CHECK(res.available == 44 * kGiB + 20 * kMiB);
+  }
+
+  // 1g. Rising available memory (exiting process reclamation) resets stability counter and waits until settled.
+  {
+    MemStatus m0;
+    m0.self_footprint = 9 * kGiB;
+    m0.available = 30 * kGiB;
+    std::vector<uint64_t> seq = {
+        32 * kGiB,              // +2 GiB -> stable_count = 0
+        32 * kGiB + 10 * kMiB,  // +10 MiB -> stable_count = 1
+        35 * kGiB,              // +~3 GiB -> reset stable_count = 0
+        35 * kGiB + 32 * kMiB,  // +32 MiB -> stable_count = 1
+        35 * kGiB + 32 * kMiB,  // +0 MiB -> stable_count = 2 -> exit
+    };
+    size_t idx = 0;
+    int probes = 0;
+    MemStatus res = settle_memory(
+        m0, cfg,
+        [&]() {
+          MemStatus m = m0;
+          m.available = seq[idx++];
+          return m;
+        },
+        [](int) {}, &probes);
+    CHECK(probes == 5);
+    CHECK(res.available == 35 * kGiB + 32 * kMiB);
+  }
+
+  // 1h. Rising memory that crosses target exits immediately without waiting for 2 stable probes.
+  {
+    MemStatus m0;
+    m0.self_footprint = 15 * kGiB;  // target = 48 GiB
+    m0.available = 40 * kGiB;
+    std::vector<uint64_t> seq = {45 * kGiB, 49 * kGiB};
+    size_t idx = 0;
+    int probes = 0;
+    MemStatus res = settle_memory(
+        m0, cfg,
+        [&]() {
+          MemStatus m = m0;
+          m.available = seq[idx++];
+          return m;
+        },
+        [](int) {}, &probes);
+    CHECK(probes == 2);
+    CHECK(res.available == 49 * kGiB);
+  }
+
+  // 1i. Adaptive loop respects adaptive_max_probes ceiling when memory keeps rising.
+  {
+    SettleConfig capped = cfg;
+    capped.adaptive_max_probes = 6;
+    MemStatus m0;
+    m0.self_footprint = 8 * kGiB;
+    m0.available = 10 * kGiB;
+    int probes = 0;
+    uint64_t cur = m0.available;
+    MemStatus res = settle_memory(
+        m0, capped,
+        [&]() {
+          cur += 256 * kMiB;
+          MemStatus m = m0;
+          m.available = cur;
+          return m;
+        },
+        [](int) {}, &probes);
+    CHECK(probes == 6);
+    CHECK(res.available == 10 * kGiB + 6 * 256 * kMiB);
+  }
+
+  // 1j. Legacy mode (MACSEEK_SETTLE_ADAPTIVE=0) forces 4 x 250 ms = 1.0 s minimum probes.
+  {
+    SettleConfig lcfg = cfg;
+    lcfg.adaptive = false;
+    MemStatus m0;
+    m0.self_footprint = 9 * kGiB;
+    m0.available = 48 * kGiB;  // below 50.5 GiB legacy target
+    std::vector<int> sleeps;
+    int probes = 0;
+    MemStatus res = settle_memory(
+        m0, lcfg, [&]() { return m0; }, [&](int us) { sleeps.push_back(us); }, &probes);
+    CHECK(probes == 4);
+    CHECK(sleeps.size() == 4);
+    for (int us : sleeps) CHECK(us == 250000);
+    CHECK(res.available == 48 * kGiB);
+  }
+}
+
+// ---- 2. Metallib path resolution and fallback ----
+
+void test_metallib_resolution() {
+  const std::string kBin = "/app/build/macseek.metallib";
+  const std::string kSrc = "/app/build/macseek.metal";
+
+  auto make_exists = [](std::initializer_list<std::string> files) {
+    std::unordered_set<std::string> present(files);
+    return [present](const std::string& p) { return present.count(p) > 0; };
+  };
+
+  // 2a. Default precompiled=1 with both .metallib and .metal present -> loads binary .metallib with .metal fallback.
+  {
+    auto r = resolve_metallib_path(nullptr, kBin, kSrc, true, make_exists({kBin, kSrc}));
+    CHECK(r.path == kBin);
+    CHECK(r.is_binary);
+    CHECK(r.fallback_source == kSrc);
+  }
+
+  // 2b. Default precompiled=1 when .metallib is missing (offline tools absent) -> falls back to .metal source.
+  {
+    auto r = resolve_metallib_path(nullptr, kBin, kSrc, true, make_exists({kSrc}));
+    CHECK(r.path == kSrc);
+    CHECK(!r.is_binary);
+  }
+
+  // 2c. MACSEEK_PRECOMPILED_METALLIB=0 forces .metal source even when .metallib exists.
+  {
+    auto r = resolve_metallib_path(nullptr, kBin, kSrc, false, make_exists({kBin, kSrc}));
+    CHECK(r.path == kSrc);
+    CHECK(!r.is_binary);
+  }
+
+  // 2d. Empty $MACSEEK_METALLIB behaves identically to unset.
+  {
+    auto r = resolve_metallib_path("", kBin, kSrc, true, make_exists({kBin, kSrc}));
+    CHECK(r.path == kBin);
+    CHECK(r.is_binary);
+  }
+
+  // 2e. Explicit $MACSEEK_METALLIB=.metallib with precompiled=1 uses explicit binary + sibling fallback.
+  {
+    const std::string custom_bin = "/tmp/custom.metallib";
+    const std::string custom_src = "/tmp/custom.metal";
+    auto r = resolve_metallib_path(custom_bin.c_str(), kBin, kSrc, true, make_exists({custom_bin, custom_src}));
+    CHECK(r.path == custom_bin);
+    CHECK(r.is_binary);
+    CHECK(r.fallback_source == custom_src);
+  }
+
+  // 2f. Explicit $MACSEEK_METALLIB=.metallib with precompiled=0 switches to sibling .metal source if present.
+  {
+    const std::string custom_bin = "/tmp/custom.metallib";
+    const std::string custom_src = "/tmp/custom.metal";
+    auto r = resolve_metallib_path(custom_bin.c_str(), kBin, kSrc, false, make_exists({custom_bin, custom_src}));
+    CHECK(r.path == custom_src);
+    CHECK(!r.is_binary);
+  }
+
+  // 2g. Explicit $MACSEEK_METALLIB=.metal always compiles as source.
+  {
+    const std::string custom_src = "/tmp/override.metal";
+    auto r = resolve_metallib_path(custom_src.c_str(), kBin, kSrc, true, make_exists({custom_src, kBin}));
+    CHECK(r.path == custom_src);
+    CHECK(!r.is_binary);
+  }
+}
+
+// ---- 3. Bit-exact parallel router BF16 and pred_w Q4_0 / Q8_0 quantization ----
+
+// Exact single-threaded reference matching original ds41.mm loops.
+void serial_ref_pred(const float* const* layer_srcs, uint8_t* dst_all, int n_layers, int R, int C, bool pred_q4) {
+  const int nb = C / 32;
+  const size_t bb = pred_q4 ? 18 : 34;
+  const size_t rb = (size_t)nb * bb;
+  for (int l = 0; l < n_layers; l++) {
+    const float* src = layer_srcs[l];
+    uint8_t* dst = dst_all + (size_t)l * rb * (size_t)R;
+    for (int r = 0; r < R; r++) {
+      for (int b = 0; b < nb; b++) {
+        const float* x = src + (size_t)r * C + b * 32;
+        float amax = 0.f;
+        for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
+        uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
+        if (pred_q4) {
+          float dd = amax / 7.f, id = dd > 0 ? 1.f / dd : 0.f;
+          uint16_t h = f32_to_f16_bits(dd);
+          std::memcpy(blk, &h, 2);
+          for (int i = 0; i < 16; i++) {
+            int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
+            int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
+            blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
+          }
+        } else {
+          float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
+          uint16_t h = f32_to_f16_bits(dd);
+          std::memcpy(blk, &h, 2);
+          for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
+        }
+      }
+    }
+  }
+}
+
+void test_router_transforms() {
+  // 3a. Verify f32_to_f16_bits on key IEEE-754 binary16 boundary values.
+  CHECK(f32_to_f16_bits(0.0f) == 0x0000u);
+  CHECK(f32_to_f16_bits(-0.0f) == 0x8000u);
+  CHECK(f32_to_f16_bits(1.0f) == 0x3C00u);
+  CHECK(f32_to_f16_bits(-2.0f) == 0xC000u);
+  CHECK(f32_to_f16_bits(65504.0f) == 0x7BFFu);
+  CHECK(f32_to_f16_bits(65536.0f) == 0x7C00u);  // overflow -> +Inf
+  CHECK(f32_to_f16_bits(std::ldexp(1.0f, -24)) == 0x0001u);  // smallest subnormal
+
+  // 3b. Synthesize 40 layers of [16 x 128] router matrices (all exact BF16 values first).
+  constexpr int kLayers = 40;
+  constexpr int kR = 16;
+  constexpr int kC = 128;
+  constexpr size_t kEl = (size_t)kR * kC;
+
+  std::vector<std::vector<uint32_t>> raw_u32(kLayers, std::vector<uint32_t>(kEl));
+  std::vector<std::vector<float>> raw_f32(kLayers, std::vector<float>(kEl));
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return (uint32_t)((rng * 2685821657736338717ull) >> 32);
+  };
+
+  for (int l = 0; l < kLayers; l++) {
+    for (size_t i = 0; i < kEl; i++) {
+      // Zero out one whole block per layer to test amax == 0 edge case.
+      if (i < 32) {
+        raw_f32[l][i] = 0.0f;
+        raw_u32[l][i] = 0u;
+        continue;
+      }
+      // Generate exact-BF16 floats in [-3.5, 3.5] (low 16 bits zero).
+      float v = ((float)(int32_t)(next_u32() % 2001) - 1000.0f) * 0.0035f;
+      uint32_t u = 0;
+      std::memcpy(&u, &v, 4);
+      u &= 0xFFFF0000u;
+      std::memcpy(&v, &u, 4);
+      raw_u32[l][i] = u;
+      raw_f32[l][i] = v;
+    }
+  }
+
+  std::vector<const uint32_t*> u32_ptrs(kLayers);
+  std::vector<const float*> f32_ptrs(kLayers);
+  for (int l = 0; l < kLayers; l++) {
+    u32_ptrs[l] = raw_u32[l].data();
+    f32_ptrs[l] = raw_f32[l].data();
+  }
+
+  // BF16 exact check: all layers pass in both serial and parallel modes.
+  CHECK(router_layers_all_bf16_exact(u32_ptrs.data(), kLayers, kEl, false));
+  CHECK(router_layers_all_bf16_exact(u32_ptrs.data(), kLayers, kEl, true, 4));
+
+  // BF16 copy: byte-exact between serial and parallel.
+  std::vector<uint16_t> bf16_serial(kLayers * kEl, 0xAAAAu);
+  std::vector<uint16_t> bf16_par(kLayers * kEl, 0x5555u);
+  router_f32_to_bf16(u32_ptrs.data(), bf16_serial.data(), kLayers, kEl, false);
+  router_f32_to_bf16(u32_ptrs.data(), bf16_par.data(), kLayers, kEl, true, 4);
+  CHECK(bf16_serial == bf16_par);
+  for (int l = 0; l < kLayers; l++) {
+    for (size_t i = 0; i < kEl; i++) {
+      CHECK(bf16_par[(size_t)l * kEl + i] == (uint16_t)(raw_u32[l][i] >> 16));
+    }
+  }
+
+  // Flip a single low bit in layer 37 -> both serial and parallel detect non-BF16.
+  raw_u32[37][kEl - 1] |= 0x0001u;
+  CHECK(!router_layers_all_bf16_exact(u32_ptrs.data(), kLayers, kEl, false));
+  CHECK(!router_layers_all_bf16_exact(u32_ptrs.data(), kLayers, kEl, true, 4));
+  raw_u32[37][kEl - 1] &= 0xFFFF0000u;
+
+  // pred_w Q4_0 and Q8_0: byte-exact between serial reference, serial helper, and parallel helper.
+  for (bool pred_q4 : {true, false}) {
+    const size_t bb = pred_q4 ? 18 : 34;
+    const size_t total_bytes = (size_t)kLayers * (size_t)kR * (size_t)(kC / 32) * bb;
+    std::vector<uint8_t> ref(total_bytes, 0xCCu);
+    std::vector<uint8_t> ser(total_bytes, 0xAAu);
+    std::vector<uint8_t> par(total_bytes, 0x55u);
+
+    serial_ref_pred(f32_ptrs.data(), ref.data(), kLayers, kR, kC, pred_q4);
+    router_quantize_pred(f32_ptrs.data(), ser.data(), kLayers, kR, kC, pred_q4, false);
+    router_quantize_pred(f32_ptrs.data(), par.data(), kLayers, kR, kC, pred_q4, true, 4);
+
+    CHECK(ser == ref);
+    CHECK(par == ref);
+  }
+}
+
+// ---- 4. Model-aware warmup_verify pipeline selection ----
+
+ExpertLayout make_layout(const std::vector<std::tuple<GType, GType, GType>>& layer_types) {
+  ExpertLayout layout;
+  layout.n_layers = (int)layer_types.size();
+  layout.n_experts = 384;
+  layout.layers.resize(layer_types.size());
+  for (size_t i = 0; i < layer_types.size(); i++) {
+    layout.layers[i].mat[0].type = std::get<0>(layer_types[i]);
+    layout.layers[i].mat[1].type = std::get<1>(layer_types[i]);
+    layout.layers[i].mat[2].type = std::get<2>(layer_types[i]);
+  }
+  return layout;
+}
+
+bool has_pipe(const std::vector<std::string>& pipes, const std::string& name) {
+  return std::find(pipes.begin(), pipes.end(), name) != pipes.end();
+}
+
+void test_warmup_verify_pipelines() {
+  // 4a. Pure MXFP4 model -> includes all 5 mxfp4 routed kernels and NO iq1_s / iq2_xxs kernels.
+  {
+    ExpertLayout layout = make_layout({
+        {GType::MXFP4, GType::MXFP4, GType::MXFP4},
+        {GType::MXFP4, GType::MXFP4, GType::MXFP4},
+    });
+    auto pipes = warmup_verify_pipelines(layout, 8);
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_2d_mxfp4_r2"));
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_u1_mxfp4_r2"));
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_u2_mxfp4_r2"));
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_uM_mxfp4_r1"));
+    CHECK(has_pipe(pipes, "q_moe_down_t_r_b_mxfp4_r4"));
+    CHECK(!has_pipe(pipes, "q_moe_gu_t_r_2d_iq1_s_r2"));
+    CHECK(!has_pipe(pipes, "q_moe_down_t_r_b_iq1_s_r4"));
+    CHECK(!has_pipe(pipes, "q_moe_gu_t_r_2d_iq2_xxs_r2"));
+    CHECK(!has_pipe(pipes, "q_moe_down_t_r_b_iq2_xxs_r4"));
+    // No duplicates.
+    std::set<std::string> uniq(pipes.begin(), pipes.end());
+    CHECK(uniq.size() == pipes.size());
+  }
+
+  // 4b. Mixed UD-IQ1_S model (L0: IQ1_S/IQ1_S/IQ1_S, L1: IQ1_S/IQ1_S/IQ2_XXS) ->
+  //     gate/up warms only iq1_s; down warms both iq1_s and iq2_xxs.
+  {
+    ExpertLayout layout = make_layout({
+        {GType::IQ1_S, GType::IQ1_S, GType::IQ1_S},
+        {GType::IQ1_S, GType::IQ1_S, GType::IQ2_XXS},
+    });
+    auto pipes = warmup_verify_pipelines(layout, 8);
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_2d_iq1_s_r2"));
+    CHECK(has_pipe(pipes, "q_moe_down_t_r_b_iq1_s_r4"));
+    CHECK(has_pipe(pipes, "q_moe_down_t_r_b_iq2_xxs_r4"));
+    CHECK(!has_pipe(pipes, "q_moe_gu_t_r_2d_iq2_xxs_r2"));
+    CHECK(!has_pipe(pipes, "q_moe_gu_t_r_2d_mxfp4_r2"));
+  }
+
+  // 4c. Full IQ1_S + IQ2_XXS model (both gate/up and down use both types) -> all 10 routed kernels present.
+  {
+    ExpertLayout layout = make_layout({
+        {GType::IQ1_S, GType::IQ1_S, GType::IQ1_S},
+        {GType::IQ2_XXS, GType::IQ2_XXS, GType::IQ2_XXS},
+    });
+    auto pipes = warmup_verify_pipelines(layout, 8);
+    for (const char* rq : {"iq1_s", "iq2_xxs"}) {
+      CHECK(has_pipe(pipes, std::string("q_moe_gu_t_r_2d_") + rq + "_r2"));
+      CHECK(has_pipe(pipes, std::string("q_moe_gu_t_r_u1_") + rq + "_r2"));
+      CHECK(has_pipe(pipes, std::string("q_moe_gu_t_r_u2_") + rq + "_r2"));
+      CHECK(has_pipe(pipes, std::string("q_moe_gu_t_r_uM_") + rq + "_r1"));
+      CHECK(has_pipe(pipes, std::string("q_moe_down_t_r_b_") + rq + "_r4"));
+    }
+    CHECK(has_pipe(pipes, "q_mvn_q4_0_r1_n8"));
+    CHECK(has_pipe(pipes, "arch_router_fused_bf16_n"));
+    CHECK(has_pipe(pipes, "attn_topk_final_u"));
+  }
+
+  // 4d. Smaller max_k (e.g. 2) omits n=4/6/8 pipelines and q_mvn_*_n8.
+  {
+    ExpertLayout layout = make_layout({{GType::Q1_0, GType::Q1_0, GType::Q1_0}});
+    auto pipes = warmup_verify_pipelines(layout, 2);
+    CHECK(has_pipe(pipes, "q_mv_b_q6_k_r1_n2"));
+    CHECK(!has_pipe(pipes, "q_mv_b_q6_k_r1_n4"));
+    CHECK(!has_pipe(pipes, "q_mvn_q4_0_r1_n8"));
+    CHECK(has_pipe(pipes, "q_moe_gu_t_r_2d_q1_0_r2"));
+    CHECK(has_pipe(pipes, "q_moe_down_t_r_b_q1_0_r4"));
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_adaptive_settling();
+  test_metallib_resolution();
+  test_router_transforms();
+  test_warmup_verify_pipelines();
+  printf("test_startup_helpers: all checks OK\n");
+  return 0;
+}

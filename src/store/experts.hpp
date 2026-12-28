@@ -18,9 +18,12 @@
 #include "core/metal.hpp"
 #include "gguf/gguf.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +35,7 @@ namespace ms {
 class IoPool;
 struct IoRequest;
 
+struct ExpertClassInfo { uint64_t slot_bytes; uint64_t region[3]; int n_slots; std::vector<int> layers; };
 struct ExpertMat { int fd = -1; uint64_t base = 0, stride = 0, file_size = 0; uint32_t len = 0; GType type = GType::F32; };
 struct ExpertLayerLayout { ExpertMat mat[3]; };   // 0 = gate (w1), 1 = up (w3), 2 = down (w2)
 struct ExpertLayout {
@@ -39,6 +43,77 @@ struct ExpertLayout {
   std::vector<ExpertLayerLayout> layers;
   static ExpertLayout from_gguf(const Gguf& g, bool nocache = true);
   uint64_t expert_bytes(int layer) const { auto& l = layers[layer]; return (uint64_t)l.mat[0].len + l.mat[1].len + l.mat[2].len; }
+
+  // Build 16 KiB-aligned size classes (optionally coalesced within class_slack_pct %). Pure C++, no Metal deps.
+  void build_classes(double class_slack_pct, std::vector<ExpertClassInfo>& classes, std::vector<int>& layer_class) const {
+    static constexpr uint64_t kPage = 16384;
+    auto rup = [](uint64_t x) { return (x + kPage - 1) / kPage * kPage; };
+    classes.clear();
+    const int NL = n_layers, NE = n_experts;
+    if (NL <= 0 || NE <= 0 || (int)layers.size() < NL) {
+      layer_class.clear();
+      return;
+    }
+    std::vector<std::array<uint64_t, 3>> lreg(NL);
+    std::vector<uint64_t> lslot(NL, 0);
+    for (int l = 0; l < NL; l++) {
+      for (int k = 0; k < 3; k++) {
+        const ExpertMat& m = layers[l].mat[k];
+        uint64_t r = 0;
+        for (int e = 0; e < NE; e++) r = std::max(r, rup((m.base + (uint64_t)e * m.stride) % kPage + m.len));
+        lreg[l][k] = r;
+      }
+      lslot[l] = lreg[l][0] + lreg[l][1] + lreg[l][2];
+    }
+    layer_class.assign(NL, 0);
+    if (class_slack_pct <= 0.0) {
+      std::map<std::vector<uint64_t>, int> cls_of;
+      for (int l = 0; l < NL; l++) {
+        std::vector<uint64_t> key = {lreg[l][0], lreg[l][1], lreg[l][2], (uint64_t)layers[l].mat[0].type,
+                                     (uint64_t)layers[l].mat[1].type, (uint64_t)layers[l].mat[2].type};
+        auto it = cls_of.find(key);
+        if (it == cls_of.end()) {
+          ExpertClassInfo ci; ci.region[0] = key[0]; ci.region[1] = key[1]; ci.region[2] = key[2];
+          ci.slot_bytes = lslot[l]; ci.n_slots = 0;
+          it = cls_of.emplace(key, (int)classes.size()).first;
+          classes.push_back(ci);
+        }
+        layer_class[l] = it->second;
+        classes[it->second].layers.push_back(l);
+      }
+    } else {
+      std::vector<int> ord(NL);
+      for (int l = 0; l < NL; l++) ord[l] = l;
+      std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return lslot[a] < lslot[b]; });
+      const double lim = 1.0 + class_slack_pct / 100.0;
+      uint64_t bmin = 0;
+      for (int l : ord) {
+        if (classes.empty() || (double)lslot[l] > (double)bmin * lim) {
+          ExpertClassInfo ci; ci.region[0] = lreg[l][0]; ci.region[1] = lreg[l][1]; ci.region[2] = lreg[l][2];
+          ci.slot_bytes = lslot[l]; ci.n_slots = 0;
+          classes.push_back(ci);
+          bmin = lslot[l];
+        }
+        int c = (int)classes.size() - 1;
+        ExpertClassInfo& ci = classes[c];
+        for (int k = 0; k < 3; k++) ci.region[k] = std::max(ci.region[k], lreg[l][k]);
+        ci.slot_bytes = ci.region[0] + ci.region[1] + ci.region[2];
+        layer_class[l] = c;
+        ci.layers.push_back(l);
+      }
+      for (auto& ci : classes) std::sort(ci.layers.begin(), ci.layers.end());
+    }
+  }
+
+  // Exact byte size required for 100% expert residency under coalesced size classes.
+  uint64_t coalesced_working_set_bytes(double class_slack_pct = 0.0) const {
+    std::vector<ExpertClassInfo> classes;
+    std::vector<int> layer_class;
+    build_classes(class_slack_pct, classes, layer_class);
+    uint64_t per_layer_bytes = 0;
+    for (int c : layer_class) per_layer_bytes += classes[c].slot_bytes;
+    return per_layer_bytes * (uint64_t)n_experts;
+  }
 };
 
 enum class PolicyKind { LRU, LFU, Static };
@@ -216,7 +291,7 @@ class ExpertCache {
   static bool read_routing_stats(const std::string& path, int n_layers, int n_experts, std::vector<double>& out);
 
   // geometry
-  struct ClassInfo { uint64_t slot_bytes; uint64_t region[3]; int n_slots; std::vector<int> layers; };
+  using ClassInfo = ExpertClassInfo;
   const std::vector<ClassInfo>& classes() const { return classes_; }
   int layer_class(int layer) const { return layer_class_[layer]; }
   int n_slots() const { return (int)slots_.size(); }
@@ -243,10 +318,11 @@ class ExpertCache {
     std::shared_ptr<IoRequest> req_sp;                   // retains request for safe cancellation
     uint32_t data_off[3] = {};                           // matrix data offset within the slot
   };
-  int take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk);
+  int take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk,
+                       std::vector<std::shared_ptr<IoRequest>>* to_promote = nullptr, uint64_t batch_id = 0);
   void evict_locked(int s);
   void load_locked(int s, uint32_t key, int prio);
-  void flush_submits();             // submit requests queued by load_locked (call after dropping mu_)
+  void flush_submits(uint64_t batch_id = 0);   // submit requests queued by load_locked (call after dropping mu_)
   void on_loaded(int s, uint64_t bytes);
   ExpertView view_locked(int s) const;
   void release_slots(const std::vector<int>& slots);

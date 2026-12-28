@@ -215,7 +215,81 @@ class MockElement extends MockNode {
   }
 }
 
-function createHarness(initialMsgs = []) {
+function makeMockIndexedDB(opts = {}) {
+  const stores = new Map();
+  const pendingOpenResolvers = [];
+  let putError = opts.putError || null;
+  let openError = opts.openError || null;
+  const deferOpen = Boolean(opts.deferOpen);
+  if (opts.initialData !== undefined) {
+    const m = new Map();
+    m.set("active", opts.initialData);
+    stores.set("transcripts", m);
+  }
+  const api = {
+    stores,
+    setPutError(err) { putError = err; },
+    setOpenError(err) { openError = err; },
+    flushOpen() {
+      while (pendingOpenResolvers.length) pendingOpenResolvers.shift()();
+    },
+    indexedDB: {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        const complete = () => {
+          if (openError) {
+            req.error = openError;
+            if (req.onerror) req.onerror();
+            return;
+          }
+          const db = {
+            objectStoreNames: { contains: (n) => stores.has(n) },
+            createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
+            transaction: (storeName) => {
+              const map = stores.get(storeName) || new Map();
+              stores.set(storeName, map);
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              tx.objectStore = () => ({
+                get: (key) => {
+                  const greq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    greq.result = map.get(key);
+                    if (greq.onsuccess) greq.onsuccess();
+                  });
+                  return greq;
+                },
+                put: (val, key) => {
+                  const preq = { error: null, onerror: null };
+                  queueMicrotask(() => {
+                    if (putError) {
+                      preq.error = putError;
+                      tx.error = putError;
+                      if (preq.onerror) preq.onerror();
+                      return;
+                    }
+                    map.set(key, JSON.parse(JSON.stringify(val)));
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return preq;
+                },
+              });
+              return tx;
+            },
+          };
+          req.result = db;
+          if (!stores.has("transcripts") && req.onupgradeneeded) req.onupgradeneeded();
+          if (req.onsuccess) req.onsuccess();
+        };
+        if (deferOpen) pendingOpenResolvers.push(complete);
+        else queueMicrotask(complete);
+        return req;
+      },
+    },
+  };
+  return api;
+}
+
+function createHarness(initialMsgs = [], opts = {}) {
   const byId = new Map();
   const makeEl = (id, tag = "div") => {
     const el = new MockElement(tag);
@@ -224,21 +298,27 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "system", "tools-json", "tools-bar", "tools-status",
-    "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
-    "togglesettings", "main", "composer", "input", "send", "hint-left",
+    "chat", "log", "fields", "f-stop", "f-budget", "system", "tools-json", "tools-bar", "tools-status",
+    "tools-format", "tools-clear", "tools-err", "composer-err",
+    "schema-box", "schema-name", "schema-body", "schema-status", "schema-format",
+    "resetdefaults", "greedy",
+    "togglesettings", "main", "composer", "input", "attach", "file-input", "send", "hint-left",
+    "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
+    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "sidebar-tabs", "tab-btn-settings", "tab-btn-engine", "tab-settings", "tab-engine",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec", "e-storage",
     "e-hit-rate", "e-hit-prog", "e-hit-bar", "e-hits-misses", "e-evictions", "e-prefetch",
     "e-residency", "e-arena", "e-slots", "e-ssd-read", "e-io-stall",
     "e-spec-status", "e-spec-steps", "e-spec-drafts", "e-spec-acc",
+    "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
+    "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
     "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
   }
   const tabSettingsBtn = byId.get("tab-btn-settings");
   tabSettingsBtn.setAttribute("role", "tab");
@@ -252,21 +332,27 @@ function createHarness(initialMsgs = []) {
   tabEngineBtn.setAttribute("tabindex", "-1");
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
+  byId.get("storage-bar").hidden = true;
+  byId.get("storage-warn").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
 
   const storage = new Map();
-  if (initialMsgs.length) {
+  if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
   }
 
   const rafQueue = [];
   let nextRafId = 1;
+  const timers = new Map();
+  let nextTimerId = 1;
   const docListeners = new Map();
 
   const document = {
     documentElement: new MockElement("html"),
+    body: new MockElement("body"),
+    execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
@@ -302,6 +388,7 @@ function createHarness(initialMsgs = []) {
   });
 
   const copied = [];
+  let clipboardImpl = async (t) => copied.push(t);
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
@@ -309,9 +396,11 @@ function createHarness(initialMsgs = []) {
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
     },
+    indexedDB: opts.indexedDB,
     navigator: {
-      clipboard: { writeText: async (t) => copied.push(t) },
+      clipboard: { writeText: (t) => clipboardImpl(t) },
     },
     matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
@@ -325,11 +414,18 @@ function createHarness(initialMsgs = []) {
     },
     setInterval: () => 1,
     clearInterval: () => {},
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
     performance,
     AbortController,
     TextDecoder,
+    TextEncoder,
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -337,7 +433,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, setSidebarTab, refreshStats, loadProps };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -345,6 +441,7 @@ function createHarness(initialMsgs = []) {
     byId,
     document,
     copied,
+    setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
     setFetch: (fn) => { fetchImpl = fn; },
@@ -354,6 +451,12 @@ function createHarness(initialMsgs = []) {
         if (!item.cancelled) item.cb();
       }
     },
+    flushTimers: () => {
+      const entries = [...timers.entries()];
+      timers.clear();
+      for (const [, t] of entries) t.fn();
+    },
+    pendingTimerCount: () => timers.size,
     pendingRafCount: () => rafQueue.filter((r) => !r.cancelled).length,
   };
 }
@@ -468,8 +571,7 @@ test("streaming frames mutate only the active .msg node and never replace #log.i
 
 test("manual user toggle on <details class='think'> prevents auto-collapse on first content token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
 
   // First reasoning delta opens panel by default.
@@ -507,8 +609,7 @@ test("manual user toggle on <details class='think'> prevents auto-collapse on fi
 
 test("prefill progress updates label and bar in place and clears on first token", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -537,7 +638,7 @@ test("prefill progress updates label and bar in place and clears on first token"
   assert.equal(activeNode.querySelector(".slot-progress").innerHTML, "");
 });
 
-test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
+test("transcript actions (copy, inline edit, subtree del, #newchat, Alt+Shift+N) keep data-i and .who .n aligned", async () => {
   const h = createHarness([
     { role: "user", content: "First" },
     { role: "assistant", content: "Second" },
@@ -551,23 +652,28 @@ test("transcript actions (copy, del, edit, #newchat, Alt+Shift+N) keep data-i an
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(h.copied, ["Second"]);
 
-  // DEL index 1 -> indices re-align to 0, 1, 2
-  const delBtn = { dataset: { act: "del", i: "1" }, closest: () => delBtn };
-  h.log.dispatchEvent({ type: "click", target: delBtn });
+  // Inline EDIT on user index 2 does not overwrite #input draft
+  h.byId.get("input").value = "Keep draft";
+  const thirdId = h.log.children[2].dataset.id;
+  const editBtn = { dataset: { act: "edit", id: thirdId, i: "2" }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.equal(h.byId.get("input").value, "Keep draft");
+  const inlineTa = h.api.findInlineEditor(thirdId);
+  assert.ok(inlineTa, "Expected inline editor textarea");
+  inlineTa.value = "Third edited";
+  const saveEditBtn = { dataset: { act: "save-edit", id: thirdId }, closest: () => saveEditBtn };
+  h.log.dispatchEvent({ type: "click", target: saveEditBtn });
   assert.equal(h.log.children.length, 3);
-  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0", "1", "2"]);
+  assert.equal(h.api.getMsgs()[2].content, "Third edited");
+
+  // DEL index 1 deletes subtree rooted at index 1, leaving only node 0
+  const delBtn = { dataset: { act: "del", id: h.log.children[1].dataset.id, i: "1" }, closest: () => delBtn };
+  h.log.dispatchEvent({ type: "click", target: delBtn });
+  assert.equal(h.log.children.length, 1);
+  assert.deepEqual(h.log.children.map((n) => n.dataset.i), ["0"]);
   assert.deepEqual(h.log.children.map((n) => n.querySelector(".who").innerHTML), [
     '<span class="n">01</span><span>USER</span>',
-    '<span class="n">02</span><span>USER</span>',
-    '<span class="n">03</span><span>MODEL</span>',
   ]);
-
-  // EDIT index 1 -> populates #input and truncates msgs to [0]
-  const editBtn = { dataset: { act: "edit", i: "1" }, closest: () => editBtn };
-  h.log.dispatchEvent({ type: "click", target: editBtn });
-  assert.equal(h.byId.get("input").value, "Third");
-  assert.equal(h.log.children.length, 1);
-  assert.equal(h.log.children[0].dataset.i, "0");
 
   // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
   h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
@@ -662,17 +768,19 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
 
   // User message
   const uNode = h.log.children[0];
+  const uId = uNode.dataset.id;
   assert.equal(uNode.tagName, "ARTICLE");
   assert.equal(uNode.className, "msg user");
   assert.equal(uNode.dataset.i, "0");
   assert.equal(uNode.getAttribute("aria-label"), "User message 1");
   assert.equal(
     uNode.querySelector(".body").innerHTML,
-    '<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><button type="button" data-act="edit" data-i="0" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" aria-label="Delete user message 1">DELETE</button></div>'
+    `<p>Hello &lt;world&gt;<br>Line 2</p><div class="tools"><div class="tool-group"><button type="button" data-act="copy" data-i="0" data-id="${uId}" aria-label="Copy user message 1">COPY</button><button type="button" data-act="edit" data-i="0" data-id="${uId}" aria-label="Edit user message 1">EDIT</button><button type="button" data-act="del" data-i="0" data-id="${uId}" aria-label="Delete user message 1">DELETE</button></div></div>`
   );
 
   // Assistant message slots match baseline md(), esc(), metaHtml(), and tools output.
   const aNode = h.log.children[1];
+  const aId = aNode.dataset.id;
   assert.equal(aNode.tagName, "ARTICLE");
   assert.equal(aNode.className, "msg assistant");
   assert.equal(aNode.dataset.i, "1");
@@ -680,19 +788,21 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-think").querySelector("summary").textContent, "THINKING · 21 CH");
   assert.equal(aNode.querySelector(".slot-think").querySelector(".tbody").textContent, "Check <tags> & quotes");
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
-  assert.equal(aNode.querySelector(".slot-err").innerHTML, '<div class="err">ERROR · timeout &lt;500&gt;</div>');
+  assert.equal(
+    aNode.querySelector(".slot-err").innerHTML,
+    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="retry" data-i="1">RETRY</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
+  );
   assert.equal(aNode.querySelector(".slot-cursor").innerHTML, "");
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
   assert.equal(
     aNode.querySelector(".slot-tools").innerHTML,
-    '<div class="tools"><button type="button" data-act="copy" data-i="1" aria-label="Copy model message 2">COPY</button><button type="button" data-act="regen" data-i="1" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" aria-label="Delete model message 2">DELETE</button></div>'
+    `<div class="tools"><div class="tool-group"><button type="button" class="primary" data-act="continue" data-i="1" data-id="${aId}" aria-label="Continue model message 2">CONTINUE</button><button type="button" data-act="copy" data-i="1" data-id="${aId}" aria-label="Copy model message 2">COPY</button><button type="button" data-act="edit" data-i="1" data-id="${aId}" aria-label="Edit model message 2">EDIT</button><button type="button" data-act="regen" data-i="1" data-id="${aId}" aria-label="Regenerate model message 2">REGEN</button><button type="button" data-act="del" data-i="1" data-id="${aId}" aria-label="Delete model message 2">DELETE</button></div></div>`
   );
 });
 
 test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts", () => {
   const h = createHarness();
-  const a = { role: "assistant", content: "", reasoning: "Plan tool" };
-  h.api.getMsgs().push(a);
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "Plan tool" });
   h.api.appendMessage(a, 0, true);
   const activeNode = h.log.children[0];
 
@@ -706,9 +816,9 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.ok(activeNode.querySelector(".slot-tool-calls").innerHTML.includes("tc-form"), "Finalized card renders result form");
 
   // Populate draft and clear chat via two-step #newchat
-  h.api.toolDrafts["0:call_1"] = '{"temp":72}';
+  h.api.toolDrafts[`${a.id}:call_1`] = '{"temp":72}';
   h.byId.get("newchat").click();
-  assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
+  assert.equal(h.api.toolDrafts[`${a.id}:call_1`], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
 });
@@ -788,4 +898,604 @@ test("refreshStats renders live telemetry and handles empty EchoBackend payload 
   assert.equal(h.byId.get("e-hit-rate").textContent, "—");
   assert.equal(h.byId.get("e-residency").textContent, "—");
   assert.equal(h.byId.get("e-spec-status").textContent, "—");
+});
+
+test("retry and trim-retry truncate from index i onward to preserve turn order on non-final errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt of 20 tokens exceeds context limit (16 tokens)", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Retried" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Clicking RETRY on non-final error at index 3 must truncate [3, 4, 5] -> keeps [0, 1, 2] + new assistant at 3.
+  const retryBtn = { dataset: { act: "retry", i: "3" }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.deepEqual(sentBodies[0].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Reply 1"],
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+
+  // Now test TRIM OLDEST on a non-final overflow error at index 3: must truncate [3, 4, 5] AND trim [0, 1].
+  h.api.setMsgs([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ]);
+  h.api.render();
+  const trimBtn = { dataset: { act: "trim-retry", i: "3" }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 2);
+  assert.deepEqual(sentBodies[1].messages.map((m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+  ]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 2"],
+    ["assistant", "Retried"],
+  ]);
+});
+
+test("storage-bar stays hidden when IndexedDB is healthy and reveals on fallback/quota errors", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Hello" }], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true, "#storage-bar must stay hidden when IndexedDB is healthy");
+  assert.equal(h.byId.get("storage-warn").hidden, true, "#storage-warn must stay hidden when IndexedDB is healthy");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+
+  // Trigger a QuotaExceededError on write -> reveals #storage-warn
+  const qErr = new Error("QuotaExceededError: disk full");
+  qErr.name = "QuotaExceededError";
+  idb.setPutError(qErr);
+  await h.api.save();
+
+  assert.equal(h.api.getStorageState().mode, "fallback");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.ok(h.byId.get("storage-warn-text").textContent.includes("QUOTA EXCEEDED"));
+  assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+
+  // Dismissing #storage-warn reveals slim #storage-bar in fallback mode
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.ok(h.byId.get("storage-text").textContent.includes("IN-MEMORY ONLY"));
+
+  // Recovering IndexedDB hides both #storage-warn and #storage-bar again
+  idb.setPutError(null);
+  await h.api.save();
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+});
+
+test("legacy localStorage macseek.chat is removed once persisted to IndexedDB even when transcriptDirty triggers during initStorage", async () => {
+  const idb = makeMockIndexedDB({ deferOpen: true });
+  const h = createHarness([{ role: "user", content: "Legacy turn" }], { indexedDB: idb.indexedDB });
+
+  // Legacy data is loaded synchronously, still present in localStorage while IndexedDB open is pending.
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.storage.has("macseek.chat"), true);
+
+  // Mutate transcript and call save() BEFORE initStorage() finishes idbOpen -> sets transcriptDirty = true.
+  h.api.addNode(h.api.getTree().activeLeafId, { role: "assistant", content: "Edited during init" });
+  const savePromise = h.api.save();
+  assert.equal(h.storage.has("macseek.chat"), true, "Must not delete legacy chat before IndexedDB write succeeds");
+
+  // Now let IndexedDB open and complete pending transactions.
+  idb.flushOpen();
+  await savePromise;
+  await new Promise((r) => setImmediate(r));
+  await h.api.getPersistQueue();
+
+  assert.equal(h.storage.has("macseek.chat"), false, "Legacy macseek.chat must be removed after IndexedDB persistence");
+  const persisted = idb.stores.get("transcripts").get("active");
+  assert.equal(persisted.version, 2);
+  const persistedNodes = Object.values(persisted.nodes);
+  assert.deepEqual(persistedNodes.map((n) => [n.role, n.content]), [
+    ["user", "Legacy turn"],
+    ["assistant", "Edited during init"],
+  ]);
+});
+
+test("error responses parse JSON error.message, promote finish_reason=error, and new CSS uses theme variables", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const sbarBlock = html.slice(html.indexOf("/* ---------- storage bar ---------- */"), html.indexOf("/* ---------- transcript ---------- */"));
+  assert.ok(sbarBlock.includes("var(--paper)") && sbarBlock.includes("var(--ink)"));
+  assert.doesNotMatch(sbarBlock, /#[0-9a-fA-F]{3,8}|rgb\(/, "Storage bar CSS must use theme variables, not hardcoded colors");
+
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "hi" }], { indexedDB: idb.indexedDB });
+
+  // HTTP 400 JSON error.message parsing
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "prompt of 20 tokens exceeds context limit (16 tokens)" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const errMsg = h.api.getMsgs()[1];
+  assert.equal(errMsg.error, "prompt of 20 tokens exceeds context limit (16 tokens)");
+  assert.equal(errMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+
+  // Dismiss removes empty failed assistant message
+  const dismissBtn = { dataset: { act: "dismiss", i: "1" }, disabled: false, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // SSE finish_reason === "error" promotes into visible error state
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "error" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+});
+
+test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
+  // 1) Mid-think continuation (!content && reasoning)
+  const h1 = createHarness([
+    { role: "user", content: "Solve puzzle" },
+    { role: "assistant", content: "", reasoning: "Step 1...", meta: { finish: "length" } },
+  ]);
+  h1.api.prefs.mode = "thinking";
+  let sentBody1 = null;
+  h1.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody1 = JSON.parse(opts.body);
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Step 2." } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: 42" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a1 = h1.api.getMsgs()[1];
+  await h1.api.generate({ continueNode: a1 });
+  assert.equal(sentBody1.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody1.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody1.messages[1].wo_eos, true);
+  assert.equal(sentBody1.messages[1].reasoning_content, "Step 1...");
+  assert.equal(a1.reasoning, "Step 1... Step 2.");
+  assert.equal(a1.content, "Answer: 42");
+
+  // 2) Post-think continuation (content non-empty && reasoning present)
+  const h2 = createHarness([
+    { role: "user", content: "Write essay" },
+    { role: "assistant", reasoning: "Outline done", content: "Part 1", meta: { finish: "length" } },
+  ]);
+  h2.api.prefs.mode = "thinking";
+  let sentBody2 = null;
+  h2.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBody2 = JSON.parse(opts.body);
+      return makeSseResponse([
+        // Server in thinking_mode="thinking" may emit continued answer tokens on reasoning_content or content
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Part 2" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: " Part 3" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const a2 = h2.api.getMsgs()[1];
+  await h2.api.generate({ continueNode: a2 });
+  assert.equal(sentBody2.chat_template_kwargs.thinking_mode, "thinking");
+  assert.equal(sentBody2.chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBody2.messages[1].wo_eos, true);
+  assert.equal(sentBody2.messages[1].reasoning_content, "Outline done");
+  assert.equal(sentBody2.messages[1].content, "Part 1");
+  assert.equal(a2.reasoning, "Outline done");
+  assert.equal(a2.content, "Part 1 Part 2 Part 3");
+});
+
+test("malicious node IDs from localStorage are sanitized and escaped without querySelector injection", () => {
+  const badId = 'n1" onclick="alert(1)';
+  const rawTree = {
+    version: 2,
+    nodes: {
+      [badId]: { id: badId, parentId: null, role: "user", content: "Hello", children: ["a1"], lastChildId: "a1" },
+      a1: { id: "a1", parentId: badId, role: "assistant", content: "Hi", children: [], lastChildId: null },
+    },
+    rootIds: [badId],
+    activeLeafId: "a1",
+  };
+  const h = createHarness(rawTree);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 2);
+  assert.notEqual(path[0].id, badId, "Unsafe node ID should be remapped on load");
+  assert.match(path[0].id, /^[A-Za-z0-9_-]+$/);
+  assert.equal(path[1].parentId, path[0].id);
+
+  // Even if an ID with quotes/special chars is forced in memory, HTML attributes are escaped and editor lookup succeeds.
+  const injectedId = 'x" data-evil="1';
+  const node = path[0];
+  const oldId = node.id;
+  delete h.api.getTree().nodes[oldId];
+  node.id = injectedId;
+  h.api.getTree().nodes[injectedId] = node;
+  h.api.getTree().rootIds[0] = injectedId;
+  path[1].parentId = injectedId;
+  h.api.render();
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes('data-evil="1"'), "Special characters in m.id must be HTML-escaped");
+  assert.ok(bodyHtml.includes(h.api.esc(injectedId)));
+
+  const editBtn = { dataset: { act: "edit", id: injectedId }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  const ta = h.api.findInlineEditor(injectedId);
+  assert.ok(ta, "Safe inline editor lookup must handle special characters without selector injection");
+});
+
+test("sanitizeNodeData and loadTree preserve tool_calls and tool_call_id fields and CSS uses theme variables", () => {
+  const rawMsgs = [
+    { role: "user", content: "Weather in SF?" },
+    {
+      role: "assistant",
+      reasoning: "Need weather tool",
+      content: "",
+      tool_calls: [{ id: "call_wx", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_wx", content: '{"temp":68}' },
+    { role: "assistant", content: "It is 68F in SF." },
+  ];
+  const h = createHarness(rawMsgs);
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 4);
+  assert.equal(path[1].tool_calls.length, 1);
+  assert.equal(path[1].tool_calls[0].id, "call_wx");
+  assert.equal(path[1].tool_calls[0].function.name, "get_weather");
+  assert.equal(path[2].role, "tool");
+  assert.equal(path[2].tool_call_id, "call_wx");
+  assert.equal(path[2].content, '{"temp":68}');
+
+  // Round-trip v2 tree storage
+  const reloaded = h.api.loadTree(JSON.parse(h.storage.get("macseek.chat")));
+  const nodes = Object.values(reloaded.tree.nodes);
+  assert.equal(nodes.length, 4);
+  assert.ok(nodes.some((n) => n.role === "assistant" && Array.isArray(n.tool_calls) && n.tool_calls[0].id === "call_wx"));
+  assert.ok(nodes.some((n) => n.role === "tool" && n.tool_call_id === "call_wx"));
+
+  // Check CSS theme variables (no hardcoded hex literals outside :root blocks)
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+});
+
+test("vision props load from /props without overwriting #hint-left or rerendering tray on refreshStats", async () => {
+  const imgA = { id: 1, name: "a.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,AAAA" };
+  const imgB = { id: 2, name: "b.png", type: "image/png", bytes: 200, width: 2000, height: 1000, dataUrl: "data:image/png;base64,BBBB" };
+  const h = createHarness([{ role: "user", content: "Look", images: [imgA] }]);
+
+  // Load /props with vision_loaded=false -> #attach disabled, #hint-left stays READY.
+  h.byId.get("hint-left").textContent = "READY";
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 12345678,
+          vision_loaded: false,
+          modalities: { vision: false },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), false);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 12345678);
+  assert.equal(h.byId.get("attach").disabled, true);
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+  assert.equal(h.byId.get("hint-left").textContent, "READY");
+
+  // Load /props with vision_loaded=true and custom vision_limits.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          n_ctx: 8192,
+          max_body_bytes: 50000000,
+          vision_loaded: true,
+          modalities: { vision: true },
+          vision_limits: {
+            max_images_per_request: 2,
+            max_image_edge: 4096,
+            max_image_pixels: 4000000,
+            max_request_pixels: 5000000,
+            max_image_bytes: 1000000,
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  assert.equal(h.api.getVisionEnabled(), true);
+  assert.equal(h.api.getVisionLimits().max_images_per_request, 2);
+  assert.equal(h.api.getVisionLimits().max_body_bytes, 50000000);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Stage an image: #tray-budget shows history + staged (1 + 1 = 2 IMG, 1.0 + 2.0 = 3.0 MP).
+  h.api.setStaged([imgB]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("tray-budget").textContent, "2 / 2 IMG · 3.0 / 5.0 MP (1 CHAT + 1 STAGED)");
+  const writesBefore = h.byId.get("tray-tiles").innerHTMLWrites;
+
+  // Stage a second image exceeding max_images_per_request (1 hist + 2 staged = 3 > 2), then dismiss error banner.
+  const imgC = { id: 3, name: "c.png", type: "image/png", bytes: 100, width: 1000, height: 1000, dataUrl: "data:image/png;base64,CCCC" };
+  h.api.setStaged([imgB, imgC]);
+  h.api.renderTray();
+  assert.equal(h.byId.get("send").disabled, true);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+
+  const tilesWritesAfterStage = h.byId.get("tray-tiles").innerHTMLWrites;
+  assert.ok(tilesWritesAfterStage > writesBefore);
+
+  // Polling refreshStats() must NOT rewrite #tray-tiles or re-open the dismissed error banner.
+  await h.api.refreshStats();
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("tray-tiles").innerHTMLWrites, tilesWritesAfterStage);
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+  const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
+  const badUrl = "javascript:alert(1)";
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Check",
+      images: [
+        { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
+        { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+      ],
+    },
+  ]);
+
+  assert.equal(h.api.safeImageUrl(badUrl), "");
+  assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
+  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+
+  const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
+  assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
+  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
+  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // Tray tiles also escape dataUrl.
+  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  h.api.renderTray();
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(!trayHtml.includes('" onload="'));
+  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+
+  // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(!html.includes("#f5f5f5"));
+  assert.ok(!html.includes("#fafafa"));
+});
+
+test("drop_thinking defaults to true and includes past reasoning_content when explicitly false", () => {
+  const h = createHarness([
+    { role: "user", content: "First question" },
+    { role: "assistant", reasoning: "Deep thought 1", content: "Answer 1" },
+    { role: "user", content: "Follow-up" },
+  ]);
+
+  assert.equal(h.api.prefs.drop_thinking, true);
+  const bodyDefault = h.api.buildBody();
+  assert.equal(bodyDefault.chat_template_kwargs.drop_thinking, true);
+  assert.equal(bodyDefault.messages[1].reasoning_content, undefined);
+
+  h.api.prefs.drop_thinking = false;
+  const bodyKeep = h.api.buildBody();
+  assert.equal(bodyKeep.chat_template_kwargs.drop_thinking, false);
+  assert.equal(bodyKeep.messages[1].reasoning_content, "Deep thought 1");
+});
+
+test("RESET DEFAULTS only resets sampling parameters and preserves system, mode, theme, schema, and tools", () => {
+  const h = createHarness();
+  h.api.prefs.temperature = 1.3;
+  h.api.prefs.top_p = 0.5;
+  h.api.prefs.stop = "END";
+  h.api.prefs.ignore_eos = true;
+  h.api.prefs.system = "Be concise.";
+  h.api.prefs.mode = "chat";
+  h.api.prefs.effort = "none";
+  h.api.prefs.theme = "dark";
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_name = "answer";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"ping"}}]';
+
+  h.byId.get("resetdefaults").click();
+
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.95);
+  assert.equal(h.api.prefs.stop, "");
+  assert.equal(h.api.prefs.ignore_eos, false);
+  assert.equal(h.api.prefs.system, "Be concise.");
+  assert.equal(h.api.prefs.mode, "chat");
+  assert.equal(h.api.prefs.effort, "none");
+  assert.equal(h.api.prefs.theme, "dark");
+  assert.equal(h.api.prefs.output_format, "json_schema");
+  assert.equal(h.api.prefs.schema_name, "answer");
+  assert.equal(h.api.prefs.schema_body, '{"type":"object","properties":{"a":{"type":"string"}}}');
+  assert.equal(h.api.prefs.tools, '[{"type":"function","function":{"name":"ping"}}]');
+});
+
+test("updateCurl is debounced on #input typing and flushes on timer or blur", () => {
+  const h = createHarness();
+  const initialCurl = h.byId.get("api-curl").querySelector("code").textContent;
+  assert.ok(initialCurl.includes('"content":"hi"'));
+
+  const input = h.byId.get("input");
+  input.value = "Draft typing";
+  input.dispatchEvent({ type: "input" });
+  // Not synchronously re-serialized on every keystroke.
+  assert.equal(h.byId.get("api-curl").querySelector("code").textContent, initialCurl);
+  assert.equal(h.pendingTimerCount(), 1);
+
+  h.flushTimers();
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Draft typing"));
+
+  input.value = "Blur update";
+  input.dispatchEvent({ type: "input" });
+  assert.ok(!h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+  input.dispatchEvent({ type: "blur" });
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+});
+
+test("web/index.html uses CSS theme variables rather than hardcoded hex colors outside :root", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  // Strip :root theme variable blocks and check for leftover hex literals.
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+});
+
+test("copy and copy-code work while busy and fall back to execCommand when clipboard rejects", async () => {
+  const h = createHarness([
+    { role: "user", content: "Show code" },
+    { role: "assistant", content: "```js\nconst a = 1;\n```" },
+  ]);
+
+  // Trigger a pending request so busy === true
+  let abortSignal = null;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      abortSignal = opts.signal;
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Follow up";
+  h.byId.get("composer").requestSubmit();
+  assert.equal(h.api.getBusy(), true);
+
+  // Message COPY works while streaming
+  const copyBtn = { dataset: { act: "copy", i: "1" }, textContent: "COPY", closest: () => copyBtn };
+  h.log.dispatchEvent({ type: "click", target: copyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(copyBtn.textContent, "COPIED");
+  assert.deepEqual(h.copied, ["```js\nconst a = 1;\n```"]);
+
+  // Code-block COPY works while streaming
+  const preEl = { querySelector: (sel) => (sel === "code" ? { textContent: "const a = 1;" } : null) };
+  const codeCopyBtn = {
+    dataset: { act: "copy-code" },
+    textContent: "COPY",
+    closest: (sel) => (sel === "button[data-act]" ? codeCopyBtn : sel === "pre" ? preEl : null),
+  };
+  h.log.dispatchEvent({ type: "click", target: codeCopyBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(codeCopyBtn.textContent, "COPIED");
+  assert.equal(h.copied[1], "const a = 1;");
+
+  // Existing message tools exempt data-act="copy" from disabled when busy
+  h.api.render();
+  const assistantId = h.log.children[1].dataset.id;
+  const assistantTools = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(assistantTools.includes(`data-act="copy" data-i="1" data-id="${assistantId}" aria-label="Copy model message 2">COPY</button>`));
+  assert.ok(assistantTools.includes(`data-act="regen" data-i="1" data-id="${assistantId}" aria-label="Regenerate model message 2" disabled>REGEN</button>`));
+
+  // Clipboard API failure falls back to document.execCommand("copy")
+  let execCopied = null;
+  h.setClipboard(async () => { throw new Error("insecure context"); });
+  const origCreate = h.document.createElement;
+  h.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.select = () => {};
+    el.setSelectionRange = () => {};
+    return el;
+  };
+  h.document.execCommand = (cmd) => {
+    if (cmd === "copy") {
+      const ta = h.document.body.children[h.document.body.children.length - 1];
+      execCopied = ta ? ta.value : null;
+      return true;
+    }
+    return false;
+  };
+  const fallbackBtn = { dataset: { act: "copy", i: "0" }, textContent: "COPY", closest: () => fallbackBtn };
+  h.log.dispatchEvent({ type: "click", target: fallbackBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fallbackBtn.textContent, "COPIED");
+  assert.equal(execCopied, "Show code");
+  assert.equal(h.document.body.children.length, 0);
+
+  // Clean up pending request
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
 });

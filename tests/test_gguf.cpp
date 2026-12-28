@@ -3,12 +3,16 @@
 #include "gguf/gguf.hpp"
 #include "core/timer.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,7 +32,27 @@ namespace {
 struct TempFile {
   std::string path;
   explicit TempFile(std::string p) : path(std::move(p)) {}
+  static TempFile named(const std::string& name) {
+    const char* tmp = getenv("TMPDIR");
+    return TempFile(std::string(tmp ? tmp : "/tmp") + "/ms_test_gguf_" + std::to_string((long long)getpid()) + "_" + name);
+  }
   ~TempFile() { if (!path.empty()) unlink(path.c_str()); }
+};
+
+struct Buf {
+  std::vector<uint8_t> b;
+  void raw(const void* p, size_t n) { const auto* s = (const uint8_t*)p; b.insert(b.end(), s, s + n); }
+  void u8(uint8_t v) { b.push_back(v); }
+  void u32(uint32_t v) { raw(&v, 4); }
+  void u64(uint64_t v) { raw(&v, 8); }
+  void str(const std::string& s) { u64(s.size()); raw(s.data(), s.size()); }
+  void header(uint64_t nt, uint64_t nkv, uint32_t ver = 3) { raw("GGUF", 4); u32(ver); u64(nt); u64(nkv); }
+  bool write(const std::string& path) const {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    if (!b.empty()) out.write((const char*)b.data(), (std::streamsize)b.size());
+    return out.good();
+  }
 };
 
 struct GgufBuf {
@@ -41,10 +65,164 @@ struct GgufBuf {
   bool write(const std::string& path) const {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out.good()) return false;
-    out.write((const char*)b.data(), (std::streamsize)b.size());
+    if (!b.empty()) out.write((const char*)b.data(), (std::streamsize)b.size());
     return out.good();
   }
 };
+
+template <class Fn>
+void check_throws(Fn&& fn, const char* what) {
+  bool threw = false;
+  try {
+    fn();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw, "expected std::runtime_error: %s", what);
+}
+
+void test_malformed_and_bounds() {
+  // type_bytes divisibility and overflow
+  check_throws([] { (void)ms::type_bytes(ms::GType::IQ1_S, 100); }, "type_bytes non-divisible");
+  check_throws([] { (void)ms::type_bytes(ms::GType::F32, std::numeric_limits<uint64_t>::max() - 3); }, "type_bytes F32 overflow");
+  check_throws([] {
+    uint64_t blocks = std::numeric_limits<uint64_t>::max() / 292 + 1;
+    (void)ms::type_bytes(ms::GType::Q8_K, blocks * 256);
+  }, "type_bytes Q8_K overflow");
+
+  // TensorInfo::nelements() validation and overflow
+  check_throws([] { ms::TensorInfo ti; ti.ne[0] = 0; (void)ti.nelements(); }, "nelements zero dim");
+  check_throws([] { ms::TensorInfo ti; ti.ne[0] = -4; (void)ti.nelements(); }, "nelements negative dim");
+  check_throws([] { ms::TensorInfo ti; ti.ne[0] = 1LL << 32; ti.ne[1] = 1LL << 32; (void)ti.nelements(); }, "nelements overflow");
+
+  // Missing file and empty file
+  check_throws([] { ms::Gguf g(std::vector<std::string>{"/tmp/ms_nonexistent_file_999999.gguf"}); }, "missing file");
+  {
+    auto tf = TempFile::named("empty.gguf");
+    Buf b; CHECK(b.write(tf.path), "write empty");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "empty file");
+  }
+
+  // Truncated scalar KV
+  {
+    auto tf = TempFile::named("trunc_scalar.gguf");
+    Buf b; b.header(0, 1); b.str("k"); b.u32((uint32_t)ms::KvType::U64); b.u32(123);  // only 4 of 8 bytes
+    CHECK(b.write(tf.path), "write trunc_scalar");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "truncated scalar");
+  }
+
+  // String length > remaining file size
+  {
+    auto tf = TempFile::named("huge_str.gguf");
+    Buf b; b.header(0, 1); b.u64(1ull << 28);
+    CHECK(b.write(tf.path), "write huge_str");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "string past EOF");
+  }
+
+  // Huge array counts > remaining file size
+  {
+    auto tf = TempFile::named("huge_arr_u32.gguf");
+    Buf b; b.header(0, 1); b.str("a"); b.u32((uint32_t)ms::KvType::ARR);
+    b.u32((uint32_t)ms::KvType::U32); b.u64(1ull << 30);
+    CHECK(b.write(tf.path), "write huge_arr_u32");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "huge u32 array");
+  }
+  {
+    auto tf = TempFile::named("huge_arr_str.gguf");
+    Buf b; b.header(0, 1); b.str("a"); b.u32((uint32_t)ms::KvType::ARR);
+    b.u32((uint32_t)ms::KvType::STR); b.u64(1ull << 28);
+    CHECK(b.write(tf.path), "write huge_arr_str");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "huge str array");
+  }
+
+  // Deeply nested arrays (> 16 levels) rejected; shallow nested arrays accepted
+  {
+    auto tf = TempFile::named("deep_arr.gguf");
+    Buf b; b.header(0, 1); b.str("nested"); b.u32((uint32_t)ms::KvType::ARR);
+    for (int d = 0; d < 17; d++) { b.u32((uint32_t)ms::KvType::ARR); b.u64(1); }
+    b.u32((uint32_t)ms::KvType::U32); b.u64(1); b.u32(7);
+    CHECK(b.write(tf.path), "write deep_arr");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "deeply nested array");
+  }
+  {
+    auto tf = TempFile::named("valid_nested.gguf");
+    Buf b; b.header(0, 2);
+    b.str("general.alignment"); b.u32((uint32_t)ms::KvType::U32); b.u32(64);
+    b.str("nested"); b.u32((uint32_t)ms::KvType::ARR);
+    b.u32((uint32_t)ms::KvType::ARR); b.u64(1);
+    b.u32((uint32_t)ms::KvType::U32); b.u64(2); b.u32(11); b.u32(22);
+    CHECK(b.write(tf.path), "write valid_nested");
+    ms::Gguf g(std::vector<std::string>{tf.path});
+    CHECK(g.alignment() == 64, "valid alignment 64");
+    const auto* v = g.kv("nested");
+    CHECK(v && v->type == ms::KvType::ARR && v->aa.size() == 1 && v->aa[0].ai.size() == 2 && v->aa[0].ai[1] == 22, "valid nested arr");
+    check_throws([&] { (void)g.at("does_not_exist"); }, "Gguf::at missing tensor");
+  }
+
+  // Zero and non-power-of-two general.alignment
+  for (uint32_t bad_align : {0u, 3u, 48u}) {
+    auto tf = TempFile::named("align_" + std::to_string(bad_align) + ".gguf");
+    Buf b; b.header(0, 1); b.str("general.alignment"); b.u32((uint32_t)ms::KvType::U32); b.u32(bad_align);
+    CHECK(b.write(tf.path), "write bad align");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "bad alignment");
+  }
+
+  // Tensor dimension overflow, zero dim, block-size mismatch, offset wraparound, and past EOF
+  {
+    auto tf = TempFile::named("dim_ovf.gguf");
+    Buf b; b.header(1, 0);
+    b.str("t"); b.u32(2); b.u64(1ull << 40); b.u64(1ull << 30); b.u32((uint32_t)ms::GType::F32); b.u64(0);
+    while (b.b.size() % 32 != 0) b.u8(0);
+    CHECK(b.write(tf.path), "write dim_ovf");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "tensor dim overflow");
+  }
+  {
+    auto tf = TempFile::named("dim_zero.gguf");
+    Buf b; b.header(1, 0);
+    b.str("t"); b.u32(1); b.u64(0); b.u32((uint32_t)ms::GType::F32); b.u64(0);
+    CHECK(b.write(tf.path), "write dim_zero");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "tensor zero dim");
+  }
+  {
+    auto tf = TempFile::named("bad_blck.gguf");
+    Buf b; b.header(1, 0);
+    b.str("t"); b.u32(1); b.u64(100); b.u32((uint32_t)ms::GType::IQ1_S); b.u64(0);
+    b.b.resize(b.b.size() + 256, 0);
+    CHECK(b.write(tf.path), "write bad_blck");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "tensor row not multiple of block size");
+  }
+  {
+    auto tf = TempFile::named("off_wrap.gguf");
+    Buf b; b.header(1, 0);
+    b.str("t"); b.u32(1); b.u64(4); b.u32((uint32_t)ms::GType::F32); b.u64(std::numeric_limits<uint64_t>::max() - 16);
+    while (b.b.size() % 32 != 0) b.u8(0);
+    b.b.resize(b.b.size() + 64, 0);
+    CHECK(b.write(tf.path), "write off_wrap");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "tensor offset wraparound");
+  }
+  {
+    auto tf = TempFile::named("past_eof.gguf");
+    Buf b; b.header(1, 0);
+    b.str("t"); b.u32(1); b.u64(256); b.u32((uint32_t)ms::GType::F32); b.u64(0);
+    while (b.b.size() % 32 != 0) b.u8(0);
+    b.b.resize(b.b.size() + 64, 0);  // needs 1024 bytes
+    CHECK(b.write(tf.path), "write past_eof");
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{tf.path}); }, "tensor data past EOF");
+  }
+
+  // Multi-split constructor failure closes earlier split fds
+  {
+    auto s0 = TempFile::named("split0.gguf"), s1 = TempFile::named("split1.gguf");
+    Buf b0; b0.header(0, 0); CHECK(b0.write(s0.path), "write split0");
+    Buf b1; b1.raw("NOPE", 4); CHECK(b1.write(s1.path), "write split1");
+    int probe_before = open("/dev/null", O_RDONLY);
+    close(probe_before);
+    check_throws([&] { ms::Gguf g(std::vector<std::string>{s0.path, s1.path}); }, "second split failure");
+    int probe_after = open("/dev/null", O_RDONLY);
+    close(probe_after);
+    CHECK(probe_before == probe_after, "fd leak on split constructor failure (%d vs %d)", probe_before, probe_after);
+  }
+}
 
 void test_read_gguf_metadata() {
   const std::string base = "/tmp/macseek_test_gguf_meta_" + std::to_string(getpid());
@@ -202,6 +380,61 @@ void test_read_gguf_metadata() {
     CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "unknown kv type should fail");
     CHECK(!err.empty(), "unknown kv type should set err");
   }
+
+  // 8) Empty file -> false + non-empty err
+  {
+    TempFile tf(base + "_empty.gguf");
+    GgufBuf g;
+    CHECK(g.write(tf.path), "write empty");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "empty file should fail");
+    CHECK(!err.empty(), "empty file should set err");
+  }
+
+  // 9) Deeply nested arrays (> 16 levels) -> rejected both when skipped (filtered) and decoded (unfiltered)
+  {
+    TempFile tf(base + "_deep_arr.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.kv_key("deep.arr", ms::KvType::ARR);
+    for (int d = 0; d < 17; d++) {
+      g.put<uint32_t>((uint32_t)ms::KvType::ARR);
+      g.put<uint64_t>(1);
+    }
+    g.put<uint32_t>((uint32_t)ms::KvType::U32);
+    g.put<uint64_t>(1);
+    g.put<uint32_t>(7);
+    CHECK(g.write(tf.path), "write deep_arr");
+    std::unordered_set<std::string> filter = {"other.key"};
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, &filter, kv, &err), "deep nested skip should fail");
+    CHECK(!err.empty(), "deep nested skip should set err");
+    err.clear();
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "deep nested read should fail");
+    CHECK(!err.empty(), "deep nested read should set err");
+  }
+
+  // 10) Huge array count (overflow/OOM guard) -> rejected cleanly
+  {
+    TempFile tf(base + "_huge_arr.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.kv_key("huge.arr", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::U32);
+    g.put<uint64_t>((1ull << 62) + 1);
+    g.put<uint32_t>(0);
+    CHECK(g.write(tf.path), "write huge_arr");
+    std::unordered_set<std::string> filter = {"other.key"};
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, &filter, kv, &err), "huge arr skip should fail");
+    CHECK(!err.empty(), "huge arr skip should set err");
+    err.clear();
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "huge arr read should fail");
+    CHECK(!err.empty(), "huge arr read should set err");
+  }
 }
 }  // namespace
 
@@ -214,12 +447,13 @@ int main() {
   CHECK(ms::Gguf::expand_splits("/a/b-00002-of-00005.gguf").size() == 5, "expand");
   CHECK(ms::Gguf::expand_splits("/a/b.gguf").size() == 1, "expand single");
 
+  test_malformed_and_bounds();
   test_read_gguf_metadata();
 
   std::string path = ms::Gguf::default_model_path();
   if (!ms::Gguf::exists(path)) {
-    printf("test_gguf: metadata unit checks %s; model not found (%s), SKIP model checks\n",
-           fails ? "FAILED" : "OK", path.c_str());
+    printf("test_gguf: model not found (%s), SKIP real-model checks; synthetic checks %s\n", path.c_str(),
+           fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
   }
   ms::Timer t;
