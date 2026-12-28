@@ -5,12 +5,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/timer.hpp"
@@ -453,10 +457,184 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+static tok::VocabData make_test_vocab() {
+  // GPT-2 byte-level table for all 256 byte values + DeepSeek special tokens.
+  auto gpt2_byte_unicode = [](uint8_t b) -> std::string {
+    uint32_t cp = b;
+    bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    if (!direct) {
+      int n = 0;
+      for (int i = 0; i < (int)b; i++) {
+        bool d = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255);
+        if (!d) n++;
+      }
+      cp = 256u + (uint32_t)n;
+    }
+    std::string out;
+    if (cp < 0x80) out.push_back((char)cp);
+    else {
+      out.push_back((char)(0xC0 | (cp >> 6)));
+      out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    return out;
+  };
+  tok::VocabData v;
+  v.model = "gpt2";
+  v.pre = "joyai-llm";
+  for (int b = 0; b < 256; b++) {
+    v.tokens.push_back(gpt2_byte_unicode((uint8_t)b));
+    v.types.push_back(tok::kTokNormal);
+  }
+  auto add_tok = [&](const std::string& s, int32_t ty) -> int32_t {
+    int32_t id = (int32_t)v.tokens.size();
+    v.tokens.push_back(s);
+    v.types.push_back(ty);
+    return id;
+  };
+  v.bos = add_tok("<｜begin▁of▁sentence｜>", tok::kTokControl);
+  v.eos = add_tok("<｜end▁of▁sentence｜>", tok::kTokControl);
+  add_tok("<｜User｜>", tok::kTokControl);
+  add_tok("<｜Assistant｜>", tok::kTokControl);
+  add_tok("<think>", tok::kTokUserDefined);
+  add_tok("</think>", tok::kTokUserDefined);
+  return v;
+}
+
+class TokenizeTestBackend : public server::EchoBackend {
+ public:
+  TokenizeTestBackend(const tok::Tokenizer& t, int max_ctx) : server::EchoBackend(t, "macseek-tok-test"), max_ctx_(max_ctx) {}
+  int max_context() const override { return max_ctx_; }
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    if (block_gen_.load()) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        in_gen_ = true;
+      }
+      cv_.notify_all();
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return release_gen_; });
+    }
+    return server::EchoBackend::generate(prompt, p, emit);
+  }
+  void enable_block() {
+    std::lock_guard<std::mutex> lk(mu_);
+    block_gen_ = true;
+    in_gen_ = false;
+    release_gen_ = false;
+  }
+  void wait_entered() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return in_gen_; });
+  }
+  void release() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      release_gen_ = true;
+      block_gen_ = false;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  int max_ctx_ = 0;
+  std::atomic<bool> block_gen_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool in_gen_ = false;
+  bool release_gen_ = false;
+};
+
+static void test_server_tokenize() {
+  tok::Tokenizer tk;
+  std::string err;
+  CHECK(tk.init(make_test_vocab(), &err));
+  TokenizeTestBackend be(tk, 128);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start(&err));
+  int port = srv.port();
+  CHECK(port > 0);
+
+  // GET /props exposes tokenize: true alongside n_ctx and supported_params
+  Resp props = http(port, "GET", "/props");
+  CHECK_EQ(props.status, 200);
+  json::Value pj = json::parse_or_null(props.body);
+  CHECK(pj["tokenize"].as_bool(false) == true);
+  CHECK_EQ(pj["n_ctx"].as_int(), 128);
+  CHECK(pj["supported_params"].is_array() && pj["supported_params"].size() > 0);
+
+  // Method & validation errors
+  CHECK_EQ(http(port, "GET", "/tokenize").status, 405);
+  CHECK_EQ(http(port, "GET", "/v1/tokenize").status, 405);
+  CHECK_EQ(http(port, "POST", "/v1/tokenize", "{bad").status, 400);
+  CHECK_EQ(http(port, "POST", "/v1/tokenize", "{}").status, 400);
+  CHECK_EQ(http(port, "POST", "/v1/tokenize", R"({"content":"hi","messages":[{"role":"user","content":"hi"}]})").status, 400);
+  CHECK_EQ(http(port, "POST", "/v1/tokenize", R"({"content":123})").status, 400);
+
+  // Raw text mode on /tokenize matches tk.encode()
+  const std::string raw = "hello <think> world";
+  auto expected_raw = tk.encode(raw, true, false);
+  Resp r1 = http(port, "POST", "/tokenize", R"({"content":"hello <think> world","return_tokens":true})");
+  CHECK_EQ(r1.status, 200);
+  json::Value j1 = json::parse_or_null(r1.body);
+  CHECK_EQ(j1["count"].as_int(), (long long)expected_raw.size());
+  CHECK_EQ(j1["context_max"].as_int(), 128);
+  CHECK_EQ(j1["remaining"].as_int(), (long long)(128 - expected_raw.size()));
+  CHECK(j1["tokens"].is_array() && j1["tokens"].size() == expected_raw.size());
+
+  // add_special=true prepends BOS (+1 token)
+  auto expected_bos = tk.encode(raw, true, true);
+  Resp r2 = http(port, "POST", "/tokenize", R"({"content":"hello <think> world","add_special":true})");
+  CHECK_EQ(r2.status, 200);
+  json::Value j2 = json::parse_or_null(r2.body);
+  CHECK_EQ(j2["count"].as_int(), (long long)expected_bos.size());
+  CHECK(j2["tokens"].is_null());
+
+  // Overflow clamps remaining to 0
+  std::string big(200, 'a');
+  json::Value big_req = json::Value::object();
+  big_req.set("content", json::Value(big));
+  Resp r_big = http(port, "POST", "/v1/tokenize", big_req.dump());
+  CHECK_EQ(r_big.status, 200);
+  json::Value j_big = json::parse_or_null(r_big.body);
+  CHECK(j_big["count"].as_int() > 128);
+  CHECK_EQ(j_big["remaining"].as_int(), 0);
+
+  // Chat mode on /v1/tokenize matches /v1/chat/completions usage.prompt_tokens exactly
+  const std::string chat_body =
+      R"({"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello world"}],"chat_template_kwargs":{"thinking_mode":"chat"},"reasoning_effort":"high"})";
+  Resp t_chat = http(port, "POST", "/v1/tokenize", chat_body);
+  CHECK_EQ(t_chat.status, 200);
+  json::Value jt = json::parse_or_null(t_chat.body);
+  Resp c_chat = http(port, "POST", "/v1/chat/completions", chat_body);
+  CHECK_EQ(c_chat.status, 200);
+  json::Value jc = json::parse_or_null(c_chat.body);
+  CHECK_EQ(jt["count"].as_int(), jc["usage"]["prompt_tokens"].as_int());
+  CHECK_EQ(jt["context_max"].as_int(), 128);
+  CHECK_EQ(jt["remaining"].as_int(), 128 - jt["count"].as_int());
+
+  // Non-blocking: POST /v1/tokenize succeeds while generation holds gen_mu_
+  be.enable_block();
+  Resp gen_resp;
+  std::thread gen_thr([&] { gen_resp = http(port, "POST", "/v1/chat/completions", chat_body); });
+  be.wait_entered();
+  Resp t_conc = http(port, "POST", "/v1/tokenize", chat_body);
+  CHECK_EQ(t_conc.status, 200);
+  CHECK_EQ(json::parse_or_null(t_conc.body)["count"].as_int(), jt["count"].as_int());
+  be.release();
+  gen_thr.join();
+  CHECK_EQ(gen_resp.status, 200);
+
+  srv.stop();
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
+  test_server_tokenize();
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);

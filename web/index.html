@@ -96,16 +96,48 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body a { color: var(--ink); }
 
 /* ---------- composer ---------- */
-form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(--rule); }
-#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; outline: none; background: var(--paper); }
+form#composer { display: flex; flex-direction: column; border-top: var(--rule); position: relative; background: var(--paper); }
+form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; background: #ececec; }
+#attach-notice { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 18px;
+  border-bottom: var(--hair); background: var(--ink); color: var(--paper); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+#attach-notice.visible { display: flex; }
+#attach-notice button { border: none; background: none; color: inherit; cursor: pointer; font-weight: 700; padding: 0 4px; }
+#attachments-bar { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px;
+  border-bottom: var(--hair); background: var(--paper); }
+#attachments-bar.visible { display: flex; }
+#attachments-list { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.att-chip { border: var(--hair); padding: 3px 8px; font-size: 11px; letter-spacing: .04em; background: var(--paper); color: var(--ink);
+  display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; max-width: 100%; }
+.att-chip .att-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
+.att-chip button { border: none; background: none; padding: 0 3px; cursor: pointer; font-weight: 700; line-height: 1; }
+.att-chip button:hover { background: var(--ink); color: var(--paper); }
+.att-drop-hint { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--mute); white-space: nowrap; flex-shrink: 0; }
+.composer-row { display: grid; grid-template-columns: 1fr auto auto; align-items: stretch; min-height: 68px; }
+#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; outline: none; background: var(--paper); min-width: 0; }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; }
-#send { border: none; border-left: var(--rule); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
-  text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 120px; }
-#send:hover { background: var(--paper); color: var(--ink); }
-#send.stop { background: var(--paper); color: var(--ink); }
+#attach { border: none; border-left: var(--rule); background: var(--paper); color: var(--ink); padding: 0 20px; cursor: pointer;
+  text-transform: uppercase; letter-spacing: .14em; font-weight: 700; font-size: 12px; white-space: nowrap; }
+#attach:hover { background: #ececec; }
+#send { border: none; border-left: var(--hair); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
+  text-transform: uppercase; letter-spacing: .16em; font-weight: 700; font-size: 12px; min-width: 112px; }
+#send:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+#send:disabled { background: #ececec; color: var(--mute); cursor: not-allowed; }
+#send.stop { background: var(--paper); color: var(--ink); border-left: var(--rule); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
-.hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
-  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+#budget-bar { border-top: var(--hair); padding: 6px 18px 8px; background: var(--paper); font-variant-numeric: tabular-nums; }
+#budget-bar.warn { background: #ececec; }
+#budget-bar.overflow { background: var(--ink); color: var(--paper); }
+.budget-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 10px;
+  text-transform: uppercase; letter-spacing: .08em; margin-bottom: 5px; flex-wrap: wrap; }
+#budget-bar.warn .budget-row, #budget-bar.overflow .budget-row { font-weight: 700; }
+.budget-track { width: 100%; height: 6px; border: var(--hair); background: var(--paper); position: relative; }
+.budget-fill { height: 100%; background: var(--ink); width: 0%; }
+#budget-bar.overflow .budget-track { border-color: var(--paper); background: var(--ink); }
+#budget-bar.overflow .budget-fill { background: var(--paper); }
+.hint { border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
+  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; gap: 12px; }
+.msg-atts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.msg-att-chip { border: var(--hair); padding: 2px 7px; font-size: 11px; background: #ececec; font-variant-numeric: tabular-nums; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -164,8 +196,24 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   <div class="chat">
     <div id="log"></div>
     <form id="composer" autocomplete="off">
-      <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
-      <button id="send" type="submit">SEND</button>
+      <input id="file-input" type="file" multiple hidden>
+      <div id="attach-notice" role="alert"><span id="attach-notice-text"></span><button type="button" id="attach-notice-close" aria-label="Dismiss notice">×</button></div>
+      <div id="attachments-bar">
+        <div id="attachments-list"></div>
+        <span class="att-drop-hint">DROP TEXT OR CODE FILES</span>
+      </div>
+      <div class="composer-row">
+        <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
+        <button id="attach" type="button" title="Attach local text or code files">ATTACH</button>
+        <button id="send" type="submit">SEND</button>
+      </div>
+      <div id="budget-bar">
+        <div class="budget-row">
+          <span id="budget-text">EXACT BUDGET · PROMPT 0 + REPLY MAX 4,096 TOK</span>
+          <span id="budget-rem">—</span>
+        </div>
+        <div class="budget-track"><div class="budget-fill" id="budget-fill"></div></div>
+      </div>
       <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
     </form>
   </div>
@@ -195,6 +243,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
       <div class="kv"><span>Prefill</span><span id="e-prefill">—</span></div>
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
       <div class="kv"><span>Context</span><span id="e-ctx">—</span></div>
+      <div class="kv"><span>KV Cache</span><span id="e-kv">—</span></div>
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
     </section>
     <section>
@@ -225,16 +274,66 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
 };
 let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
-let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+let msgs = store.get("chat", []);   // {role, content, attachments?, reasoning?, meta?}
+
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
+let attachments = [];               // {id, name, size, text, tokens, pending, exact}
+let nextAttId = 1;
+let contextMax = 0;
+let tokenizeSupported = true;
+let budgetState = { count: 0, exact: true, pending: false };
+let budgetTimer = null;
+let budgetCtrl = null;
+let dragDepth = 0;
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function approxTokens(s) { return s ? Math.ceil(s.length / 4) : 0; }
+function fenceFor(text) {
+  let maxRun = 2;
+  const m = text.match(/`+/g);
+  if (m) for (const r of m) if (r.length > maxRun) maxRun = r.length;
+  return "`".repeat(maxRun + 1);
+}
+function fileLang(name) {
+  const m = name.match(/\.([a-zA-Z0-9_+-]+)$/);
+  return m ? m[1].toLowerCase() : "";
+}
+function serializeUserMessage(text, atts) {
+  if (!atts || !atts.length) return text;
+  const blocks = atts.map((a) => {
+    const f = fenceFor(a.text);
+    const body = a.text.endsWith("\n") ? a.text.slice(0, -1) : a.text;
+    return `### File: ${a.name}\n${f}${fileLang(a.name)}\n${body}\n${f}`;
+  });
+  if (text && text.trim()) blocks.push(text);
+  return blocks.join("\n\n");
+}
+function showNotice(msg) {
+  $("#attach-notice-text").textContent = msg;
+  $("#attach-notice").classList.add("visible");
+}
+function clearNotice() {
+  $("#attach-notice-text").textContent = "";
+  $("#attach-notice").classList.remove("visible");
+}
+$("#attach-notice-close").addEventListener("click", clearNotice);
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
     `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
-  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => { prefs[k] = e.target.value === "" ? "" : Number(e.target.value); savePrefs(); });
+  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => {
+    prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
+    savePrefs();
+    if (k === "max_tokens") renderBudget();
+  });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
   for (const seg of ["mode", "effort"])
@@ -242,10 +341,12 @@ function renderFields() {
 }
 function savePrefs() { store.set("prefs", prefs); }
 for (const seg of ["mode", "effort"])
-  document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
+  document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => {
+    prefs[seg] = b.dataset.v; savePrefs(); renderFields(); scheduleBudget(true);
+  }));
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
-$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
-$("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
+$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); scheduleBudget(); });
+$("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); scheduleBudget(true); });
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
 $("#togglesettings").addEventListener("click", (e) => {
   const m = $("#main");
@@ -330,7 +431,12 @@ function msgHtml(m, idx, live) {
     if (live) body += `<span class="cursor"></span>`;
     else body += metaHtml(m.meta);
   } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+    if (m.attachments && m.attachments.length) {
+      body += `<div class="msg-atts">${m.attachments.map((a) =>
+        `<span class="msg-att-chip">${esc(a.name)} · ${formatBytes(a.size)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${a.tokens.toLocaleString()} TOK` : ""}</span>`
+      ).join("")}</div>`;
+    }
+    if (m.content) body += `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
   }
   const tools = live ? "" : `<div class="tools">` +
     (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
@@ -355,22 +461,269 @@ $("#log").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-act]"); if (!b || busy) return;
   const i = Number(b.dataset.i), act = b.dataset.act;
   if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
-  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
-  if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+  if (act === "del") { msgs.splice(i, 1); save(); render(); scheduleBudget(true); return; }
+  if (act === "edit") {
+    $("#input").value = msgs[i].content || "";
+    attachments = (msgs[i].attachments || []).map((a) => Object.assign({}, a, { id: nextAttId++ }));
+    msgs.splice(i);
+    save(); render(); renderAttachments(); autosize(); scheduleBudget(true); $("#input").focus();
+    return;
+  }
+  if (act === "regen") { msgs.splice(i); save(); render(); scheduleBudget(true); generate(); }
 });
+
+// ---------- attachments & live budget ----------
+function renderAttachments() {
+  const bar = $("#attachments-bar");
+  const list = $("#attachments-list");
+  bar.classList.toggle("visible", attachments.length > 0 || dragDepth > 0);
+  list.innerHTML = attachments.map((a) => {
+    const tokStr = a.pending ? "… TOK" : `${a.exact === false ? "~" : ""}${a.tokens.toLocaleString()} TOK`;
+    return `<span class="att-chip" data-id="${a.id}"><span class="att-label">${esc(a.name)} · ${formatBytes(a.size)} · ${tokStr}</span>` +
+      `<button type="button" data-rm="${a.id}" aria-label="Remove ${esc(a.name)}">×</button></span>`;
+  }).join("");
+}
+$("#attachments-list").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-rm]"); if (!b) return;
+  const id = Number(b.dataset.rm);
+  attachments = attachments.filter((a) => a.id !== id);
+  renderAttachments();
+  scheduleBudget(true);
+});
+
+async function tokenizeText(text) {
+  if (!tokenizeSupported) return { count: approxTokens(text), exact: false };
+  try {
+    const r = await fetch(BASE + "/v1/tokenize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: text }),
+    });
+    if (r.status === 404 || r.status === 405) {
+      tokenizeSupported = false;
+      return { count: approxTokens(text), exact: false };
+    }
+    if (!r.ok) throw new Error("tokenize error");
+    const j = await r.json();
+    if (j.context_max > 0) contextMax = j.context_max;
+    return { count: Number(j.count) || 0, exact: true };
+  } catch {
+    return { count: approxTokens(text), exact: false };
+  }
+}
+
+async function addFiles(fileList) {
+  clearNotice();
+  const rejected = [];
+  let added = false;
+  for (const file of Array.from(fileList || [])) {
+    const name = file.webkitRelativePath || file.name || "untitled";
+    if (file.size > MAX_FILE_BYTES) {
+      rejected.push(`${name} exceeds ${formatBytes(MAX_FILE_BYTES)} limit`);
+      continue;
+    }
+    let buf;
+    try { buf = await file.arrayBuffer(); } catch { rejected.push(`${name} could not be read`); continue; }
+    const bytes = new Uint8Array(buf);
+    let hasNul = false;
+    for (let i = 0; i < bytes.length; i++) { if (bytes[i] === 0) { hasNul = true; break; } }
+    if (hasNul) {
+      rejected.push(`${name} is binary (not supported)`);
+      continue;
+    }
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch {
+      rejected.push(`${name} is not valid UTF-8 text`);
+      continue;
+    }
+    const existing = attachments.findIndex((a) => a.name === name);
+    const entry = { id: nextAttId++, name, size: file.size, text, tokens: approxTokens(text), pending: true, exact: tokenizeSupported };
+    if (existing >= 0) attachments[existing] = entry;
+    else attachments.push(entry);
+    added = true;
+    renderAttachments();
+    tokenizeText(text).then((res) => {
+      entry.tokens = res.count;
+      entry.exact = res.exact;
+      entry.pending = false;
+      renderAttachments();
+    });
+  }
+  if (rejected.length) showNotice(`REJECTED · ${rejected.join(" ; ")}`);
+  if (added) scheduleBudget(true);
+}
+
+$("#attach").addEventListener("click", () => { if (!busy) $("#file-input").click(); });
+$("#file-input").addEventListener("change", (e) => {
+  if (e.target.files && e.target.files.length) addFiles(e.target.files);
+  e.target.value = "";
+});
+
+const composerEl = $("#composer");
+composerEl.addEventListener("dragenter", (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+  e.preventDefault();
+  dragDepth++;
+  composerEl.classList.add("dragover");
+  renderAttachments();
+});
+composerEl.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+composerEl.addEventListener("dragleave", () => {
+  if (dragDepth > 0) dragDepth--;
+  if (dragDepth === 0) { composerEl.classList.remove("dragover"); renderAttachments(); }
+});
+composerEl.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  composerEl.classList.remove("dragover");
+  renderAttachments();
+  if (!busy && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+});
+
+function buildChatMessages(includeDraft) {
+  const out = [];
+  if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
+  for (const m of msgs) {
+    const content = m.role === "user" ? serializeUserMessage(m.content || "", m.attachments) : (m.content || "");
+    if (content || m.role === "user") out.push({ role: m.role, content });
+  }
+  if (includeDraft) {
+    const draftText = $("#input").value;
+    if (draftText.trim() || attachments.length) {
+      out.push({ role: "user", content: serializeUserMessage(draftText, attachments) });
+    } else if (out.length === 1 && out[0].role === "system") {
+      out.push({ role: "user", content: "" });
+    }
+  }
+  return out;
+}
+
+function estimatePayloadTokens(messages) {
+  let n = 0;
+  for (const m of messages) n += approxTokens(m.content || "") + 4;
+  return n;
+}
+
+function isOverflow() {
+  return contextMax > 0 && budgetState.count >= contextMax;
+}
+
+function renderBudget() {
+  const prompt = budgetState.count;
+  const replyMax = Math.max(0, Number(prefs.max_tokens) || 0);
+  const hasMax = contextMax > 0;
+  const overflow = hasMax && prompt >= contextMax;
+  const headroomWarn = hasMax && !overflow && replyMax > 0 && (prompt + replyMax > contextMax);
+  const remaining = hasMax ? Math.max(0, contextMax - prompt - replyMax) : 0;
+  const replyRoom = hasMax ? Math.max(0, contextMax - prompt) : 0;
+  const modeLabel = budgetState.exact ? "EXACT BUDGET" : "EST. BUDGET";
+  const prefix = budgetState.exact ? "" : "~";
+
+  const bar = $("#budget-bar");
+  bar.classList.toggle("overflow", overflow);
+  bar.classList.toggle("warn", headroomWarn);
+
+  if (overflow) {
+    $("#budget-text").textContent = `OVERFLOW · PROMPT ${prefix}${prompt.toLocaleString()} / ${contextMax.toLocaleString()} TOK (+${(prompt - contextMax).toLocaleString()} OVER)`;
+    $("#budget-rem").textContent = "REMOVE FILES OR TRIM PROMPT";
+  } else if (headroomWarn) {
+    $("#budget-text").textContent = `HEADROOM WARNING · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} / ${contextMax.toLocaleString()} TOK · REPLY WILL TRUNCATE`;
+    $("#budget-rem").textContent = `${replyRoom.toLocaleString()} TOK FOR REPLY`;
+  } else if (hasMax) {
+    $("#budget-text").textContent = `${modeLabel} · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} / ${contextMax.toLocaleString()} TOK`;
+    $("#budget-rem").textContent = `${remaining.toLocaleString()} REMAINING`;
+  } else {
+    $("#budget-text").textContent = `${modeLabel} · PROMPT ${prefix}${prompt.toLocaleString()} + REPLY MAX ${replyMax.toLocaleString()} TOK`;
+    $("#budget-rem").textContent = "—";
+  }
+
+  const pct = hasMax ? Math.min(100, ((prompt + replyMax) / contextMax) * 100) : 0;
+  $("#budget-fill").style.width = `${pct.toFixed(1)}%`;
+
+  $("#ctx").textContent = `${prefix}${prompt.toLocaleString()}`;
+  $("#ctxmax").textContent = hasMax ? contextMax.toLocaleString() : "—";
+  $("#e-ctx").textContent = `${prefix}${prompt.toLocaleString()} / ${hasMax ? contextMax.toLocaleString() : "—"}`;
+
+  const sendBtn = $("#send");
+  if (!busy) {
+    sendBtn.disabled = overflow;
+    $("#hint-left").textContent = overflow ? "PROMPT EXCEEDS CONTEXT LIMIT" : headroomWarn ? "REPLY WILL TRUNCATE EARLY" : "READY";
+  }
+}
+
+async function runBudget() {
+  const messages = buildChatMessages(true);
+  if (!messages.length) {
+    budgetState = { count: 0, exact: tokenizeSupported, pending: false };
+    renderBudget();
+    return;
+  }
+  const fallbackCount = estimatePayloadTokens(messages);
+  if (!tokenizeSupported) {
+    budgetState = { count: fallbackCount, exact: false, pending: false };
+    renderBudget();
+    return;
+  }
+  if (budgetCtrl) budgetCtrl.abort();
+  const c = new AbortController();
+  budgetCtrl = c;
+  budgetState.pending = true;
+  try {
+    const payload = {
+      messages,
+      chat_template_kwargs: { thinking_mode: prefs.mode },
+      reasoning_effort: prefs.effort,
+    };
+    const r = await fetch(BASE + "/v1/tokenize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: c.signal,
+    });
+    if (c.signal.aborted) return;
+    if (r.status === 404 || r.status === 405) {
+      tokenizeSupported = false;
+      budgetState = { count: fallbackCount, exact: false, pending: false };
+      renderBudget();
+      return;
+    }
+    if (!r.ok) throw new Error("tokenize failed");
+    const j = await r.json();
+    if (c.signal.aborted) return;
+    if (j.context_max > 0) contextMax = j.context_max;
+    tokenizeSupported = true;
+    budgetState = { count: Number(j.count) || 0, exact: true, pending: false };
+    renderBudget();
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    budgetState = { count: fallbackCount, exact: false, pending: false };
+    renderBudget();
+  } finally {
+    if (budgetCtrl === c) budgetCtrl = null;
+  }
+}
+
+function scheduleBudget(immediate = false) {
+  clearTimeout(budgetTimer);
+  if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
+  if (immediate) runBudget();
+  else budgetTimer = setTimeout(runBudget, 250);
+}
 
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
-  $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  s.disabled = b ? false : isOverflow();
+  $("#hint-left").textContent = b ? "GENERATING" : (isOverflow() ? "PROMPT EXCEEDS CONTEXT LIMIT" : "READY");
 }
 function buildBody() {
-  const out = [];
-  if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
-  for (const m of msgs) if (m.content || m.role === "user") out.push({ role: m.role, content: m.content });
+  const out = buildChatMessages(false);
   const body = {
     model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
     chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
@@ -428,41 +781,68 @@ async function generate() {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); render(); refreshStats(); scheduleBudget(true);
   }
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
-  const text = $("#input").value; if (!text.trim()) return;
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  if (isOverflow()) return;
+  const text = $("#input").value;
+  if (!text.trim() && !attachments.length) return;
+  const msg = { role: "user", content: text };
+  if (attachments.length) {
+    msg.attachments = attachments.map(({ name, size, text: t, tokens, exact }) => ({ name, size, text: t, tokens, exact }));
+  }
+  msgs.push(msg);
+  $("#input").value = "";
+  attachments = [];
+  clearNotice();
+  renderAttachments();
+  autosize();
+  save();
+  scheduleBudget(true);
+  generate();
 });
 const input = $("#input");
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
-input.addEventListener("input", autosize);
+input.addEventListener("input", () => { autosize(); scheduleBudget(); });
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && busy) ctrl && ctrl.abort();
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+$("#newchat").addEventListener("click", () => {
+  if (busy) return;
+  msgs = []; attachments = []; $("#input").value = ""; clearNotice();
+  save(); render(); renderAttachments(); autosize(); scheduleBudget(true); input.focus();
+});
 
 // ---------- engine status ----------
+async function fetchProps() {
+  try {
+    const p = await (await fetch(BASE + "/props")).json();
+    if (p.n_ctx > 0) contextMax = p.n_ctx;
+    if (typeof p.tokenize === "boolean") tokenizeSupported = p.tokenize;
+    renderBudget();
+  } catch {}
+}
 async function refreshStats() {
   try {
     const s = await (await fetch(BASE + "/v1/stats")).json();
     $("#dot").className = "dot" + (s.phase === "idle" ? "" : " busy");
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
-    $("#model").textContent = s.model;
-    $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
+    if (s.model) $("#model").textContent = s.model;
+    if (s.context_max > 0) contextMax = s.context_max;
     const l = s.last || {};
     $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
-    $("#e-phase").textContent = s.phase.toUpperCase();
+    if (s.phase) $("#e-phase").textContent = s.phase.toUpperCase();
     $("#e-prefill").textContent = l.prompt_ms > 0 ? `${l.prompt_n - l.cache_n} TOK · ${((l.prompt_n - l.cache_n) / (l.prompt_ms / 1000)).toFixed(1)}/S` : "—";
     $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
-    $("#e-ctx").textContent = `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}`;
-    $("#e-req").textContent = s.requests;
+    $("#e-kv").textContent = s.context_max > 0 ? `${(s.context_used || 0).toLocaleString()} / ${s.context_max.toLocaleString()}` : "—";
+    if (s.requests != null) $("#e-req").textContent = s.requests;
+    renderBudget();
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
   }
@@ -474,7 +854,7 @@ $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); renderAttachments(); renderBudget(); fetchProps().then(() => scheduleBudget(true)); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

@@ -299,6 +299,7 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     r.set("model", Value(cfg_.model_name));
     r.set("n_ctx", Value((long long)be_.max_context()));
     r.set("default_max_tokens", Value((long long)cfg_.default_max_tokens));
+    r.set("tokenize", Value(true));
     Value sp = Value::array();
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
                           "repeat_last_n", "seed", "max_tokens", "max_completion_tokens", "stop", "logit_bias", "ignore_eos",
@@ -321,6 +322,10 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     r.set("object", Value("list"));
     r.set("data", std::move(data));
     return send_response(fd, 200, r.dump(), keep_alive);
+  }
+  if (rq.path == "/v1/tokenize" || rq.path == "/tokenize") {
+    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
+    return handle_tokenize(fd, rq, keep_alive);
   }
   if (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") {
     if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
@@ -451,6 +456,52 @@ struct TextStream {
 };
 
 }  // namespace
+
+bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive) {
+  Value body;
+  std::string err;
+  if (!json::parse(rq.body, body, &err) || !body.is_object())
+    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
+
+  const Value* msgs = body.find("messages");
+  const Value* content = body.find("content");
+  const bool has_msgs = msgs && !msgs->is_null();
+  const bool has_content = content && !content->is_null();
+  if (has_msgs && has_content)
+    return send_response(fd, 400, error_json("specify either 'messages' or 'content', not both"), keep_alive);
+  if (!has_msgs && !has_content)
+    return send_response(fd, 400, error_json("request must include either 'messages' or 'content'"), keep_alive);
+
+  std::vector<int32_t> ids;
+  if (has_msgs) {
+    chat::Options opt;
+    std::string prompt;
+    if (!chat::format_request(body, prompt, &err, &opt))
+      return send_response(fd, 400, error_json(err), keep_alive);
+    ids = tok_.encode(prompt, true, false);
+  } else {
+    if (!content->is_string())
+      return send_response(fd, 400, error_json("'content' must be a string"), keep_alive);
+    const bool parse_special = body["parse_special"].as_bool(true);
+    const bool add_special = body["add_special"].as_bool(false);
+    ids = tok_.encode(content->str(), parse_special, add_special);
+  }
+
+  const long long count = (long long)ids.size();
+  const long long ctx_max = (long long)be_.max_context();
+  const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
+
+  Value r = Value::object();
+  r.set("count", Value(count));
+  r.set("context_max", Value(ctx_max));
+  r.set("remaining", Value(remaining));
+  if (body["return_tokens"].as_bool(false)) {
+    Value toks = Value::array();
+    for (int32_t id : ids) toks.push_back(Value((long long)id));
+    r.set("tokens", std::move(toks));
+  }
+  return send_response(fd, 200, r.dump(), keep_alive);
+}
 
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   Value body;
