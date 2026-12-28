@@ -35,7 +35,8 @@ header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:not(:disabled):hover, header .acts button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:disabled { color: var(--mute); border-color: var(--mute); cursor: not-allowed; }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
@@ -62,7 +63,8 @@ main.nosettings .chat { border-right: none; }
 .msg .tools { display: flex; gap: 0; margin-top: 12px; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
-.msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:not(:disabled):hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:disabled { color: var(--mute); border-color: var(--mute); cursor: not-allowed; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
@@ -76,7 +78,7 @@ details.think[open] summary { border-bottom: var(--hair); background: var(--ink)
 details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-wrap; font-size: 13px; max-height: 360px; overflow-y: auto; }
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
-.cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
+.cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
 .err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
 
 /* markdown */
@@ -324,17 +326,21 @@ function msgHtml(m, idx, live) {
   let body = "";
   if (m.role === "assistant") {
     if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
+    if (m.progress != null) {
+      const pct = Math.max(0, Math.min(100, Number(m.progressPct) || 0));
+      body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress" role="progressbar" aria-label="Prefill progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><i style="width:${pct}%"></i></div>`;
+    }
     body += m.content ? md(m.content) : "";
     if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
+    if (live) body += `<span class="cursor" aria-hidden="true"></span>`;
     else body += metaHtml(m.meta);
   } else {
     body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
   }
+  const dis = busy ? " disabled" : "";
   const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
+    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}"${dis}>COPY</button><button data-act="regen" data-i="${idx}"${dis}>REGEN</button>` : `<button data-act="edit" data-i="${idx}"${dis}>EDIT</button>`) +
+    `<button data-act="del" data-i="${idx}"${dis}>DELETE</button></div>`;
   return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
 }
 function render() {
@@ -366,6 +372,8 @@ function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  $("#newchat").disabled = b;
+  document.querySelectorAll("#log .msg .tools button").forEach((btn) => { btn.disabled = b; });
 }
 function buildBody() {
   const out = [];
