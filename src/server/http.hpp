@@ -143,11 +143,12 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
   int max_connections = 64;        // upper bound on active + queued connections
-  int worker_threads = 16;         // fixed pool of joinable worker threads
+  int worker_threads = 64;         // fixed pool of joinable worker threads (matches max_connections)
   int header_timeout_ms = 10000;   // deadline to finish reading request headers
   int body_timeout_ms = 30000;     // deadline to finish reading request body
   int keep_alive_timeout_ms = 30000;  // idle wait between keep-alive requests
@@ -188,6 +189,7 @@ class Server {
   bool handle(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive);
   bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive);
+  size_t prompt_byte_limit() const;
 
   const tok::Tokenizer& tok_;
   Backend& be_;

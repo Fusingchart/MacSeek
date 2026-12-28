@@ -606,6 +606,53 @@ void test_healthy_latency(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 7: >16 concurrent / idle keep-alive connections do not starve new requests
+// ---------------------------------------------------------------------------------------------------------------
+void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;  // default max_connections == 64, worker_threads == 64, keep_alive_timeout_ms == 30000
+  cfg.port = 0;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+
+  // Open 24 (>16) keep-alive connections, send one request on each, and leave them idle.
+  constexpr int kIdleConns = 24;
+  std::vector<int> idle_fds;
+  idle_fds.reserve(kIdleConns);
+  const std::string health_req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  for (int i = 0; i < kIdleConns; i++) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    CHECK(server::send_all(fd, health_req.data(), health_req.size(), 2000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 2000));
+    CHECK_EQ(r.status, 200);
+    idle_fds.push_back(fd);
+  }
+
+  // New requests must complete promptly without waiting on the 30s keep-alive timeout.
+  auto t0 = SteadyClock::now();
+  for (int i = 0; i < 8; i++) {
+    Resp r = http_req(port, "GET", "/health", "", 2000);
+    CHECK_EQ(r.status, 200);
+  }
+  Resp chat = http_req(
+      port, "POST", "/v1/chat/completions",
+      R"({"messages":[{"role":"user","content":"ping"}],"stream":false,"thinking_mode":"chat"})",
+      2000);
+  CHECK_EQ(chat.status, 200);
+  double ms = elapsed_ms(t0);
+  CHECK(ms < 1500.0);
+
+  for (int fd : idle_fds) ::close(fd);
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -618,6 +665,7 @@ int main() {
   test_clean_teardown(*tk);
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
+  test_keep_alive_no_starvation(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
