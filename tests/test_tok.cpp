@@ -393,6 +393,73 @@ static void test_server(const tok::Tokenizer& tk) {
   CHECK_EQ(http(port, "POST", "/v1/chat/completions", "{bad json").status, 400);
   CHECK_EQ(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"wizard","content":"x"}]})").status, 400);
 
+  // /props and /v1/props with default EchoBackend (vision disabled, spec_k = 0)
+  for (const char* ppath : {"/props", "/v1/props"}) {
+    Resp pr = http(port, "GET", ppath);
+    CHECK_EQ(pr.status, 200);
+    json::Value pj = json::parse_or_null(pr.body);
+    CHECK(pj["model"].str() == "macseek-echo");
+    CHECK_EQ(pj["n_ctx"].as_int(), 0);
+    CHECK_EQ(pj["default_max_tokens"].as_int(), (long long)cfg.default_max_tokens);
+    CHECK_EQ(pj["max_body_bytes"].as_int(), (long long)cfg.max_body_bytes);
+    CHECK(pj["supported_params"].is_array() && pj["supported_params"].size() > 0);
+    CHECK(pj["modalities"]["vision"].is_bool() && !pj["modalities"]["vision"].as_bool());
+    CHECK(pj["vision_loaded"].is_bool() && !pj["vision_loaded"].as_bool());
+    CHECK(!pj.has("vision_limits"));
+    CHECK(pj["speculation"]["enabled"].is_bool() && !pj["speculation"]["enabled"].as_bool());
+    CHECK_EQ(pj["speculation"]["spec_k"].as_int(), 0);
+  }
+
+  // /props and /v1/props with a vision + speculation enabled stub backend
+  {
+    class CapStubBackend : public server::EchoBackend {
+     public:
+      using server::EchoBackend::EchoBackend;
+      int max_context() const override { return 204800; }
+      server::BackendCapabilities capabilities() const override {
+        server::BackendCapabilities c;
+        c.vision_loaded = true;
+        c.spec_k = 8;
+        c.max_images_per_request = 16;
+        c.max_image_edge = 16384;
+        c.max_image_pixels = 36000000ull;
+        c.max_request_pixels = 72000000ull;
+        c.max_image_bytes = 32ull << 20;
+        return c;
+      }
+    };
+    CapStubBackend vbe(tk, "deepseek-v4.1-flash");
+    server::ServerConfig vcfg;
+    vcfg.port = 0;
+    vcfg.default_max_tokens = 2048;
+    vcfg.max_body_bytes = 128u << 20;
+    server::Server vsrv(tk, vbe, vcfg);
+    CHECK(vsrv.start(&err));
+    int vport = vsrv.port();
+    CHECK(vport > 0);
+    for (const char* ppath : {"/props", "/v1/props"}) {
+      Resp pr = http(vport, "GET", ppath);
+      CHECK_EQ(pr.status, 200);
+      json::Value pj = json::parse_or_null(pr.body);
+      CHECK(pj["model"].str() == "deepseek-v4.1-flash");
+      CHECK_EQ(pj["n_ctx"].as_int(), 204800);
+      CHECK_EQ(pj["default_max_tokens"].as_int(), 2048);
+      CHECK_EQ(pj["max_body_bytes"].as_int(), (long long)(128u << 20));
+      CHECK(pj["supported_params"].is_array() && pj["supported_params"].size() > 0);
+      CHECK(pj["modalities"]["vision"].is_bool() && pj["modalities"]["vision"].as_bool());
+      CHECK(pj["vision_loaded"].is_bool() && pj["vision_loaded"].as_bool());
+      CHECK(pj["vision_limits"].is_object());
+      CHECK_EQ(pj["vision_limits"]["max_images_per_request"].as_int(), 16);
+      CHECK_EQ(pj["vision_limits"]["max_image_edge"].as_int(), 16384);
+      CHECK_EQ(pj["vision_limits"]["max_image_pixels"].as_int(), 36000000ll);
+      CHECK_EQ(pj["vision_limits"]["max_request_pixels"].as_int(), 72000000ll);
+      CHECK_EQ(pj["vision_limits"]["max_image_bytes"].as_int(), (long long)(32ull << 20));
+      CHECK(pj["speculation"]["enabled"].is_bool() && pj["speculation"]["enabled"].as_bool());
+      CHECK_EQ(pj["speculation"]["spec_k"].as_int(), 8);
+    }
+    vsrv.stop();
+  }
+
   const std::string text = "Héllo 世界 😀 echo test";
   json::Value rq = json::Value::object();
   json::Value msgs = json::Value::array();
@@ -675,11 +742,113 @@ static void test_server_validation() {
   srv.stop();
 }
 
+static void test_read_gguf_vocab_synth() {
+  const std::string path = "/tmp/macseek_test_tok_vocab_" + std::to_string(getpid()) + ".gguf";
+  auto write_file = [&](const std::vector<uint8_t>& b) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write((const char*)b.data(), (std::streamsize)b.size());
+  };
+  auto put_raw = [](std::vector<uint8_t>& b, const void* p, size_t n) {
+    const auto* u = (const uint8_t*)p;
+    b.insert(b.end(), u, u + n);
+  };
+  auto put_u32 = [&](std::vector<uint8_t>& b, uint32_t v) { put_raw(b, &v, 4); };
+  auto put_u64 = [&](std::vector<uint8_t>& b, uint64_t v) { put_raw(b, &v, 8); };
+  auto put_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+    put_u64(b, s.size());
+    put_raw(b, s.data(), s.size());
+  };
+
+  // Valid GGUF with a nested array before tokenizer.* keys
+  {
+    std::vector<uint8_t> b;
+    put_raw(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);
+    put_u64(b, 6);
+    // nested array key (must be skipped cleanly)
+    put_str(b, "extra.nested");
+    put_u32(b, 9);   // ARR
+    put_u32(b, 9);   // ARR of ARR
+    put_u64(b, 1);
+    put_u32(b, 8);   // ARR of STR
+    put_u64(b, 2);
+    put_str(b, "x");
+    put_str(b, "y");
+    // tokenizer.ggml.model
+    put_str(b, "tokenizer.ggml.model");
+    put_u32(b, 8);
+    put_str(b, "gpt2");
+    // tokenizer.ggml.pre
+    put_str(b, "tokenizer.ggml.pre");
+    put_u32(b, 8);
+    put_str(b, "joyai-llm");
+    // tokenizer.ggml.tokens
+    put_str(b, "tokenizer.ggml.tokens");
+    put_u32(b, 9);
+    put_u32(b, 8);
+    put_u64(b, 2);
+    put_str(b, "a");
+    put_str(b, "b");
+    // tokenizer.ggml.token_type
+    put_str(b, "tokenizer.ggml.token_type");
+    put_u32(b, 9);
+    put_u32(b, 5);  // I32
+    put_u64(b, 2);
+    put_u32(b, 1);
+    put_u32(b, 3);
+    // tokenizer.ggml.add_bos_token
+    put_str(b, "tokenizer.ggml.add_bos_token");
+    put_u32(b, 7);  // BOOL
+    uint8_t one = 1;
+    put_raw(b, &one, 1);
+    write_file(b);
+
+    tok::VocabData vd;
+    std::string err;
+    CHECK(tok::read_gguf_vocab(path, vd, &err));
+    CHECK_EQ(vd.model, std::string("gpt2"));
+    CHECK_EQ(vd.pre, std::string("joyai-llm"));
+    CHECK_EQ(vd.tokens.size(), (size_t)2);
+    CHECK_EQ(vd.types.size(), (size_t)2);
+    CHECK_EQ(vd.types[1], (int32_t)3);
+    CHECK(vd.add_bos);
+  }
+
+  // Valid GGUF missing tokenizer.ggml.tokens -> returns false with err
+  {
+    std::vector<uint8_t> b;
+    put_raw(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);
+    put_u64(b, 1);
+    put_str(b, "tokenizer.ggml.model");
+    put_u32(b, 8);
+    put_str(b, "gpt2");
+    write_file(b);
+    tok::VocabData vd;
+    std::string err;
+    CHECK(!tok::read_gguf_vocab(path, vd, &err));
+    CHECK(!err.empty());
+  }
+
+  unlink(path.c_str());
+
+  // Missing file -> returns false with err
+  {
+    tok::VocabData vd;
+    std::string err;
+    CHECK(!tok::read_gguf_vocab(path, vd, &err));
+    CHECK(!err.empty());
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
   test_server_validation();
+  test_read_gguf_vocab_synth();
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);
