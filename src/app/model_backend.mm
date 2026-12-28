@@ -22,6 +22,8 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
   if (spec_k_ >= 2) {
     m_->warmup_verify(spec_k_);
     ds41::SpecDrafter::Options so; so.max_k = spec_k_;
+    so.use_indent_depth = env_int("MACSEEK_SPEC_INDENT_DEPTH", 1) != 0;
+    so.use_byte_entropy = env_int("MACSEEK_SPEC_BYTE_ENTROPY", 1) != 0;
     drafter_ = std::make_unique<ds41::SpecDrafter>(so, &tok_);
   }
   max_ctx_ = m_->max_pos();

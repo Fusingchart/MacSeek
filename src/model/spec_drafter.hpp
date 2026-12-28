@@ -33,6 +33,8 @@ class SpecDrafter {
     bool use_byte = true;    // enable Tier 6 tokenizer-aware byte/indent suffix matcher
     bool use_rare = true;    // enable Tier 7 IDF rare-token + subword identifier completion
     bool use_indent = true;  // enable Tier 8 structural line-indentation carry-over
+    bool use_indent_depth = true;  // enable depth-aware Tier 8 opener delta & JSON dedent guard
+    bool use_byte_entropy = true;  // enable Tier 6 non-whitespace & byte-entropy gating
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
   };
 
@@ -46,6 +48,7 @@ class SpecDrafter {
     ident_.assign(kIdentSize, Top4Entry{});
     uni_cnt_.assign(kUniSize, 0);
     if (tok_ && o_.use_byte) head_b6_.assign(kByteSize, -1);
+    for (int i = 0; i < 32; i++) space_tok_[i] = -1;
     reset_stats();
   }
 
@@ -74,10 +77,19 @@ class SpecDrafter {
     prev_was_opener_ = false;
     prev_was_dedent_ = false;
     line_has_code_ = false;
+    line_started_quote_ = false;
+    line_is_json_key_ = false;
     cur_indent_ = 0;
+    prev_line_indent_ = 0;
+    open_tok_delta_ = -1;
     last_non_ws_ = 0;
     last_indent_tok_ = -1;
     last_open_indent_tok_ = -1;
+    for (int i = 0; i < 32; i++) {
+      space_tok_[i] = -1;
+      opener_stack_[i] = OpenerEntry{};
+    }
+    opener_depth_ = 0;
     for (int i = 0; i < 8; i++) last_tier_of_[i] = 0;
     reset_stats();
   }
@@ -155,7 +167,14 @@ class SpecDrafter {
         if (o_.use_indent) {
           if (at_line_start_ && cur_indent_ == 0) {
             if (is_pure_spaces(pc)) {
-              if (prev_was_opener_) last_open_indent_tok_ = tok;
+              if (pc.size() < 32) space_tok_[pc.size()] = tok;
+              if (prev_was_opener_) {
+                last_open_indent_tok_ = tok;
+                if (o_.use_indent_depth) {
+                  const int delta = (int)pc.size() - prev_line_indent_;
+                  if (delta >= 0 && delta <= 8) open_tok_delta_ = delta;
+                }
+              }
               last_indent_tok_ = tok;
             } else if (pc[0] != '\n' && pc[0] != ' ') {
               last_indent_tok_ = -1;
@@ -168,16 +187,52 @@ class SpecDrafter {
           }
           for (char c : pc) {
             if (c == '\n') {
-              prev_was_opener_ = (last_non_ws_ == ':' || last_non_ws_ == '{' ||
-                                  last_non_ws_ == '[' || last_non_ws_ == '(');
+              prev_line_indent_ = cur_indent_;
+              const bool is_opener = (last_non_ws_ == ':' || last_non_ws_ == '{' ||
+                                      last_non_ws_ == '[' || last_non_ws_ == '(');
+              prev_was_opener_ = o_.use_indent_depth ? (line_has_code_ && is_opener) : is_opener;
+              if (o_.use_indent_depth) {
+                if (prev_was_opener_) {
+                  if (opener_depth_ >= 32) {
+                    opener_depth_ = 0;
+                  }
+                  opener_stack_[opener_depth_++] = OpenerEntry{last_non_ws_, cur_indent_};
+                } else if (line_has_code_ && opener_depth_ > 0) {
+                  const char top = opener_stack_[opener_depth_ - 1].ch;
+                  if ((top == '{' || top == '[') && line_is_json_key_ &&
+                      last_non_ws_ != ',' && last_non_ws_ != ';' &&
+                      last_non_ws_ != '}' && last_non_ws_ != ']') {
+                    prev_was_dedent_ = true;
+                  }
+                }
+              }
               cur_indent_ = 0;
               at_line_start_ = true;
               line_has_code_ = false;
+              line_started_quote_ = false;
+              line_is_json_key_ = false;
             } else if (c == ' ' && at_line_start_) {
               cur_indent_++;
             } else if (c != '\t' && c != '\r') {
+              if (at_line_start_ && o_.use_indent_depth) {
+                while (opener_depth_ > 0 && cur_indent_ <= opener_stack_[opener_depth_ - 1].indent) {
+                  opener_depth_--;
+                }
+                if (c == '"') line_started_quote_ = true;
+              }
               at_line_start_ = false;
-              if (c != ' ') last_non_ws_ = c;
+              if (c != ' ') {
+                if (o_.use_indent_depth) {
+                  if (line_started_quote_ && c == ':') line_is_json_key_ = true;
+                  if (opener_depth_ > 0 &&
+                      ((c == '}' && opener_stack_[opener_depth_ - 1].ch == '{') ||
+                       (c == ']' && opener_stack_[opener_depth_ - 1].ch == '[') ||
+                       (c == ')' && opener_stack_[opener_depth_ - 1].ch == '('))) {
+                    opener_depth_--;
+                  }
+                }
+                last_non_ws_ = c;
+              }
             }
           }
         }
@@ -330,7 +385,7 @@ class SpecDrafter {
       const size_t q0 = B - 6;
       const size_t idx = (size_t)hash6_ci(bytes_.data() + q0) & (kByteSize - 1);
       int cur = head_b6_[idx];
-      int best_bm = -1, best_bL = 0, walked = 0;
+      int best_bm = -1, best_bL = 0, best_non_ws = 0, walked = 0;
       float best_score = 0.f;
       while (cur >= 0 && walked < 14) {
         if ((size_t)cur < q0 && (size_t)cur + 8 < B && eq6_ci(bytes_.data() + cur, bytes_.data() + q0)) {
@@ -344,10 +399,35 @@ class SpecDrafter {
           int exact_tail = 0;
           while (exact_tail < 6 && bytes_[cur + 5 - exact_tail] == bytes_[q0 + 5 - exact_tail]) exact_tail++;
           if (bL >= 12 && exact_tail >= 5) {
-            const float online_mul = (cur >= prompt_byte_end_) ? 2.2f : 1.0f;
-            const float age = (float)(B - (size_t)(cur + 6));
-            const float sc = (float)(bL * bL) * online_mul / (1.0f + 0.00004f * age);
-            if (sc > best_score) { best_score = sc; best_bm = cur + 6; best_bL = bL; }
+            int eff_bL = bL;
+            bool pass_entropy = true;
+            if (o_.use_byte_entropy) {
+              uint8_t freq[256] = {};
+              int non_ws_bL = 0;
+              int distinct_non_ws = 0;
+              int max_freq = 0;
+              const size_t suffix_start = B - (size_t)bL;
+              for (int i = 0; i < bL; i++) {
+                const uint8_t ch = ascii_lo(bytes_[suffix_start + (size_t)i]);
+                const uint8_t f = ++freq[ch];
+                if ((int)f > max_freq) max_freq = (int)f;
+                const bool is_ws = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r');
+                if (!is_ws) {
+                  non_ws_bL++;
+                  if (f == 1) distinct_non_ws++;
+                }
+              }
+              if (non_ws_bL < 8 || max_freq * 10 >= bL * 7 || distinct_non_ws < 3) {
+                pass_entropy = false;
+              }
+              eff_bL = non_ws_bL;
+            }
+            if (pass_entropy) {
+              const float online_mul = (cur >= prompt_byte_end_) ? 2.2f : 1.0f;
+              const float age = (float)(B - (size_t)(cur + 6));
+              const float sc = (float)(eff_bL * eff_bL) * online_mul / (1.0f + 0.00004f * age);
+              if (sc > best_score) { best_score = sc; best_bm = cur + 6; best_bL = bL; best_non_ws = eff_bL; }
+            }
           }
         }
         cur = prev_b6_[cur];
@@ -389,9 +469,10 @@ class SpecDrafter {
         else if (toks_enc.size() >= 2 && toks_enc[0] == cur_tok) start_k = 1;
         if (start_k > 0) {
           const float cal = cal_factor(6);
-          const float b_prior = best_bL >= 20 ? 0.86f : best_bL >= 16 ? 0.78f : 0.66f;
+          const int prior_bL = o_.use_byte_entropy ? best_non_ws : best_bL;
+          const float b_prior = prior_bL >= 20 ? 0.86f : prior_bL >= 16 ? 0.78f : 0.66f;
           float p_step = std::clamp(b_prior * cal, 0.08f, 0.92f);
-          const float decay = best_bL >= 18 ? 0.90f : 0.80f;
+          const float decay = prior_bL >= 18 ? 0.90f : 0.80f;
           const int cap_k = std::min(o_.max_k, 4);
           for (int k = 1; k < cap_k && start_k + (k - 1) < (int)toks_enc.size(); k++) {
             cand[k] = toks_enc[start_k + (k - 1)];
@@ -408,12 +489,37 @@ class SpecDrafter {
     if (o_.use_indent && tok_ && max_len == 1 && at_line_start_ && cur_indent_ == 0 && !prev_was_dedent_) {
       int32_t ind_tok = -1;
       float p_ind = 0.f;
-      if (prev_was_opener_ && last_open_indent_tok_ >= 0) {
-        ind_tok = last_open_indent_tok_;
-        p_ind = 0.72f;
-      } else if (!prev_was_opener_ && last_non_ws_ != '}' && last_indent_tok_ >= 0) {
-        ind_tok = last_indent_tok_;
-        p_ind = 0.70f;
+      if (o_.use_indent_depth) {
+        if (prev_was_opener_) {
+          if (open_tok_delta_ >= 0) {
+            const int raw_target = prev_line_indent_ + open_tok_delta_;
+            if (raw_target >= 2) {
+              const int target_spaces = std::clamp(raw_target, 2, 31);
+              int32_t tok_id = space_tok_[target_spaces];
+              if (tok_id == -1) {
+                std::string sp((size_t)target_spaces, ' ');
+                auto enc = tok_->encode(sp, false, false);
+                tok_id = (enc.size() == 1) ? enc[0] : -2;
+                space_tok_[target_spaces] = tok_id;
+              }
+              if (tok_id >= 0) {
+                ind_tok = tok_id;
+                p_ind = 0.72f;
+              }
+            }
+          }
+        } else if (last_non_ws_ != '}' && last_indent_tok_ >= 0) {
+          ind_tok = last_indent_tok_;
+          p_ind = 0.70f;
+        }
+      } else {
+        if (prev_was_opener_ && last_open_indent_tok_ >= 0) {
+          ind_tok = last_open_indent_tok_;
+          p_ind = 0.72f;
+        } else if (!prev_was_opener_ && last_non_ws_ != '}' && last_indent_tok_ >= 0) {
+          ind_tok = last_indent_tok_;
+          p_ind = 0.70f;
+        }
       }
       if (ind_tok >= 0) {
         cand[1] = ind_tok;
@@ -736,14 +842,25 @@ class SpecDrafter {
   std::vector<Top4Entry> bi_;
   std::vector<Top4Entry> ident_;
   std::vector<uint16_t> uni_cnt_;
+  struct OpenerEntry {
+    char ch = 0;
+    int indent = 0;
+  };
   bool at_line_start_ = false;
   bool prev_was_opener_ = false;
   bool prev_was_dedent_ = false;
   bool line_has_code_ = false;
+  bool line_started_quote_ = false;
+  bool line_is_json_key_ = false;
   int cur_indent_ = 0;
+  int prev_line_indent_ = 0;
+  int open_tok_delta_ = -1;
   char last_non_ws_ = 0;
   int32_t last_indent_tok_ = -1;
   int32_t last_open_indent_tok_ = -1;
+  mutable int32_t space_tok_[32] = {};
+  OpenerEntry opener_stack_[32] = {};
+  int opener_depth_ = 0;
   mutable int last_tier_of_[8] = {};
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;

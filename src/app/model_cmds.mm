@@ -192,6 +192,8 @@ int cmd_bench(int argc, char** argv) {
     ms::ds41::SpecDrafter::Options so; so.max_k = spk;
     so.use_bigram = std::stoi(arg(argc, argv, "--spec-bigram", "1")) != 0;
     so.use_byte = std::stoi(arg(argc, argv, "--spec-byte", "1")) != 0;
+    so.use_indent_depth = ms::env_int("MACSEEK_SPEC_INDENT_DEPTH", 1) != 0;
+    so.use_byte_entropy = ms::env_int("MACSEEK_SPEC_BYTE_ENTROPY", 1) != 0;
     ms::ds41::SpecDrafter drafter(so, tk_obj.get());
     int idx_n = std::min((int)corpus.size(), depth);
     if (idx_n > 0) drafter.observe(corpus.data(), idx_n, false);
@@ -345,6 +347,8 @@ int cmd_gen(int argc, char** argv) {
   std::unique_ptr<ms::ds41::SpecDrafter> drafter;
   if (spec_k >= 2) {
     ms::ds41::SpecDrafter::Options so; so.max_k = spec_k;
+    so.use_indent_depth = ms::env_int("MACSEEK_SPEC_INDENT_DEPTH", 1) != 0;
+    so.use_byte_entropy = ms::env_int("MACSEEK_SPEC_BYTE_ENTROPY", 1) != 0;
     drafter = std::make_unique<ms::ds41::SpecDrafter>(so, tk.get());
     if (!ids.empty()) drafter->observe(ids.data(), (int)ids.size(), false);
     drafter->mark_prompt_end();
