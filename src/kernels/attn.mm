@@ -90,8 +90,8 @@ void make_rope_table(float* dst, int max_pos, bool yarn) {
 void init(State& s, const Options& o) {
   auto& d = Device::get();
   s.opt = o;
-  s.rope_plain = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_plain");
-  s.rope_yarn = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_yarn");
+  s.rope_plain = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_plain", false);
+  s.rope_yarn = d.alloc((size_t)o.max_pos * 64 * 4, "attn.rope_yarn", false);
   make_rope_table((float*)s.rope_plain.cpu(), o.max_pos, false);
   make_rope_table((float*)s.rope_yarn.cpu(), o.max_pos, true);
   for (int L = 0; L < kLayers; L++) s.win[L] = d.alloc((size_t)kWin * kD * 2, "attn.win");
@@ -189,13 +189,43 @@ std::vector<StateSpan> persistent_state(const State& s, int pos) {
   return v;
 }
 
-void reset(State& s) {
-  for (int L = 0; L < kLayers; L++) memset(s.win[L].cpu(), 0, s.win[L].size);
+size_t reset_tail(State& s, int pos) {
+  size_t zeroed = 0;
+  const int p = std::max(0, pos);
+  const int srcs[4] = {2, 8, 14, 20};
   for (int i = 0; i < 4; i++) {
-    memset(s.ckv[i].cpu(), 0, s.ckv[i].size);
-    memset(s.ikey[i].cpu(), 0, s.ikey[i].size);
-    memset(s.cst[i].cpu(), 0, s.cst[i].size);
+    const int r = ratio_of(srcs[i]);
+    const size_t total_rows = (size_t)s.cap[i] + kRowPad;
+    const size_t row = std::min<size_t>((size_t)p / r, (size_t)s.cap[i]);
+    const size_t pad_rows = std::min<size_t>((size_t)kRowPad, total_rows - row);
+    const size_t ckv_bytes = pad_rows * kD * 2;
+    const size_t ikey_bytes = pad_rows * kID * 2;
+    memset((char*)s.ckv[i].cpu() + row * kD * 2, 0, ckv_bytes);
+    memset((char*)s.ikey[i].cpu() + row * kID * 2, 0, ikey_bytes);
+    zeroed += ckv_bytes + ikey_bytes;
   }
+  return zeroed;
+}
+
+size_t reset_from(State& s, int pos) {
+  size_t zeroed = 0;
+  const int p = std::max(0, pos);
+  if (p == 0) {
+    for (int L = 0; L < kLayers; L++) {
+      memset(s.win[L].cpu(), 0, s.win[L].size);
+      zeroed += s.win[L].size;
+    }
+    for (int i = 0; i < 4; i++) {
+      memset(s.cst[i].cpu(), 0, s.cst[i].size);
+      zeroed += s.cst[i].size;
+    }
+  }
+  zeroed += reset_tail(s, p);
+  return zeroed;
+}
+
+void reset(State& s) {
+  (void)reset_from(s, 0);
 }
 
 static const Buffer& tab_of(const State& s, int L) { return ratio_of(L) ? s.rope_yarn : s.rope_plain; }

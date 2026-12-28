@@ -1,11 +1,14 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#include "core/env.hpp"
 #include "core/metal.hpp"
+#include "core/startup.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <map>
 
@@ -34,6 +37,7 @@ struct Device::Impl {
   std::string archive_path;
   bool archive_dirty = false;
   std::mutex mu;
+  std::shared_mutex archive_mu;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::vector<id<MTLBuffer>> owned;
 };
@@ -51,31 +55,49 @@ Device::Device() : p(new Impl) {
     p->res_set = [p->dev newResidencySetWithDescriptor:rd error:&rerr];
     if (p->res_set) [p->q addResidencySet:p->res_set];
   }
-  const char* path = getenv("MACSEEK_METALLIB");
+  const char* env_path = getenv("MACSEEK_METALLIB");
+  std::string default_metallib;
+  std::string default_source;
 #ifdef MACSEEK_METALLIB
-  if (!path) path = MACSEEK_METALLIB;
+  default_metallib = MACSEEK_METALLIB;
 #endif
+#ifdef MACSEEK_METAL_SOURCE
+  default_source = MACSEEK_METAL_SOURCE;
+#endif
+  const bool use_precompiled = env_int("MACSEEK_PRECOMPILED_METALLIB", 1) != 0;
+  const MetallibResolution mres = resolve_metallib_path(env_path, default_metallib, default_source, use_precompiled);
   NSError* err = nil;
   uint64_t sig = 1469598103934665603ull;
-  if (path) {
-    NSString* ps = [NSString stringWithUTF8String:path];
-    if ([ps hasSuffix:@".metallib"]) {
+  auto load_source = [&](const std::string& src_path) {
+    NSString* ps = [NSString stringWithUTF8String:src_path.c_str()];
+    NSString* src = [NSString stringWithContentsOfFile:ps encoding:NSUTF8StringEncoding error:&err];
+    if (src) {
+      NSData* d = [src dataUsingEncoding:NSUTF8StringEncoding];
+      sig = fnv1a_64(d.bytes, d.length, 1469598103934665603ull);
+      MTLCompileOptions* o = [MTLCompileOptions new];
+      o.languageVersion = MTLLanguageVersion4_0;
+      o.mathMode = MTLMathModeFast;
+      p->lib = [p->dev newLibraryWithSource:src options:o error:&err];
+    }
+  };
+  if (!mres.path.empty()) {
+    if (mres.is_binary) {
+      NSString* ps = [NSString stringWithUTF8String:mres.path.c_str()];
       NSData* raw = [NSData dataWithContentsOfFile:ps];
       if (raw) sig = fnv1a_64(raw.bytes, raw.length, sig);
       p->lib = [p->dev newLibraryWithURL:[NSURL fileURLWithPath:ps] error:&err];
-    } else {  // bundled source from metalc: compile once at startup (Metal 4, fast math)
-      NSString* src = [NSString stringWithContentsOfFile:ps encoding:NSUTF8StringEncoding error:&err];
-      if (src) {
-        NSData* d = [src dataUsingEncoding:NSUTF8StringEncoding];
-        sig = fnv1a_64(d.bytes, d.length, sig);
-        MTLCompileOptions* o = [MTLCompileOptions new];
-        o.languageVersion = MTLLanguageVersion4_0;
-        o.mathMode = MTLMathModeFast;
-        p->lib = [p->dev newLibraryWithSource:src options:o error:&err];
+      if (!p->lib && !mres.fallback_source.empty()) {
+        fprintf(stderr, "macseek: warning: precompiled metallib failed (%s): %s; falling back to %s\n",
+                mres.path.c_str(), err ? err.localizedDescription.UTF8String : "", mres.fallback_source.c_str());
+        err = nil;
+        load_source(mres.fallback_source);
       }
+    } else {  // bundled source from metalc: compile once at startup (Metal 4, fast math)
+      load_source(mres.path);
     }
   }
-  if (!p->lib) fprintf(stderr, "macseek: warning: metallib not loaded (%s): %s\n", path ? path : "(none)",
+  if (!p->lib) fprintf(stderr, "macseek: warning: metallib not loaded (%s): %s\n",
+                       !mres.path.empty() ? mres.path.c_str() : "(none)",
                        err ? err.localizedDescription.UTF8String : "");
 
   // Persistent MTLBinaryArchive for compiled pipelines (MACSEEK_SHADER_CACHE=0 disables)
@@ -112,7 +134,7 @@ Device::Device() : p(new Impl) {
 }
 
 void Device::flush_shader_cache() {
-  std::lock_guard<std::mutex> g(p->mu);
+  std::unique_lock<std::shared_mutex> ag(p->archive_mu);
   if (!p->archive || !p->archive_dirty || p->archive_path.empty()) return;
   std::string tmp = p->archive_path + ".tmp." + std::to_string((long)getpid());
   NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
@@ -171,39 +193,68 @@ void* Device::pipeline(const std::string& fn) { return pipeline(fn, {}); }
 void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, int>>& consts) {
   std::string key = fn;
   for (auto& c : consts) key += "|" + std::to_string(c.first) + "=" + std::to_string(c.second);
-  std::lock_guard<std::mutex> g(p->mu);
-  auto it = p->psos.find(key);
-  if (it != p->psos.end()) return (__bridge void*)it->second;
-  NSError* err = nil;
-  id<MTLFunction> f;
-  if (consts.empty()) {
-    f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
-  } else {
-    MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
-    for (auto& c : consts) { int v = c.second; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:c.first]; }
-    f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()] constantValues:cv error:&err];
+  {
+    std::lock_guard<std::mutex> g(p->mu);
+    auto it = p->psos.find(key);
+    if (it != p->psos.end()) return (__bridge void*)it->second;
   }
-  if (!f) { fprintf(stderr, "macseek: kernel '%s' not found in metallib %s\n", fn.c_str(), err ? err.localizedDescription.UTF8String : ""); abort(); }
+  // Compile outside p->mu so parallel warmup_verify workers can resolve pipelines concurrently.
   id<MTLComputePipelineState> pso = nil;
-  if (p->archive) {
-    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-    desc.computeFunction = f;
-    desc.binaryArchives = @[p->archive];
-    // Try archive hit first via FailOnBinaryArchiveMiss; if miss, compile and add to archive
-    pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-    if (!pso) {
-      pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-      if (pso) {
-        NSError* aerr = nil;
-        if ([p->archive addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) p->archive_dirty = true;
-      }
+  MTLComputePipelineDescriptor* desc = nil;
+  bool archive_miss = false;
+  @autoreleasepool {
+    NSError* err = nil;
+    id<MTLFunction> f;
+    if (consts.empty()) {
+      f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
+    } else {
+      MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+      for (auto& c : consts) { int v = c.second; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:c.first]; }
+      f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()] constantValues:cv error:&err];
     }
-  } else {
-    pso = [p->dev newComputePipelineStateWithFunction:f error:&err];
+    if (!f) { fprintf(stderr, "macseek: kernel '%s' not found in metallib %s\n", fn.c_str(), err ? err.localizedDescription.UTF8String : ""); abort(); }
+    if (p->archive) {
+      desc = [MTLComputePipelineDescriptor new];
+      desc.computeFunction = f;
+      desc.binaryArchives = @[p->archive];
+      // Hold shared lock while reading p->archive so concurrent lookups stay parallel
+      // without racing against addComputePipelineFunctionsWithDescriptor: or serializeToURL:.
+      {
+        std::shared_lock<std::shared_mutex> ag(p->archive_mu);
+        pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+      }
+      if (!pso) {
+        archive_miss = true;
+        // Detach archive before cold compile so p->archive is never touched outside archive_mu.
+        desc.binaryArchives = nil;
+        pso = [p->dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+      }
+    } else {
+      pso = [p->dev newComputePipelineStateWithFunction:f error:&err];
+    }
+    if (!pso) { fprintf(stderr, "macseek: pipeline '%s' failed: %s\n", fn.c_str(), err ? err.localizedDescription.UTF8String : ""); abort(); }
   }
-  if (!pso) { fprintf(stderr, "macseek: pipeline '%s' failed: %s\n", fn.c_str(), err ? err.localizedDescription.UTF8String : ""); abort(); }
-  p->psos[key] = pso;
-  return (__bridge void*)pso;
+  bool inserted = false;
+  id<MTLComputePipelineState> result = nil;
+  {
+    std::lock_guard<std::mutex> g(p->mu);
+    auto it = p->psos.find(key);
+    if (it != p->psos.end()) {
+      result = it->second;
+    } else {
+      p->psos[key] = pso;
+      result = pso;
+      inserted = true;
+    }
+  }
+  if (inserted && archive_miss && p->archive && desc) {
+    std::unique_lock<std::shared_mutex> ag(p->archive_mu);
+    @autoreleasepool {
+      NSError* aerr = nil;
+      if ([p->archive addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) p->archive_dirty = true;
+    }
+  }
+  return (__bridge void*)result;
 }
 
 void* Device::device() { return (__bridge void*)p->dev; }

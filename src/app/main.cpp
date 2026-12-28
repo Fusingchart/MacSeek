@@ -6,13 +6,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "core/cli.hpp"
+#include "core/env.hpp"
 #include "core/timer.hpp"
 #include "server/http.hpp"
 #include "tok/chat.hpp"
@@ -49,7 +52,8 @@ std::unique_ptr<tok::Tokenizer> load_tok(const cli::ParsedArgs& a) {
     fprintf(stderr, "error: %s\n", err.c_str());
     exit(1);
   }
-  if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
+  if (env_bool("MACSEEK_VERBOSE", false))
+    fprintf(stderr, "tokenizer loaded in %.1f ms (%d tokens)\n", t.ms(), tk->n_vocab());
   return tk;
 }
 
@@ -205,9 +209,16 @@ int cmd_chat_format(const cli::ParsedArgs& a) {
   return 0;
 }
 
-server::Server* g_server = nullptr;
-void on_signal(int) {
-  if (g_server) g_server->stop();
+volatile sig_atomic_t g_stop_signal = 0;
+int g_sig_wake_fd = -1;
+void on_signal(int sig) {
+  g_stop_signal = sig ? sig : 1;
+  int fd = g_sig_wake_fd;
+  if (fd >= 0) {
+    char b = 1;
+    ssize_t ignored = ::write(fd, &b, 1);
+    (void)ignored;
+  }
 }
 
 int cmd_serve(const cli::ParsedArgs& a) {
@@ -215,7 +226,7 @@ int cmd_serve(const cli::ParsedArgs& a) {
   auto tk = load_tok(a);
   std::unique_ptr<server::Backend> backend;
   if (a.flag("--echo")) {
-    backend = std::make_unique<server::EchoBackend>(*tk);
+    backend = std::make_unique<server::EchoBackend>(*tk, a.get("--model-id", "macseek-echo"));
   } else {
     backend = ms::make_model_backend(*tk, a.get("--model-id", "deepseek-v4.1-flash"));
   }
@@ -223,6 +234,16 @@ int cmd_serve(const cli::ParsedArgs& a) {
   cfg.host = a.get("--host", "127.0.0.1");
   cfg.port = atoi(a.get("--port", "8080").c_str());
   if (a.has("--max-tokens")) cfg.default_max_tokens = atoi(a.get("--max-tokens").c_str());
+  if (a.has("--api-key")) {
+    cfg.api_key = a.get("--api-key");
+  } else if (const char* env_key = getenv("MACSEEK_API_KEY")) {
+    cfg.api_key = env_key;
+  }
+  if (a.has("--cors-origin")) {
+    for (const std::string& raw : a.get_all("--cors-origin")) server::append_cors_origins(cfg.cors_origins, raw);
+  } else if (const char* env_cors = getenv("MACSEEK_CORS_ORIGINS")) {
+    server::append_cors_origins(cfg.cors_origins, env_cors);
+  }
   {
     std::string src = __FILE__;   // <repo>/src/app/main.cpp -> <repo>/web/index.html
     std::string root = src.substr(0, src.rfind("/src/app/"));
@@ -231,13 +252,31 @@ int cmd_serve(const cli::ParsedArgs& a) {
   server::Server srv(*tk, *backend, cfg);
   std::string err;
   if (!srv.start(&err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
-  fprintf(stderr, "macseek: serving %s on http://%s:%d/v1\n", backend->model_id().c_str(), cfg.host.c_str(),
-          srv.port());
-  g_server = &srv;
-  signal(SIGINT, on_signal);
-  signal(SIGTERM, on_signal);
-  srv.wait();
-  g_server = nullptr;
+  fprintf(stderr, "macseek: serving %s on http://%s:%d/v1%s\n", backend->model_id().c_str(), srv.host().c_str(),
+          srv.port(), cfg.api_key.empty() ? "" : " (auth enabled)");
+  int sig_pipe[2] = {-1, -1};
+  if (::pipe(sig_pipe) == 0) {
+    fcntl(sig_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(sig_pipe[1], F_SETFL, O_NONBLOCK);
+    fcntl(sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(sig_pipe[1], F_SETFD, FD_CLOEXEC);
+  }
+  g_stop_signal = 0;
+  g_sig_wake_fd = sig_pipe[1];
+  struct sigaction sa{};
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  struct sigaction old_int{}, old_term{};
+  sigaction(SIGINT, &sa, &old_int);
+  sigaction(SIGTERM, &sa, &old_term);
+  srv.wait(&g_stop_signal, sig_pipe[0]);
+  srv.stop();
+  sigaction(SIGINT, &old_int, nullptr);
+  sigaction(SIGTERM, &old_term, nullptr);
+  g_sig_wake_fd = -1;
+  if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
+  if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
   return 0;
 }
 

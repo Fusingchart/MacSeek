@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "model/telemetry.hpp"
 #include "sample/sampling.hpp"
+#include "store/engram.hpp"
 #include "store/experts.hpp"
+#include "store/memguard.hpp"
+#include "store/weights.hpp"
 #include "tok/json.hpp"
 
 namespace ms {
@@ -29,6 +32,7 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
   assistant_id_ = tok_.find_token("<｜Assistant｜>");
   for (int32_t i = 0; i < tok_.n_vocab(); i++)
     if (tok_.is_eog(i)) eog_.push_back(i);
+  sampler_ = sample::CpuSampler(m_->config().vocab, eog_);
   m_->set_progress([this](int done, int total) {
     std::lock_guard<std::mutex> g(smu_);
     pf_done_ = done; pf_total_ = total;
@@ -40,7 +44,47 @@ server::GenStats ModelBackend::last_stats() const {
   return last_;
 }
 
+server::GenError ModelBackend::last_error() const {
+  std::lock_guard<std::mutex> g(smu_);
+  return last_err_;
+}
+
 std::string ModelBackend::status_json() const {
+  LayerStats cs;
+  uint64_t arena_bytes = 0;
+  int arena_slots = 0, arena_pinned = 0;
+  bool arena_resident = false;
+  bool has_engram = false;
+  EngramStats est{};
+  bool has_mem = false;
+  MemStatus mem_cur{};
+  MemStatus mem_base{};
+  bool mem_press = false;
+  if (m_) {
+    const ExpertCache& ec = m_->experts();
+    cs = ec.total_stats();
+    arena_bytes = ec.arena_bytes();
+    arena_slots = ec.n_slots();
+    arena_pinned = ec.n_pinned();
+    arena_resident = ec.arena_resident();
+    if (const EngramFetcher* ef = m_->engram()) {
+      est = ef->stats();
+      has_engram = true;
+    }
+    {
+      std::lock_guard<std::mutex> mg(mem_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!mem_cached_valid_ || (now - mem_cached_at_) >= std::chrono::seconds(1)) {
+        mem_cached_ = mem_status();
+        mem_cached_at_ = now;
+        mem_cached_valid_ = true;
+      }
+      mem_cur = mem_cached_;
+    }
+    mem_base = m_->mem_base();
+    mem_press = m_->mem_pressure();
+    has_mem = true;
+  }
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
   r.set("model", json::Value(id_));
@@ -59,7 +103,65 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
+  json::Value c = json::Value::object();
+  c.set("hits", json::Value((long long)cs.hits));
+  c.set("misses", json::Value((long long)cs.misses));
+  c.set("hit_rate", json::Value(cs.hit_rate()));
+  c.set("inflight_hits", json::Value((long long)cs.inflight_hits));
+  c.set("evictions", json::Value((long long)cs.evictions));
+  c.set("prefetch_issued", json::Value((long long)cs.prefetch_issued));
+  c.set("prefetch_used", json::Value((long long)cs.prefetch_used));
+  r.set("cache", std::move(c));
+  json::Value a = json::Value::object();
+  a.set("bytes", json::Value((long long)arena_bytes));
+  a.set("slots", json::Value((long long)arena_slots));
+  a.set("pinned", json::Value((long long)arena_pinned));
+  a.set("resident", json::Value(arena_resident));
+  r.set("arena", std::move(a));
+  json::Value io = json::Value::object();
+  io.set("bytes_read", json::Value((long long)cs.bytes_read));
+  io.set("stream_bytes", json::Value((long long)cs.stream_bytes));
+  io.set("stall_ms", json::Value(cs.stall_ms));
+  r.set("io", std::move(io));
+  json::Value sp = json::Value::object();
+  sp.set("enabled", json::Value(spec_k_ >= 2 && (bool)drafter_));
+  sp.set("active", json::Value(spec_active_));
+  sp.set("k", json::Value((long long)spec_k_));
+  sp.set("steps", json::Value((long long)spec_steps_));
+  sp.set("drafts_accepted", json::Value((long long)drafts_acc_));
+  sp.set("drafts_proposed", json::Value((long long)drafts_prop_));
+  r.set("spec", std::move(sp));
+  if (has_engram) r.set("engram", ds41::build_engram_stats_json(est));
+  if (has_mem) r.set("memory", ds41::build_memory_stats_json(mem_cur, mem_base, mem_press));
   return r.dump();
+}
+
+json::Value ModelBackend::props_extra() const {
+  if (!m_) return json::Value();
+  ds41::EngramPropsInfo einfo;
+  const ds41::EngramPropsInfo* einfo_ptr = nullptr;
+  if (const EngramFetcher* ef = m_->engram()) {
+    einfo.external = m_->engram_external();
+    einfo.filename = m_->engram_filename();
+    einfo.type = type_name(ef->type());
+    einfo.cache_bytes = ef->options().cache_bytes;
+    einfo.mode = engram_mode_name(ef->options().mode);
+    einfo.threads = ef->options().threads;
+    einfo.nocache = ef->options().nocache;
+    einfo.row_bytes = ef->row_bytes();
+    einfo.n_rows = ef->n_rows();
+    einfo_ptr = &einfo;
+  }
+  ds41::DenseWeightsInfo dinfo;
+  const ds41::DenseWeightsInfo* dinfo_ptr = nullptr;
+  if (const Weights* w = m_->weights()) {
+    dinfo.bytes = w->bytes();
+    dinfo.arena_bytes = w->arena_bytes();
+    dinfo.locked = w->locked();
+    dinfo.token_embd_resident = w->has_token_embd();
+    dinfo_ptr = &dinfo;
+  }
+  return ds41::build_props_telemetry(m_->quant_profile(), einfo_ptr, dinfo_ptr);
 }
 
 server::BackendCapabilities ModelBackend::capabilities() const {
@@ -91,42 +193,47 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                            out_atts, err, http_status);
 }
 
-int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const std::vector<int32_t>& gen) {
-  const int V = (int)lg.size();
-  for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
-  if (p.ignore_eos) for (int32_t e : eog_) lg[e] = -INFINITY;
-  // repetition penalty (llama.cpp): over the last repeat_last_n tokens of the sequence (prompt + generated)
-  if (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) {
-    const size_t n = p.repeat_last_n < 0 ? hist_.size() : std::min(hist_.size(), (size_t)p.repeat_last_n);
-    std::vector<int32_t> seen(hist_.end() - n, hist_.end());
-    std::sort(seen.begin(), seen.end());
-    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-    for (int32_t id : seen)
-      if (id >= 0 && id < V) lg[id] = lg[id] > 0 ? lg[id] / (float)p.repetition_penalty : lg[id] * (float)p.repetition_penalty;
-  }
-  // presence / frequency penalties (OpenAI): over the tokens generated in this request
-  if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
-    std::unordered_map<int32_t, int> cnt;
-    for (int32_t id : gen) cnt[id]++;
-    for (auto& [id, c] : cnt)
-      if (id >= 0 && id < V) lg[id] -= (float)(p.frequency_penalty * c + p.presence_penalty);
-  }
-  return sample::sample_logits_cpu(lg.data(), V, p, rng_, cand_, probs_);
-}
-
 Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParams& p,
                               const std::function<bool(int32_t)>& emit) {
   {
     std::lock_guard<std::mutex> g(smu_);
     requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; gen_n_ = 0; gen_ms_ = 0;
+    spec_active_ = false; spec_steps_ = 0; drafts_acc_ = 0; drafts_prop_ = 0;
     last_ = server::GenStats{};
     last_.prompt_n = (int)prompt.size();
+    last_err_ = server::GenError{};
   }
-  auto set_phase = [&](const char* ph) { std::lock_guard<std::mutex> g(smu_); phase_ = ph; };
-  if (prompt.empty()) { set_phase("idle"); return Finish::Error; }
+  auto set_error = [&](int status, const char* type, std::string msg, std::string code = "") {
+    std::lock_guard<std::mutex> g(smu_);
+    phase_ = "idle";
+    last_err_.http_status = status;
+    last_err_.type = type;
+    last_err_.code = std::move(code);
+    last_err_.message = std::move(msg);
+  };
+  auto set_error_if_empty = [&](int status, const char* type, std::string msg, std::string code = "") {
+    std::lock_guard<std::mutex> g(smu_);
+    phase_ = "idle";
+    if (last_err_.message.empty()) {
+      last_err_.http_status = status;
+      last_err_.type = type;
+      last_err_.code = std::move(code);
+      last_err_.message = std::move(msg);
+    }
+  };
+  if (prompt.empty()) {
+    set_error(400, "invalid_request_error", "prompt must not be empty");
+    return Finish::Error;
+  }
   if ((int)prompt.size() >= max_ctx_) {
-    fprintf(stderr, "serve: prompt of %zu tokens exceeds the context (%d)\n", prompt.size(), max_ctx_);
-    set_phase("idle");
+    std::string msg = "prompt of " + std::to_string(prompt.size()) +
+                      " tokens exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
+    fprintf(stderr, "serve: %s\n", msg.c_str());
+    set_error(400, "invalid_request_error", std::move(msg), "context_length_exceeded");
+    return Finish::Error;
+  }
+  if (p.max_tokens <= 0) {
+    set_error(400, "invalid_request_error", "max_tokens must be >= 1");
     return Finish::Error;
   }
   if (p.has_seed) rng_.seed(p.seed);
@@ -157,30 +264,34 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::string vl_err;
     if (!server::slice_image_attachments(p.images, seg_off, seg_len, m_->config().dim, sp, &vl_err)) {
       fprintf(stderr, "serve: %s\n", vl_err.c_str());
+      set_error(500, "server_error", vl_err.empty() ? "failed to slice image attachments" : vl_err);
       return false;
     }
     return true;
   };
 
-  // reuse the longest cached prefix: the live state (previous prompt + reply) or the snapshot taken right after the
-  // previous prompt's prefill (chat templates drop earlier reasoning, so the live state often diverges)
+  // reuse the longest cached prefix: the live state (previous prompt + reply) or the rollback checkpoint taken at the
+  // previous prompt's cut point (chat templates drop earlier reasoning, so the live state often diverges)
   size_t live = (is_prefix(hist_, prompt) && hist_.size() < prompt.size() && prefix_imgs_match(hist_.size(), hist_imgs_))
                     ? hist_.size()
                     : 0;
-  size_t sn = (snap_ && is_prefix(snap_toks_, prompt) && snap_toks_.size() < prompt.size() &&
-               prefix_imgs_match(snap_toks_.size(), snap_imgs_))
-                  ? snap_toks_.size()
+  size_t ck = (ckpt_ && is_prefix(ckpt_toks_, prompt) && ckpt_toks_.size() < prompt.size() &&
+               prefix_imgs_match(ckpt_toks_.size(), ckpt_imgs_))
+                  ? ckpt_toks_.size()
                   : 0;
   size_t cached = 0;
-  if (live > 0 && live >= sn) {
+  if (live > 0 && live >= ck) {
     cached = live;
-  } else if (sn > 0 && m_->restore(*snap_)) {
-    hist_ = snap_toks_;
+  } else if (ck > 0 && m_->rollback(*ckpt_)) {
+    hist_ = ckpt_toks_;
     context_used_.store(hist_.size(), std::memory_order_relaxed);
-    hist_imgs_ = snap_imgs_;
-    cached = sn;
+    hist_imgs_ = ckpt_imgs_;
+    cached = ck;
   } else {
     m_->reset();
+    ckpt_.reset();
+    ckpt_toks_.clear();
+    ckpt_imgs_.clear();
     hist_.clear();
     context_used_.store(0, std::memory_order_relaxed);
     hist_imgs_.clear();
@@ -197,7 +308,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     int32_t tok = -1;
     if (sample::try_sample_from_topk(tk, V, p, rng_, &tok)) return tok;
     const float* last_lg = m_->last_logits();
-    if (last_lg) return sample::sample_logits_cpu(last_lg, V, p, rng_, cand_, probs_);
+    if (last_lg) return sampler_.sample_logits(last_lg, V, p, rng_);
     return (int32_t)tk.ids[0];
   };
 
@@ -236,24 +347,31 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     for (size_t i = prompt.size(); i-- > 0;) if (prompt[i] == assistant_id_) { cut = i + 1; break; }
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
-    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
+    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) return Finish::Error;
     if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
                     vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
-      set_phase("idle");
+      set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
-    snap_ = m_->snapshot();
-    snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
-    snap_imgs_ = to_img_meta(cut);
-    if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) { set_phase("idle"); return Finish::Error; }
+    ckpt_ = m_->checkpoint();
+    ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
+    ckpt_imgs_ = to_img_meta(cut);
+    if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) {
+      set_error_if_empty(500, "server_error", "prefill failed");
+      return Finish::Error;
+    }
   } else {
-    if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) { set_phase("idle"); return Finish::Error; }
-    if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; snap_imgs_ = to_img_meta(prompt.size()); }
+    if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) {
+      set_error_if_empty(500, "server_error", "prefill failed");
+      return Finish::Error;
+    }
+    if (cut == 0) { ckpt_ = m_->checkpoint(); ckpt_toks_ = prompt; ckpt_imgs_ = to_img_meta(prompt.size()); }
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
   context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
+  if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
     std::lock_guard<std::mutex> g(smu_);
     last_.cached_n = (int)cached;
@@ -262,20 +380,26 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   fprintf(stderr, "serve: prompt %zu tokens (%zu cached) prefill %.0f ms\n", prompt.size(), cached, pf_ms);
   std::vector<int32_t> gen;
-  Timer td;
   Finish fin = Finish::Length;
   int32_t next_gpu_tok = first_tok;
   const bool use_spec = gpu_greedy && spec_k_ >= 2 && (bool)drafter_;
   if (use_spec) {
-    drafter_->reset();
-    if (!prompt.empty()) drafter_->observe(prompt.data(), (int)prompt.size(), false);
-    drafter_->mark_prompt_end();
+    const size_t ckpt_pos = (cut > 0 && cut <= prompt.size()) ? cut : prompt.size();
+    drafter_->sync_prompt(prompt.data(), prompt.size(), ckpt_pos);
+  } else if (drafter_) {
+    drafter_->clear_checkpoint();
   }
+  {
+    std::lock_guard<std::mutex> g(smu_);
+    spec_active_ = use_spec;
+  }
+  Timer td;
   float last_m = -1.f;
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
-  while (p.max_tokens < 0 || (int)gen.size() < p.max_tokens) {
-    int32_t t = need_cpu_logits ? sample(lg, p, gen) : next_gpu_tok;
+  const int max_tokens = std::max(0, p.max_tokens);
+  while ((int)gen.size() < max_tokens) {
+    int32_t t = need_cpu_logits ? sampler_.sample(lg, p, rng_) : next_gpu_tok;
     gen.push_back(t);
     const bool eog = tok_.is_eog(t);
     {
@@ -286,11 +410,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (!emit(t)) { fin = Finish::Cancelled; break; }
     if (eog) { fin = Finish::Stop; break; }
     if ((int)hist_.size() + 1 >= max_ctx_) { fin = Finish::Length; break; }
-    if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; break; }
+    if ((int)gen.size() >= max_tokens) { fin = Finish::Length; break; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
+      int32_t evicted_rep_tok = -1;
+      if (p.repeat_last_n > 0 && hist_.size() >= (size_t)p.repeat_last_n) {
+        evicted_rep_tok = hist_[hist_.size() - (size_t)p.repeat_last_n];
+      }
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
+      sampler_.observe_token(t, evicted_rep_tok);
     } else if (use_spec) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];
@@ -298,7 +427,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       int tier = 0;
       int k = drafter_->propose(t, in_buf, tier, pred_p);
       k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
-      if (p.max_tokens >= 0) k = std::min(k, p.max_tokens - (int)gen.size());
+      k = std::min(k, max_tokens - (int)gen.size());
       for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
       Timer tstep;
       if (k <= 1) {
@@ -316,6 +445,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
+        {
+          std::lock_guard<std::mutex> g(smu_);
+          spec_steps_ = spec_steps;
+          drafts_prop_ = drafts_prop;
+          drafts_acc_ = drafts_acc;
+        }
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
         context_used_.store(hist_.size(), std::memory_order_relaxed);
         bool stop_burst = false;
@@ -330,7 +465,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
           }
           if (!emit(atok)) { fin = Finish::Cancelled; stop_burst = true; break; }
           if (aeog) { fin = Finish::Stop; stop_burst = true; break; }
-          if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; stop_burst = true; break; }
+          if ((int)gen.size() >= max_tokens) { fin = Finish::Length; stop_burst = true; break; }
           drafter_->observe_one(atok, true, out_m[j]);
         }
         if (stop_burst) break;
@@ -356,6 +491,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::lock_guard<std::mutex> g(smu_);
     last_.predicted_ms = td.ms();
     phase_ = "idle";
+    spec_active_ = false;
   }
   if (spec_steps > 0)
     fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s | spec %d steps, drafts %ld/%ld = %.1f%%)\n",

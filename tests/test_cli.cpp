@@ -90,16 +90,18 @@ static void test_command_table_completeness() {
   }
   CHECK(cli::find_command("nonexistent") == nullptr);
 
-  // Verify all 45 unique canonical flags are registered across commands + global options.
+  // Verify all 47 unique canonical flags are registered across commands + global options.
   std::set<std::string> canonical_flags;
   for (const auto& g : cli::global_options()) canonical_flags.insert(g.name);
   for (const auto& c : cmds) {
     for (const auto& o : c.options) canonical_flags.insert(o.name);
   }
-  CHECK_EQ(canonical_flags.size(), static_cast<size_t>(45));
+  CHECK_EQ(canonical_flags.size(), static_cast<size_t>(47));
   CHECK(canonical_flags.count("--engram") == 1);
   CHECK(canonical_flags.count("--ui") == 1);
   CHECK(canonical_flags.count("--model-id") == 1);
+  CHECK(canonical_flags.count("--api-key") == 1);
+  CHECK(canonical_flags.count("--cors-origin") == 1);
   CHECK(canonical_flags.count("--spec") == 1);
   CHECK(canonical_flags.count("--mmproj") == 1);
   CHECK(canonical_flags.count("-n") == 1);
@@ -130,6 +132,12 @@ static void test_serve_flag_binding_and_env() {
                                        "9000",
                                        "--max-tokens",
                                        "2048",
+                                       "--api-key",
+                                       "secret-token",
+                                       "--cors-origin",
+                                       "https://a.example",
+                                       "--cors-origin",
+                                       "https://b.example",
                                    });
   CHECK(a.ok);
   CHECK(!a.help);
@@ -143,6 +151,13 @@ static void test_serve_flag_binding_and_env() {
   CHECK_EQ(a.get("--host"), std::string("0.0.0.0"));
   CHECK_EQ(a.get("--port"), std::string("9000"));
   CHECK_EQ(a.get("--max-tokens"), std::string("2048"));
+  CHECK_EQ(a.get("--api-key"), std::string("secret-token"));
+  {
+    auto origins = a.get_all("--cors-origin");
+    CHECK_EQ(origins.size(), static_cast<size_t>(2));
+    CHECK_EQ(origins[0], std::string("https://a.example"));
+    CHECK_EQ(origins[1], std::string("https://b.example"));
+  }
   CHECK(!a.flag("--echo"));
 
   // Verify env forwarding for non-echo serve.

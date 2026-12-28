@@ -27,6 +27,14 @@ std::string ParsedArgs::get(std::string_view name, const std::string& def) const
   return def;
 }
 
+std::vector<std::string> ParsedArgs::get_all(std::string_view name) const {
+  std::vector<std::string> out;
+  for (const auto& [k, v] : kv) {
+    if (k == name) out.push_back(v);
+  }
+  return out;
+}
+
 const std::vector<OptionSpec>& global_options() {
   static const std::vector<OptionSpec> kGlobal = {
       {"--engram", "", true, "GGUF", "", "Path to external standalone Engram GGUF (sets MACSEEK_ENGRAM)"},
@@ -93,6 +101,9 @@ const std::vector<CommandSpec>& commands() {
               {"--max-tokens", "", true, "N", "1024", "Default max_tokens when omitted in requests"},
               {"--ui", "", true, "PATH", "web/index.html", "Path to web chat UI HTML file served at GET /"},
               {"--model-id", "", true, "ID", "deepseek-v4.1-flash", "Model ID reported by /v1/models and responses"},
+              {"--api-key", "", true, "KEY", "", "Require Authorization: Bearer KEY on API routes (or MACSEEK_API_KEY)"},
+              {"--cors-origin", "", true, "ORIGIN", "",
+               "Allow CORS origin (repeatable or comma-separated; or MACSEEK_CORS_ORIGINS)"},
               {"--echo", "", false, "", "", "Run with EchoBackend instead of loading model weights"},
           },
       },

@@ -3,6 +3,7 @@
 #include "model/ds41.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "core/env.hpp"
 #include "core/model_path.hpp"
+#include "core/startup.hpp"
 #include "core/timer.hpp"
 #include "gguf/gguf.hpp"
 #include "kernels/arch.hpp"
@@ -41,7 +43,7 @@ ModelOptions ModelOptions::from_env() {
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
   o.moe_group = (int)env_int("MACSEEK_MOE_GROUP", 64);
-  o.verbose = env_int("MACSEEK_VERBOSE", 1) != 0;
+  o.verbose = env_bool("MACSEEK_VERBOSE", true);
   return o;
 }
 
@@ -73,7 +75,7 @@ struct Model::Impl {
   bool weights_resident = false;
   bool cache_flushed = false;
   MemStatus mem_base;
-  bool mem_pressure = false;
+  std::atomic<bool> mem_pressure{false};
   uint64_t dec_steps = 0;
   // Next-token decode command buffer pre-encoded during the previous token's encode_head GPU tail.
   struct PreEnc {
@@ -375,6 +377,10 @@ Model::~Model() {
   if (p_ && p_->weights_resident && w_) Device::get().remove_resident(w_->buffers());
 }
 
+const MemStatus& Model::mem_base() const { return p_->mem_base; }
+
+bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
+
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
@@ -387,6 +393,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
     engram_g_ = std::make_unique<Gguf>(ext_engram_path);
+    engram_filename_ = engram_g_->basename(0);
   }
   {
     std::string verr;
@@ -395,6 +402,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       abort();
     }
   }
+  quant_profile_ = extract_quant_profile(*g_, cfg_.n_layers, engram_g_.get());
   auto& d = Device::get();
   w_ = std::make_unique<Weights>(*g_);
   p_->weights_resident = d.add_resident(w_->buffers());
@@ -445,24 +453,25 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       if (p_->weights_resident) d.add_resident({all});
     }
   }
+  const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
   {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
     const size_t n_el = 384ull * 5120ull;
     bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    std::vector<const uint32_t*> layer_srcs((size_t)cfg_.n_layers, nullptr);
     for (int l = 0; l < cfg_.n_layers && all_bf16; l++) {
       if (P.L[l].gate_inp.t != QType::F32 || P.L[l].gate_inp.rows != 384 || P.L[l].gate_inp.cols != 5120) {
-        all_bf16 = false; break;
+        all_bf16 = false;
+        break;
       }
-      const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
-      uint32_t lo = 0;
-      for (size_t i = 0; i < n_el; i++) lo |= (src[i] & 0xFFFFu);
-      if (lo != 0) all_bf16 = false;
+      layer_srcs[l] = (const uint32_t*)P.L[l].gate_inp.b.cpu();
     }
     if (all_bf16) {
-      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16");
-  for (int l = 0; l < cfg_.n_layers; l++) {
-        const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
-        uint16_t* dst = (uint16_t*)all.cpu() + (size_t)l * n_el;
-        for (size_t i = 0; i < n_el; i++) dst[i] = (uint16_t)(src[i] >> 16);
+      all_bf16 = router_layers_all_bf16_exact(layer_srcs.data(), cfg_.n_layers, n_el, parallel_router_init);
+    }
+    if (all_bf16) {
+      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16", false);
+      router_f32_to_bf16(layer_srcs.data(), (uint16_t*)all.cpu(), cfg_.n_layers, n_el, parallel_router_init);
+      for (int l = 0; l < cfg_.n_layers; l++) {
         P.L[l].gate_inp_bf16 = all.sub((size_t)l * n_el * 2, n_el * 2);
       }
     }
@@ -472,30 +481,12 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     const int R = 384, C = 5120, nb = C / 32;
     const size_t bb = pred_q4 ? 18 : 34;
     const size_t rb = (size_t)nb * bb;
-    Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w");
+    Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w", false);
     P.pred_w.resize(cfg_.n_layers);
+    std::vector<const float*> layer_srcs((size_t)cfg_.n_layers, nullptr);
+    for (int l = 0; l < cfg_.n_layers; l++) layer_srcs[l] = (const float*)P.L[l].gate_inp.b.cpu();
+    router_quantize_pred(layer_srcs.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4, parallel_router_init);
     for (int l = 0; l < cfg_.n_layers; l++) {
-      const float* src = (const float*)P.L[l].gate_inp.b.cpu();
-      uint8_t* dst = (uint8_t*)all.cpu() + (size_t)l * rb * R;
-      for (int r = 0; r < R; r++)
-        for (int b = 0; b < nb; b++) {
-          const float* x = src + (size_t)r * C + b * 32;
-          float amax = 0; for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
-          uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
-          if (pred_q4) {
-            float dd = amax / 7.f, id = dd > 0 ? 1.f / dd : 0.f;
-            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
-            for (int i = 0; i < 16; i++) {
-              int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
-              int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
-              blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
-            }
-          } else {
-            float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
-            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
-            for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
-          }
-        }
       W w; w.b = all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
       P.pred_w[l] = w;
     }
@@ -607,32 +598,60 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.vl_mask = A(n, "vl_mask");
   P.vl_pos = A(n * 4, "vl_pos");
 
-  // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
+  // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
-  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.0) * 1073741824.0);
-  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 45.5) * 1073741824.0);
+  auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
+  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
+  const uint64_t planned = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));  // lazy prefill scratch + transients
+  const uint64_t headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
+  const uint64_t gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));
+  const uint64_t explicit_cap = gb_to_bytes(env_f("MACSEEK_ARENA_CAP_GB", auto_arena ? 0.0 : 45.5));
+  const uint64_t explicit_gpu_budget = gb_to_bytes(env_f("MACSEEK_GPU_BUDGET_GB", auto_arena ? 0.0 : 60.0));
   const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
-  const bool explicit_arena = (o.arena_gb > 0) || (env_arena_gb > 0.0);
-  // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
+  const uint64_t explicit_arena = o.arena_gb > 0.0 ? gb_to_bytes(o.arena_gb) : gb_to_bytes(env_arena_gb);
+  const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
+  const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
+
+  ArenaBudgetRequest breq;
+  breq.recommended_working_set = rec_ws;
+  breq.planned_other = planned;
+  breq.headroom = headroom;
+  breq.gpu_margin = gpu_margin;
+  breq.explicit_cap = explicit_cap;
+  breq.explicit_gpu_budget = explicit_gpu_budget;
+  breq.explicit_arena = explicit_arena;
+  breq.model_working_set = model_ws;
+  breq.auto_arena = auto_arena;
+
+  // memory freed by a process that just exited takes a moment to show up: settle only if host RAM is the bottleneck
   MemStatus ms0 = mem_status();
-  if (!explicit_arena && ms0.available < planned + headroom + cap) {
-    for (int i = 0; i < 40; i++) {
-      usleep(250000);
-      MemStatus m1 = mem_status();
-      bool settled = m1.available < ms0.available + (256ull << 20);
-      ms0 = m1;
-      if (settled && i >= 3) break;
+  breq.mem = ms0;
+  ArenaBudgetResult budget = compute_arena_budget(breq);
+  if (budget.host_clamped) {
+    SettleConfig sc;
+    sc.planned = planned;
+    sc.headroom = headroom;
+    uint64_t settle_cap = auto_arena ? explicit_cap : (explicit_cap > 0 ? explicit_cap : kLegacyArenaCapBytes);
+    if (auto_arena && model_ws > 0) {
+      settle_cap = settle_cap > 0 ? std::min(settle_cap, model_ws) : model_ws;
     }
+    if (settle_cap == 0) {
+      settle_cap = budget.has_gpu_budget ? budget.gpu_allowed : kLegacyArenaCapBytes;
+    }
+    sc.cap = settle_cap;
+    sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
+    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
+    ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
+    breq.mem = ms0;
+    budget = compute_arena_budget(breq);
   }
-  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0)
-                                  : (env_arena_gb > 0.0 ? (uint64_t)(env_arena_gb * 1073741824.0)
-                                                        : recommend_arena_bytes(planned, headroom, cap));
-  // Respect GPU recommended working set (60 GiB budget when iogpu.wired_limit_mb=62259)
-  const uint64_t gpu_budget = (uint64_t)(env_f("MACSEEK_GPU_BUDGET_GB", 60.0) * 1073741824.0);
-  if (!explicit_arena && ms0.self_footprint + planned < gpu_budget) {
-    arena = std::min(arena, gpu_budget - ms0.self_footprint - planned);
+  const uint64_t arena = budget.arena_bytes;
+  if (o.verbose || arena == 0) {
+    fprintf(stderr,
+            "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
+            auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
+            model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
@@ -702,6 +721,7 @@ void Model::reset() {
   attn::reset(p_->ast);
   hasher_->reset();
   pos_ = 0;
+  kv_epoch_++;
 }
 
 int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
@@ -1134,19 +1154,25 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // instead of 2-5x via linear()->encode_matmul's shared mm_scratch + barriers.
       const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
       q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier();
-      q::encode_matmul_h(E, L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa, n);
-      q::encode_matmul_h(E, L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv, n);
+      q::MatmulHItem grp_a[5];
+      int na = 0;
+      grp_a[na++] = {L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa};
+      grp_a[na++] = {L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv};
       if (kvsrc) {
-        q::encode_matmul_h(E, L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv, n);
-        if (L.c_gate) q::encode_matmul_h(E, L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate, n);
+        grp_a[na++] = {L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv};
+        if (L.c_gate) grp_a[na++] = {L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate};
       }
-      if (idxsrc) q::encode_matmul_h(E, L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw, n);
+      if (idxsrc) grp_a[na++] = {L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw};
+      q::encode_matmul_h_batch(E, grp_a, na, n);
       E.barrier();
       arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
       const Buffer qrn16 = P.aout.sub(0, (size_t)n * 1280 * 2);
       q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
-      q::encode_matmul_h(E, L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q, n);
-      if (idxsrc) q::encode_matmul_h(E, L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq, n);
+      q::MatmulHItem grp_b[2];
+      int nb = 0;
+      grp_b[nb++] = {L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q};
+      if (idxsrc) grp_b[nb++] = {L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq};
+      q::encode_matmul_h_batch(E, grp_b, nb, n);
       E.barrier();
     } else {
       linear(E, L.q_a, P.x, P.qa, n);
@@ -1176,10 +1202,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     } else {
       q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
+      q::MatmulHItem grp_c[8];
       for (int g = 0; g < 8; g++)
-        q::encode_matmul_h(E, L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
-                           P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
-                           P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), n, false, 32768);
+        grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
+                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), false, 32768};
+      q::encode_matmul_h_batch(E, grp_c, 8, n);
       E.barrier();
       uint32_t a4[4] = {(uint32_t)n, 8, 1024 / 4, 0};
       e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, oa_use); e->set_bytes(2, a4, sizeof a4);
@@ -1410,7 +1438,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     prof_.encode_ms += tenc.ms();
     e->commit();
     // Layer-0 token-ID prefetcher: overlap layer 0 expert reads with embed + layer 0 attention (~0.75 ms).
-    if (l0_pred_on && !tforce && !P.mem_pressure && (uint32_t)toks[0] < P.l0_tab.size()) {
+    if (l0_pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed) && (uint32_t)toks[0] < P.l0_tab.size()) {
       const auto& ent = P.l0_tab[(uint32_t)toks[0]];
       if (ent.tok == toks[0]) {
         int l0_ids[6];
@@ -1446,7 +1474,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       ExpertLease lease = cache_->ensure(l, rids_cur, 6);
       static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
       if (dbg_path) for (int k = 0; k < 6; k++) dbg_ids.push_back(rids_cur[k]);
-      const bool pf = pred_on && !tforce && !P.mem_pressure;
+      const bool pf = pred_on && !tforce && !P.mem_pressure.load(std::memory_order_relaxed);
       uint64_t* t = (uint64_t*)((char*)P.tbl.cpu() + (size_t)l * tbl_stride);
       for (int k = 0; k < 6; k++) for (int j = 0; j < 3; j++) t[k * 3 + j] = lease.views[k].gpu[j];
       if (dsync != 0 && !lease.ticket) {
@@ -1880,8 +1908,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if ((++P.dec_steps & 63) == 0) {
       MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
-      P.mem_pressure = swap_grew(P.mem_base, cur, 128ull << 20) ||
-                       (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+      P.mem_pressure.store(swap_grew(P.mem_base, cur, 128ull << 20) ||
+                           (cur.compressed > P.mem_base.compressed + (1024ull << 20)),
+                           std::memory_order_relaxed);
     }
     if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
       cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);
@@ -1924,47 +1953,14 @@ void Model::warmup_verify(int max_k) {
   auto& d = Device::get();
   V.ensure_init(cfg_, P.ast);
   // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
-  const int lim = std::min(std::max(max_k, 2), 8);
-  for (int nt : {2, 4, 6, 8}) {
-    if (nt - 2 >= lim) continue;
-    for (const char* qt : {"q6_k", "q5_k", "q8_0", "bf16", "f16", "f32"}) {
-      d.pipeline(std::string("q_mv_b_") + qt + "_r1_n" + std::to_string(nt));
-      if (nt <= 6) d.pipeline(std::string("q_mv_b_") + qt + "_r2_n" + std::to_string(nt));
+  // Derives routed expert quantization types from ExpertLayout and resolves pipelines across worker threads.
+  const auto pipelines = warmup_verify_pipelines(cache_->layout(), max_k);
+  const bool parallel_warmup = env_int("MACSEEK_PARALLEL_WARMUP", 1) != 0;
+  parallel_for_bounded(pipelines.size(), parallel_warmup, 0, [&](size_t idx) {
+    @autoreleasepool {
+      d.pipeline(pipelines[idx]);
     }
-    for (const char* qt : {"q6_k", "q8_0"}) {
-      d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r1_n" + std::to_string(nt));
-      d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r1_n" + std::to_string(nt));
-      if (nt <= 6) {
-        d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r2_n" + std::to_string(nt));
-        d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r2_n" + std::to_string(nt));
-      }
-    }
-    for (const char* qt : {"q4_0", "q8_0"}) {
-      if (nt == 2 || nt == 4) d.pipeline(std::string("q_mvn_") + qt + "_r2_n" + std::to_string(nt));
-    }
-  }
-  if (lim >= 5) {
-    d.pipeline("q_mvn_q4_0_r1_n8");
-    d.pipeline("q_mvn_q8_0_r1_n8");
-  }
-  for (const char* rq : {"iq1_s", "iq2_xxs"}) {
-    d.pipeline(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_u2_") + rq + "_r2");
-    d.pipeline(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
-    d.pipeline(std::string("q_moe_down_t_r_b_") + rq + "_r4");
-  }
-  d.pipeline("arch_router_fused_f32_n");
-  d.pipeline("arch_router_fused_bf16_n");
-  d.pipeline("arch_hc_step_n");
-  d.pipeline("arch_hc_post_pre_n");
-  d.pipeline("attn_idx_score_dec2_n");
-  d.pipeline("attn_idx_score_dec2_list_n");
-  d.pipeline("attn_dec_cand_union_n");
-  d.pipeline("attn_topk_compact");
-  d.pipeline("attn_topk_final");
-  d.pipeline("attn_topk_compact_u");
-  d.pipeline("attn_topk_final_u");
+  });
 }
 
 int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins, const float* draft_reach) {
@@ -2428,7 +2424,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   const double encode_ms = tenc.ms();
   e0.commit();
   static const float pf_reach_min = (float)env_f("MACSEEK_VERIFY_PF_REACH", 0.50);
-  if (l0_pred_on && !P.mem_pressure) {
+  if (l0_pred_on && !P.mem_pressure.load(std::memory_order_relaxed)) {
     int l0_ids[48], l0_cnt = 0;
     uint8_t seen[384] = {};
     for (int t = 0; t < n; t++) {
@@ -2470,7 +2466,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     return resolve_prefetch_policy(v_pf_env, slot_bytes);
   };
   auto prefetch_next_n = [&](int l) {
-    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure.load(std::memory_order_relaxed)) return;
     const PrefetchPolicy pf_pol = v_pf_policy_for(l + 1);
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
@@ -2954,7 +2950,6 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
   };
 
   if (before_mutate) before_mutate();
-  attn::reset(ast);
 
   Fnv1a64 cksum;
   cksum.update(hs_buf, sizeof(hs_buf));
@@ -2975,6 +2970,7 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
     return fail_mid_load();
   }
 
+  attn::reset_tail(ast, loaded_pos);
   hs = loaded_hs;
   pos = loaded_pos;
   return true;
@@ -3018,10 +3014,10 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
   }
 
   if (before_mutate) before_mutate();
-  attn::reset(ast);
   for (size_t i = 0; i < spans.size(); i++) {
     if (spans[i].bytes > 0) memcpy(spans[i].buf.cpu(), st.spans[i].data(), spans[i].bytes);
   }
+  attn::reset_tail(ast, st.pos);
   hs = loaded_hs;
   pos = st.pos;
   return true;
@@ -3036,7 +3032,10 @@ bool Model::load_state(const std::string& path) {
   int new_pos = pos_;
   if (!load_state_file(
           path, cfg_, p_->ast, hs, new_pos,
-          [&]() { p_->pre.clear(); },
+          [&]() {
+            p_->pre.clear();
+            kv_epoch_++;
+          },
           [&]() { reset(); })) {
     return false;
   }
@@ -3052,11 +3051,107 @@ std::shared_ptr<MemState> Model::snapshot() const {
 bool Model::restore(const MemState& st) {
   EngramHasher::State hs = hasher_->state();
   int new_pos = pos_;
-  if (!restore_state(st, p_->ast, hs, new_pos, [&]() { p_->pre.clear(); })) {
+  if (!restore_state(st, p_->ast, hs, new_pos, [&]() {
+        p_->pre.clear();
+        kv_epoch_++;
+      })) {
     return false;
   }
   hasher_->set_state(hs);
   pos_ = new_pos;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> checkpoint_state(const attn::State& ast, const EngramHasher::State& hs, int pos,
+                                                     uint64_t kv_epoch) {
+  if (pos < 0 || pos > ast.opt.max_pos || hs.pos != (int64_t)pos) return nullptr;
+
+  auto ckpt = std::make_shared<RollbackCheckpoint>();
+  ckpt->pos = pos;
+  ckpt->epoch = kv_epoch;
+  ckpt->hasher.assign((const char*)&hs, (const char*)&hs + sizeof hs);
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return nullptr;
+    win_bytes += ast.win[L].size;
+  }
+  ckpt->win.resize(win_bytes);
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0) memcpy(ckpt->win.data() + off, ast.win[L].cpu(), ast.win[L].size);
+    off += ast.win[L].size;
+  }
+
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return nullptr;
+    cst_bytes += ast.cst[i].size;
+  }
+  ckpt->cst.resize(cst_bytes);
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0) memcpy(ckpt->cst.data() + off, ast.cst[i].cpu(), ast.cst[i].size);
+    off += ast.cst[i].size;
+  }
+  return ckpt;
+}
+
+bool rollback_state(RollbackCheckpoint& ckpt, attn::State& ast, EngramHasher::State& hs, int& pos, uint64_t& kv_epoch,
+                    const std::function<void()>& before_mutate) {
+  if (ckpt.epoch != kv_epoch) return false;
+  if (ckpt.pos < 0 || ckpt.pos > ast.opt.max_pos || pos < ckpt.pos) return false;
+  if (ckpt.hasher.size() != sizeof(EngramHasher::State)) return false;
+
+  EngramHasher::State loaded_hs;
+  memcpy(&loaded_hs, ckpt.hasher.data(), sizeof loaded_hs);
+  if (loaded_hs.pos != (int64_t)ckpt.pos) return false;
+
+  size_t win_bytes = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0 && !ast.win[L].cpu()) return false;
+    win_bytes += ast.win[L].size;
+  }
+  size_t cst_bytes = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0 && !ast.cst[i].cpu()) return false;
+    cst_bytes += ast.cst[i].size;
+  }
+  if (ckpt.win.size() != win_bytes || ckpt.cst.size() != cst_bytes) return false;
+
+  if (before_mutate) before_mutate();
+  size_t off = 0;
+  for (int L = 0; L < attn::kLayers; L++) {
+    if (ast.win[L].size > 0) memcpy(ast.win[L].cpu(), ckpt.win.data() + off, ast.win[L].size);
+    off += ast.win[L].size;
+  }
+  off = 0;
+  for (int i = 0; i < 4; i++) {
+    if (ast.cst[i].size > 0) memcpy(ast.cst[i].cpu(), ckpt.cst.data() + off, ast.cst[i].size);
+    off += ast.cst[i].size;
+  }
+  attn::reset_tail(ast, ckpt.pos);
+  hs = loaded_hs;
+  pos = ckpt.pos;
+  kv_epoch++;
+  ckpt.epoch = kv_epoch;
+  return true;
+}
+
+std::shared_ptr<RollbackCheckpoint> Model::checkpoint() const {
+  return checkpoint_state(p_->ast, hasher_->state(), pos_, kv_epoch_);
+}
+
+bool Model::rollback(RollbackCheckpoint& ckpt) {
+  EngramHasher::State hs = hasher_->state();
+  int new_pos = pos_;
+  uint64_t new_epoch = kv_epoch_;
+  if (!rollback_state(ckpt, p_->ast, hs, new_pos, new_epoch, [&]() { p_->pre.clear(); })) {
+    return false;
+  }
+  hasher_->set_state(hs);
+  pos_ = new_pos;
+  kv_epoch_ = new_epoch;
   return true;
 }
 

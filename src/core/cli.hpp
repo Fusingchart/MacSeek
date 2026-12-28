@@ -36,6 +36,7 @@ struct ParsedArgs {
   bool flag(std::string_view name) const;
   bool has(std::string_view name) const;
   std::string get(std::string_view name, const std::string& def = "") const;
+  std::vector<std::string> get_all(std::string_view name) const;
 };
 
 // Global options accepted by every subcommand (e.g. --engram).
