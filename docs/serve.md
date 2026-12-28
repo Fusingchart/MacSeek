@@ -3,6 +3,11 @@
     tools/serve.sh                 # builds if needed, loads the model (~2-3 s warm shader cache), serves http://127.0.0.1:8080
     PORT=9000 HOST=0.0.0.0 tools/serve.sh --max-tokens 2048
 
+- CLI flags (`macseek serve --help`): `-m`/`--model GGUF` (sets `MACSEEK_MODEL` unless `--echo`), `--mmproj GGUF`
+  (vision projector, sets `MACSEEK_MMPROJ`), `--engram GGUF` (external standalone Engram table, sets `MACSEEK_ENGRAM`),
+  `--spec K` (speculative decode max draft K, default 8, sets `MACSEEK_SPEC`), `--host H` (default `127.0.0.1`),
+  `--port P` (default `8080`), `--max-tokens N` (default `1024`), `--ui PATH` (default `web/index.html`),
+  `--model-id ID` (default `deepseek-v4.1-flash`), `--echo` (run with `EchoBackend` without loading weights).
 - Web chat: http://127.0.0.1:8080/ (web/index.html, read per request: edit + reload).
 - OpenAI-compatible: POST /v1/chat/completions (stream or not, tools / tool_calls, reasoning_content),
   POST /v1/completions, GET /v1/models, /health, /props (supported params), /v1/stats (live engine state).
