@@ -8,8 +8,11 @@
 
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <string_view>
 
 #include "model/ds41.hpp"
 #include "model/vision.hpp"
@@ -69,12 +72,63 @@ static std::string lower(std::string s) {
   for (char& c : s) c = (char)tolower((unsigned char)c);
   return s;
 }
-static std::string trim(const std::string& s) {
-  size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t\r");
-  return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+static bool is_tchar(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
 }
 
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err) {
+static bool is_token(std::string_view s) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (!is_tchar(c)) return false;
+  }
+  return true;
+}
+
+static bool has_cr_lf_nul(std::string_view s) {
+  for (char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') return true;
+  }
+  return false;
+}
+
+static std::string_view trim_ows(std::string_view s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) a++;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+  return s.substr(a, b - a);
+}
+
+static bool parse_content_length(std::string_view s, size_t& out) {
+  if (s.empty()) return false;
+  constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+  size_t val = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    size_t d = (size_t)(c - '0');
+    if (val > (kMaxSize - d) / 10) return false;
+    val = val * 10 + d;
+  }
+  out = val;
+  return true;
+}
+
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  int* http_status, size_t max_header_bytes, size_t max_header_count,
+                  size_t max_request_line_bytes) {
+  if (http_status) *http_status = 0;
+  auto fail = [&](int code, const char* msg) {
+    if (http_status) *http_status = code;
+    if (err) *err = msg;
+    return false;
+  };
   auto fill = [&]() {
     char tmp[65536];
     ssize_t k;
@@ -85,43 +139,119 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
   };
   size_t hdr_end;
   while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-    if (buf.size() > (1u << 20)) { if (err) *err = "header too large"; return false; }
-    if (!fill()) { if (err) *err = buf.empty() ? "" : "connection closed in headers"; return false; }
+    if (buf.size() > max_header_bytes && buf.size() - max_header_bytes > 3) {
+      return fail(431, "request header fields too large");
+    }
+    if (!fill()) {
+      if (buf.empty()) return fail(0, "");
+      return fail(400, "connection closed in headers");
+    }
   }
-  std::string head = buf.substr(0, hdr_end);
+  if (hdr_end > max_header_bytes) {
+    return fail(431, "request header fields too large");
+  }
+  std::string_view head(buf.data(), hdr_end);
   size_t le = head.find("\r\n");
-  std::string line = head.substr(0, le);
+  std::string_view line = (le == std::string_view::npos) ? head : head.substr(0, le);
+  if (line.size() > max_request_line_bytes) {
+    return fail(431, "request line too long");
+  }
+  if (has_cr_lf_nul(line)) {
+    return fail(400, "invalid character in request line");
+  }
   rq = HttpRequest();
-  size_t a = line.find(' '), b = line.rfind(' ');
-  if (a == std::string::npos || b == a) { if (err) *err = "bad request line"; return false; }
-  rq.method = line.substr(0, a);
-  std::string target = line.substr(a + 1, b - a - 1);
-  rq.version = line.substr(b + 1);
+  size_t sp1 = line.find(' ');
+  size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : line.find(' ', sp1 + 1);
+  if (sp1 == std::string_view::npos || sp2 == std::string_view::npos ||
+      line.find(' ', sp2 + 1) != std::string_view::npos) {
+    return fail(400, "bad request line");
+  }
+  std::string_view method = line.substr(0, sp1);
+  std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+  std::string_view version = line.substr(sp2 + 1);
+  if (!is_token(method)) {
+    return fail(400, "invalid HTTP method");
+  }
+  if (target.empty()) {
+    return fail(400, "empty request target");
+  }
+  for (unsigned char c : target) {
+    if (c <= 0x20 || c == 0x7f) return fail(400, "invalid request target");
+  }
+  if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+    return fail(400, "unsupported HTTP version");
+  }
+  rq.method.assign(method);
+  rq.version.assign(version);
   size_t qm = target.find('?');
-  rq.path = target.substr(0, qm);
-  if (qm != std::string::npos) rq.query = target.substr(qm + 1);
-  size_t pos = le == std::string::npos ? head.size() : le + 2;
+  rq.path.assign(qm == std::string_view::npos ? target : target.substr(0, qm));
+  if (qm != std::string_view::npos) rq.query.assign(target.substr(qm + 1));
+
+  size_t pos = (le == std::string_view::npos) ? head.size() : le + 2;
+  size_t header_count = 0;
+  int cl_count = 0;
+  int te_count = 0;
+  std::string cl_val;
   while (pos < head.size()) {
     size_t e = head.find("\r\n", pos);
-    if (e == std::string::npos) e = head.size();
-    std::string h = head.substr(pos, e - pos);
+    if (e == std::string_view::npos) e = head.size();
+    std::string_view h = head.substr(pos, e - pos);
+    pos = (e == head.size()) ? head.size() : e + 2;
+    if (++header_count > max_header_count) {
+      return fail(431, "too many request headers");
+    }
+    if (has_cr_lf_nul(h)) {
+      return fail(400, "invalid character in header");
+    }
     size_t c = h.find(':');
-    if (c != std::string::npos) rq.headers[lower(trim(h.substr(0, c)))] = trim(h.substr(c + 1));
-    pos = e + 2;
+    if (c == std::string_view::npos) {
+      return fail(400, "malformed header line");
+    }
+    std::string_view raw_name = h.substr(0, c);
+    if (!is_token(raw_name)) {
+      return fail(400, "invalid header name");
+    }
+    std::string name = lower(std::string(raw_name));
+    std::string val(trim_ows(h.substr(c + 1)));
+    if (name == "content-length") {
+      cl_count++;
+      cl_val = val;
+    } else if (name == "transfer-encoding") {
+      te_count++;
+    }
+    rq.headers[std::move(name)] = std::move(val);
   }
-  if (lower(rq.header("transfer-encoding")).find("chunked") != std::string::npos) {
-    if (err) *err = "chunked request bodies not supported";
-    return false;
+  if (cl_count > 1) {
+    return fail(400, "duplicate Content-Length header");
+  }
+  if (te_count > 1) {
+    return fail(400, "duplicate Transfer-Encoding header");
+  }
+  if (cl_count > 0 && te_count > 0) {
+    return fail(400, "both Content-Length and Transfer-Encoding present");
+  }
+  if (te_count > 0) {
+    return fail(501, "Transfer-Encoding not supported");
   }
   size_t clen = 0;
-  std::string cl = rq.header("content-length");
-  if (!cl.empty()) clen = (size_t)strtoull(cl.c_str(), nullptr, 10);
-  if (clen > max_body) { if (err) *err = "body too large"; return false; }
+  if (cl_count == 1) {
+    if (!parse_content_length(cl_val, clen)) {
+      return fail(400, "invalid Content-Length");
+    }
+    if (clen > max_body) {
+      return fail(413, "body too large");
+    }
+  }
   size_t body_start = hdr_end + 4;
-  while (buf.size() < body_start + clen)
-    if (!fill()) { if (err) *err = "connection closed in body"; return false; }
+  if (clen > std::numeric_limits<size_t>::max() - body_start) {
+    return fail(413, "body too large");
+  }
+  size_t total_len = body_start + clen;
+  while (buf.size() < total_len) {
+    if (!fill()) return fail(400, "connection closed in body");
+  }
   rq.body = buf.substr(body_start, clen);
-  buf.erase(0, body_start + clen);
+  buf.erase(0, total_len);
   return true;
 }
 
@@ -133,7 +263,9 @@ static const char* status_text(int code) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
+    case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
     default: return "Error";
   }
 }
@@ -229,9 +361,9 @@ void Server::stop() {
   if (listen_fd_ >= 0) {
     ::shutdown(listen_fd_, SHUT_RDWR);
     ::close(listen_fd_);
-    listen_fd_ = -1;
   }
   if (accept_thr_.joinable()) accept_thr_.join();
+  listen_fd_ = -1;
   for (int i = 0; i < 500 && active_.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
@@ -264,8 +396,10 @@ void Server::serve_conn(int fd) {
   while (!stopping_) {
     HttpRequest rq;
     std::string err;
-    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err)) {
-      if (!err.empty()) send_response(fd, err == "body too large" ? 413 : 400, error_json(err), false);
+    int status = 0;
+    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err, &status,
+                      cfg_.max_header_bytes, cfg_.max_header_count, cfg_.max_request_line_bytes)) {
+      if (!err.empty()) send_response(fd, status ? status : 400, error_json(err), false);
       return;
     }
     std::string conn = lower(rq.header("connection"));
@@ -295,10 +429,12 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
   }
   if (rq.path == "/v1/stats" || rq.path == "/stats") return send_response(fd, 200, be_.status_json(), keep_alive);
   if (rq.path == "/props" || rq.path == "/v1/props") {
+    const BackendCapabilities cap = be_.capabilities();
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
     r.set("n_ctx", Value((long long)be_.max_context()));
     r.set("default_max_tokens", Value((long long)cfg_.default_max_tokens));
+    r.set("max_body_bytes", Value((long long)cfg_.max_body_bytes));
     r.set("tokenize", Value(true));
     Value sp = Value::array();
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
@@ -307,6 +443,23 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
                           "tools", "tool_choice", "response_format"})
       sp.push_back(Value(k));
     r.set("supported_params", std::move(sp));
+    Value mod = Value::object();
+    mod.set("vision", Value(cap.vision_loaded));
+    r.set("modalities", std::move(mod));
+    r.set("vision_loaded", Value(cap.vision_loaded));
+    if (cap.vision_loaded) {
+      Value vl = Value::object();
+      vl.set("max_images_per_request", Value((long long)cap.max_images_per_request));
+      vl.set("max_image_edge", Value((long long)cap.max_image_edge));
+      vl.set("max_image_pixels", Value((long long)cap.max_image_pixels));
+      vl.set("max_request_pixels", Value((long long)cap.max_request_pixels));
+      vl.set("max_image_bytes", Value((long long)cap.max_image_bytes));
+      r.set("vision_limits", std::move(vl));
+    }
+    Value spec = Value::object();
+    spec.set("enabled", Value(cap.spec_k >= 2));
+    spec.set("spec_k", Value((long long)cap.spec_k));
+    r.set("speculation", std::move(spec));
     return send_response(fd, 200, r.dump(), keep_alive);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
@@ -457,6 +610,12 @@ struct TextStream {
 
 }  // namespace
 
+size_t Server::prompt_byte_limit() const {
+  const int max_ctx = be_.max_context();
+  if (max_ctx > 0) return std::min(cfg_.max_body_bytes, (size_t)max_ctx * 32);
+  return cfg_.max_prompt_bytes;
+}
+
 bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive) {
   Value body;
   std::string err;
@@ -513,6 +672,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
     return send_response(fd, 400, error_json(err), keep_alive);
+  const size_t max_prompt = prompt_byte_limit();
+  if (prompt.size() > max_prompt) {
+    return send_response(fd, 413,
+                         error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                    " bytes > max " + std::to_string(max_prompt) + ")"),
+                         keep_alive);
+  }
   const bool thinking = opt.thinking_mode == "thinking";
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
@@ -529,7 +695,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
-  const std::string id = "chatcmpl-" + std::to_string(++req_counter_);
+  const uint64_t req_id = ++req_counter_;
+  const std::string id = "chatcmpl-" + std::to_string(req_id);
   const long long created = (long long)time(nullptr);
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
@@ -571,7 +738,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
-      size_t m = ts.text.find(tc_marker, content_start);
+      const size_t scan_from =
+          std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
+      size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
         if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
         ts.emitted = m;
@@ -595,6 +764,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   }
 
   Finish fin;
+  GenStats stats;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -614,6 +784,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       if (stream && !sse.ok) return false;
       return go;
     });
+    stats = be_.last_stats();
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -631,7 +802,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
         for (const Value& tc : rep.tool_calls.arr()) {
           Value t = tc;
           t.set("index", Value(idx));
-          t.set("id", Value("call_" + std::to_string(req_counter_.load()) + "_" + std::to_string(idx)));
+          t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx)));
           idx++;
           tcs.push_back(std::move(t));
         }
@@ -655,7 +826,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
       Value choices = Value::array();
       choices.push_back(std::move(choice));
       ch.set("choices", std::move(choices));
-      ch.set("timings", timings_json(be_.last_stats()));
+      ch.set("timings", timings_json(stats));
       sse.event(ch.dump());
     }
     if (include_usage) {
@@ -684,7 +855,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     int idx = 0;
     for (const Value& tc : rep.tool_calls.arr()) {
       Value t = Value::object();
-      t.set("id", Value("call_" + std::to_string(req_counter_.load()) + "_" + std::to_string(idx++)));
+      t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx++)));
       t.set("type", Value("function"));
       t.set("function", tc["function"]);
       tcs.push_back(std::move(t));
@@ -708,7 +879,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("model", Value(cfg_.model_name));
   r.set("choices", std::move(choices));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(be_.last_stats()));
+  r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
 }
 
@@ -720,10 +891,24 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
   if (pr.is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr.str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr.str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr.str(), true, false);
   } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
     for (const Value& v : pr.arr()) ids.push_back((int32_t)v.as_int());
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+    const size_t max_prompt = prompt_byte_limit();
+    if (pr[0].str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive);
+    }
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
@@ -760,6 +945,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   };
   if (stream && !sse.begin(keep_alive)) return false;
   Finish fin;
+  GenStats stats;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     fin = be_.generate(ids, gp, [&](int32_t tok) {
@@ -772,6 +958,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       }
       return go;
     });
+    stats = be_.last_stats();
   }
   ts.finish();
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
@@ -786,7 +973,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   u.set("completion_tokens", Value(n_gen));
   u.set("total_tokens", Value((long long)ids.size() + n_gen));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(be_.last_stats()));
+  r.set("timings", timings_json(stats));
   return send_response(fd, 200, r.dump(), keep_alive);
 }
 
@@ -877,19 +1064,31 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
     if (err) *err = "invalid model_dim or segment bounds for image slice";
     return false;
   }
+  const int64_t seg_start = (int64_t)seg_off;
+  const int64_t seg_end = seg_start + (int64_t)seg_len;
+  if (seg_end > (int64_t)INT_MAX) {
+    if (err) *err = "segment bounds overflow int32 for image slice";
+    return false;
+  }
   const size_t dim = (size_t)model_dim;
-  int prev_end = 0;
+  int64_t prev_end = 0;
   for (size_t idx = 0; idx < images.size(); idx++) {
     const auto& cur = images[idx];
     if (cur.start < 0 || cur.n_tokens <= 0 || !cur.embeds) {
       if (err) *err = "invalid ImageAttachment metadata or null embedding buffer";
       return false;
     }
-    if (idx > 0 && cur.start < prev_end) {
+    const int64_t cur_start = (int64_t)cur.start;
+    const int64_t cur_end = cur_start + (int64_t)cur.n_tokens;
+    if (cur_end > (int64_t)INT_MAX) {
+      if (err) *err = "ImageAttachment span end exceeds INT_MAX";
+      return false;
+    }
+    if (idx > 0 && cur_start < prev_end) {
       if (err) *err = "overlapping or unsorted ImageAttachment spans";
       return false;
     }
-    prev_end = cur.start + cur.n_tokens;
+    prev_end = cur_end;
     if ((size_t)cur.n_tokens > cur.embeds_len / dim) {
       if (err) {
         *err = "image embedding buffer length (" + std::to_string(cur.embeds_len) +
@@ -897,10 +1096,10 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
       }
       return false;
     }
-    const int lo = std::max(seg_off, cur.start);
-    const int hi = std::min(seg_off + seg_len, cur.start + cur.n_tokens);
+    const int64_t lo = std::max(seg_start, cur_start);
+    const int64_t hi = std::min(seg_end, cur_end);
     if (hi > lo) {
-      const size_t row0 = (size_t)(lo - cur.start);
+      const size_t row0 = (size_t)(lo - cur_start);
       const size_t sub_tokens = (size_t)(hi - lo);
       const size_t off = row0 * dim;
       const size_t rem = cur.embeds_len - off;
@@ -908,7 +1107,7 @@ bool slice_image_attachments(const std::vector<ImageAttachment>& images,
         if (err) *err = "image embedding slice exceeds attachment buffer length";
         return false;
       }
-      out_spans.push_back(ds41::VlSpan{lo - seg_off, hi - lo, cur.embeds + off, rem});
+      out_spans.push_back(ds41::VlSpan{(int)(lo - seg_start), (int)(hi - lo), cur.embeds + off, rem});
     }
   }
   return true;

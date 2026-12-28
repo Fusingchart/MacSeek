@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -83,6 +84,11 @@ void write_kv_u32(std::vector<uint8_t>& b, const std::string& k, uint32_t v) {
   write_u32(b, 4);  // GGUF_TYPE_UINT32
   write_u32(b, v);
 }
+void write_kv_i64(std::vector<uint8_t>& b, const std::string& k, int64_t v) {
+  write_str(b, k);
+  write_u32(b, 11);  // GGUF_TYPE_INT64
+  write_u64(b, (uint64_t)v);
+}
 void write_kv_f32(std::vector<uint8_t>& b, const std::string& k, float v) {
   write_str(b, k);
   write_u32(b, 6);  // GGUF_TYPE_FLOAT32
@@ -146,6 +152,57 @@ std::vector<uint8_t> make_test_image(int w, int h, CFStringRef uti = CFSTR("publ
 
 std::vector<uint8_t> make_test_png(int w, int h) { return make_test_image(w, h, CFSTR("public.png")); }
 std::vector<uint8_t> make_test_jpeg(int w, int h) { return make_test_image(w, h, CFSTR("public.jpeg")); }
+std::vector<uint8_t> make_test_tiff(int w, int h) { return make_test_image(w, h, CFSTR("public.tiff")); }
+std::vector<uint8_t> make_test_bmp(int w, int h) { return make_test_image(w, h, CFSTR("com.microsoft.bmp")); }
+std::vector<uint8_t> make_test_gif(int w, int h) { return make_test_image(w, h, CFSTR("com.compuserve.gif")); }
+
+std::vector<uint8_t> make_test_pdf(int w, int h) {
+  NSMutableData* out = [NSMutableData data];
+  CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)out);
+  CHECK(consumer != nullptr);
+  CGRect media_box = CGRectMake(0, 0, w, h);
+  CGContextRef pdf = CGPDFContextCreate(consumer, &media_box, nullptr);
+  CGDataConsumerRelease(consumer);
+  CHECK(pdf != nullptr);
+  CGPDFContextBeginPage(pdf, nullptr);
+  CGContextSetRGBFillColor(pdf, 0.2, 0.4, 0.8, 1.0);
+  CGContextFillRect(pdf, media_box);
+  CGPDFContextEndPage(pdf);
+  CGPDFContextClose(pdf);
+  CGContextRelease(pdf);
+  const uint8_t* bytes = (const uint8_t*)[out bytes];
+  CHECK([out length] > 0);
+  return std::vector<uint8_t>(bytes, bytes + [out length]);
+}
+
+std::string write_bad_mmproj_meta(int64_t n_layers, int64_t patch_size, int64_t downsample, int64_t min_pixels) {
+  std::vector<uint8_t> gguf;
+  gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
+  write_u32(gguf, 3);
+  write_u64(gguf, 0);  // 0 tensors
+  write_u64(gguf, 9);  // 9 metadata KVs
+  write_kv_i64(gguf, "clip.vision.block_count", n_layers);
+  write_kv_i64(gguf, "clip.vision.embedding_length", 128);
+  write_kv_i64(gguf, "clip.vision.attention.head_count", 2);
+  write_kv_i64(gguf, "clip.vision.feed_forward_length", 256);
+  write_kv_i64(gguf, "clip.vision.patch_size", patch_size);
+  write_kv_i64(gguf, "clip.vision.projection_dim", 256);
+  write_kv_i64(gguf, "clip.vision.projector.scale_factor", downsample);
+  write_kv_i64(gguf, "clip.vision.image_min_pixels", min_pixels);
+  write_kv_f32(gguf, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  while (gguf.size() % 32 != 0) gguf.push_back(0);
+  char tmpl[] = "/tmp/macseek_bad_mmproj_XXXXXX";
+  int fd = mkstemp(tmpl);
+  CHECK(fd >= 0);
+  size_t off = 0;
+  while (off < gguf.size()) {
+    ssize_t w = write(fd, gguf.data() + off, gguf.size() - off);
+    CHECK(w > 0);
+    off += (size_t)w;
+  }
+  close(fd);
+  return std::string(tmpl);
+}
 
 uint32_t png_crc32(const uint8_t* data, size_t len) {
   uint32_t c = 0xFFFFFFFFu;
@@ -433,8 +490,9 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 }
 
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
-// reference. Runs on any machine (no model files needed); NL=2 checks the math, NL=32 the full-depth layer loop/arena.
-void run_synthetic_parity(int NL) {
+// reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
+// K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
@@ -448,10 +506,23 @@ void run_synthetic_parity(int NL) {
   unlink(tmp_gguf.c_str());
   CHECK(ve && err.empty());
 
-  auto png = make_test_png(120, 80);
   std::vector<float> patches;
   int vh = 0, vw = 0, lh = 0, lw = 0;
-  CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  if (explicit_vh > 0 && explicit_vw > 0) {
+    vh = explicit_vh;
+    vw = explicit_vw;
+    lh = (vh + R - 1) / R;
+    lw = (vw + R - 1) / R;
+    patches.resize((size_t)vh * vw * kPatchDim);
+    uint64_t pseed = 1337ull ^ ((uint64_t)vh << 16) ^ (uint64_t)vw;
+    for (float& v : patches) {
+      pseed = pseed * 6364136223846793005ull + 1442695040888963407ull;
+      v = ((float)(int32_t)(pseed >> 32) / 2147483648.0f);
+    }
+  } else {
+    auto png = make_test_png(120, 80);
+    CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  }
   CHECK(vh > 0 && vw > 0 && lh > 0 && lw > 0);
 
   ds41::EncodedImageSpan span;
@@ -568,10 +639,146 @@ void run_synthetic_parity(int NL) {
   CHECK(std::fabs(span.embeds[(size_t)(span.n_tokens - 1) * PD] - bf16_to_f32(f32_to_bf16(ts[i_en].f32[0]))) < 1e-6f);
 }
 
+inline double ref_bicubic_weight(double x) {
+  x = std::fabs(x);
+  if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
+  if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+  return 0.0;
+}
+
+struct RefCoeffs {
+  int ksize = 0;
+  std::vector<int> bounds;
+  std::vector<float> kk;
+};
+
+RefCoeffs ref_make_bicubic_coeffs(int in_size, int out_size) {
+  RefCoeffs c;
+  const double scale = (double)in_size / (double)out_size;
+  const double filterscale = std::max(1.0, scale);
+  const double support = 2.0 * filterscale;
+  c.ksize = (int)std::ceil(support) * 2 + 1;
+  c.bounds.resize((size_t)out_size * 2);
+  c.kk.assign((size_t)out_size * c.ksize, 0.f);
+  const double ss = 1.0 / filterscale;
+  for (int xx = 0; xx < out_size; xx++) {
+    double center = (xx + 0.5) * scale;
+    int xmin = std::max(0, (int)(center - support + 0.5));
+    int xmax = std::min(in_size, (int)(center + support + 0.5));
+    int cnt = std::max(0, xmax - xmin);
+    double wsum = 0.0;
+    float* k = c.kk.data() + (size_t)xx * c.ksize;
+    for (int x = 0; x < cnt; x++) {
+      double w = ref_bicubic_weight((x + xmin - center + 0.5) * ss);
+      k[x] = (float)w;
+      wsum += w;
+    }
+    if (wsum != 0.0) {
+      for (int x = 0; x < cnt; x++) k[x] = (float)(k[x] / wsum);
+    }
+    c.bounds[xx * 2 + 0] = xmin;
+    c.bounds[xx * 2 + 1] = cnt;
+  }
+  return c;
+}
+
+void resize_rgb_bicubic_scalar_ref(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (in_w == out_w && in_h == out_h) {
+    memcpy(dst, src, (size_t)in_w * (size_t)in_h * 3);
+    return;
+  }
+  RefCoeffs cx = ref_make_bicubic_coeffs(in_w, out_w);
+  RefCoeffs cy = ref_make_bicubic_coeffs(in_h, out_h);
+  std::vector<uint8_t> horiz((size_t)in_h * (size_t)out_w * 3);
+  for (int y = 0; y < in_h; y++) {
+    const uint8_t* srow = src + (size_t)y * (size_t)in_w * 3;
+    uint8_t* drow = horiz.data() + (size_t)y * (size_t)out_w * 3;
+    for (int xx = 0; xx < out_w; xx++) {
+      const int xmin = cx.bounds[xx * 2 + 0];
+      const int cnt = cx.bounds[xx * 2 + 1];
+      const float* k = cx.kk.data() + (size_t)xx * cx.ksize;
+      float r = 0.f, g = 0.f, b = 0.f;
+      for (int i = 0; i < cnt; i++) {
+        const uint8_t* p = srow + (size_t)(xmin + i) * 3;
+        const float w = k[i];
+        r += w * (float)p[0];
+        g += w * (float)p[1];
+        b += w * (float)p[2];
+      }
+      drow[xx * 3 + 0] = (uint8_t)std::clamp((int)std::floor(r + 0.5f), 0, 255);
+      drow[xx * 3 + 1] = (uint8_t)std::clamp((int)std::floor(g + 0.5f), 0, 255);
+      drow[xx * 3 + 2] = (uint8_t)std::clamp((int)std::floor(b + 0.5f), 0, 255);
+    }
+  }
+  for (int yy = 0; yy < out_h; yy++) {
+    const int ymin = cy.bounds[yy * 2 + 0];
+    const int cnt = cy.bounds[yy * 2 + 1];
+    const float* k = cy.kk.data() + (size_t)yy * cy.ksize;
+    uint8_t* drow = dst + (size_t)yy * (size_t)out_w * 3;
+    for (int xx = 0; xx < out_w * 3; xx++) {
+      float acc = 0.f;
+      for (int i = 0; i < cnt; i++) {
+        acc += k[i] * (float)horiz[((size_t)(ymin + i) * (size_t)out_w * 3) + (size_t)xx];
+      }
+      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc + 0.5f), 0, 255);
+    }
+  }
+}
+
+void run_bicubic_resize_parity_tests() {
+  struct Case {
+    const char* name;
+    int in_w, in_h, out_w, out_h;
+  };
+  const Case cases[] = {
+      {"1x1_identity", 1, 1, 1, 1},
+      {"1x1_upscale", 1, 1, 5, 7},
+      {"downscale_to_1x1", 5, 7, 1, 1},
+      {"narrow_w1", 17, 13, 1, 9},
+      {"narrow_w2", 17, 13, 2, 7},
+      {"narrow_w3", 17, 13, 3, 11},
+      {"non_multiple_5x7", 31, 29, 5, 7},
+      {"non_multiple_13x11", 64, 48, 13, 11},
+      {"non_multiple_53x41", 127, 95, 53, 41},
+      {"identity_64x48", 64, 48, 64, 48},
+      {"upscale_small", 17, 13, 65, 49},
+      {"upscale_parallel", 120, 80, 400, 300},
+      {"1080p_downscale", 1920, 1080, 1708, 961},
+      {"4k_downscale", 3840, 2160, 1708, 961},
+  };
+  for (const auto& tc : cases) {
+    const size_t in_bytes = (size_t)tc.in_w * (size_t)tc.in_h * 3;
+    const size_t out_bytes = (size_t)tc.out_w * (size_t)tc.out_h * 3;
+    std::vector<uint8_t> src(in_bytes);
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t)tc.in_w << 32) ^ (uint64_t)tc.in_h;
+    for (size_t i = 0; i < in_bytes; i++) {
+      s = s * 6364136223846793005ull + 1442695040888963407ull;
+      src[i] = (uint8_t)(s >> 56);
+    }
+    std::vector<uint8_t> ref(out_bytes, 0xA5);
+    std::vector<uint8_t> opt(out_bytes, 0x5A);
+    resize_rgb_bicubic_scalar_ref(src.data(), tc.in_w, tc.in_h, ref.data(), tc.out_w, tc.out_h);
+    ds41::resize_rgb_bicubic(src.data(), tc.in_w, tc.in_h, opt.data(), tc.out_w, tc.out_h);
+    int max_diff = 0;
+    for (size_t i = 0; i < out_bytes; i++) {
+      int d = std::abs((int)ref[i] - (int)opt[i]);
+      if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff == 0);
+  }
+  printf("test_vision: Bicubic resize SIMD+GCD parity vs scalar reference (14 cases, up to 4K, max_diff=0) OK\n");
+}
+
 
 }  // namespace
 
 int main() {
+  // 0. CPU bicubic resize exact pixel parity (max_diff == 0) across edge cases, upscaling, 1080p, and 4K
+  run_bicubic_resize_parity_tests();
+
   auto& d = Device::get();
 
   // 1. Metal VL kernels (arch_vl_embed, arch_engram_gate vl_mask, arch_router_topk_vl)
@@ -647,6 +854,15 @@ int main() {
   //    (runs on any machine; 32 layers exercises the full-depth layer loop and weight arena offsets)
   run_synthetic_parity(2);
   run_synthetic_parity(32);
+  // Partial K-tile / Q-tile boundary parity cases for vis_flash_attn paired-lane SIMD softmax masking:
+  //   N=15  (3x5):  single partial tile, N%64=15 in 1..32 (half_c=1 fully masked), partial Q-tile
+  //   N=80  (8x10): 2 tiles (64+16), final K-tile in 1..32, partial Q-tile
+  //   N=110 (10x11): 2 tiles (64+46), final K-tile in 33..63, partial Q-tile
+  //   N=128 (8x16): 2 exact full tiles (64+64), verifies loop-end barrier guard at k0+64 == N
+  run_synthetic_parity(2, 3, 5);
+  run_synthetic_parity(2, 8, 10);
+  run_synthetic_parity(2, 10, 11);
+  run_synthetic_parity(2, 8, 16);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
@@ -760,6 +976,26 @@ int main() {
       ds41::VlSpan null_span{1, 2, nullptr, (size_t)2 * 5120};
       err.clear();
       CHECK(!ds41::validate_vl_spans(&null_span, 1, 0, 8, 5120, &err) && !err.empty());
+
+      // Signed 32-bit span overflow bounds + null/negative span counts (must return false cleanly, never abort)
+      server::ImageAttachment att_ovf = att_ok;
+      att_ovf.start = INT_MAX - 1;
+      att_ovf.n_tokens = 4;
+      err.clear();
+      CHECK(!server::slice_image_attachments({att_ovf}, 0, 8, PD, sliced, &err) && !err.empty());
+      err.clear();
+      CHECK(!server::slice_image_attachments({att_ok}, INT_MAX - 2, 5, PD, sliced, &err) && !err.empty());
+
+      ds41::VlSpan ovf_span{INT_MAX - 1, 4, valid_buf.data(), valid_buf.size()};
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(&ovf_span, 1, 0, 8, PD, &err) && !err.empty());
+      ds41::VlSpan valid_span{0, 4, valid_buf.data(), valid_buf.size()};
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(&valid_span, 1, INT_MAX - 2, 5, PD, &err) && !err.empty());
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(nullptr, 1, 0, 8, PD, &err) && !err.empty());
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(nullptr, -1, 0, 8, PD, &err) && !err.empty());
 
       // (3) Pre-decode decompression-bomb rejection (20000x20000 = 400 MP IHDR header rejected before pixel allocation)
       const auto bomb_png = make_png_header_bomb(20000, 20000);
@@ -877,6 +1113,116 @@ int main() {
       HttpResp r_bad = http_post_json(port, "/v1/chat/completions",
                                       make_chat_body({"data:image/png;base64,bm90LWEtcG5n"}));
       CHECK(r_bad.status == 400);
+
+      // Disallowed ImageIO UTIs (TIFF, PDF) rejected in inspect_image_header, decode_to_patches, and HTTP 400;
+      // allowed formats (BMP, GIF) pass inspect_image_header.
+      {
+        const auto tiff_img = make_test_tiff(32, 32);
+        const auto pdf_img = make_test_pdf(32, 32);
+        const auto bmp_img = make_test_bmp(32, 32);
+        const auto gif_img = make_test_gif(32, 32);
+        int iw = 0, ih = 0;
+        bool ob = false;
+        err.clear();
+        CHECK(!ve->inspect_image_header(tiff_img.data(), tiff_img.size(), iw, ih, &err, &ob));
+        CHECK(!ob && !err.empty());
+        std::vector<float> tmp_patches;
+        int tvh = 0, tvw = 0, tlh = 0, tlw = 0;
+        err.clear();
+        CHECK(!ve->decode_to_patches(tiff_img.data(), tiff_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob));
+        CHECK(!ob && tmp_patches.empty() && !err.empty());
+
+        err.clear();
+        CHECK(!ve->inspect_image_header(pdf_img.data(), pdf_img.size(), iw, ih, &err, &ob));
+        CHECK(!ob && !err.empty());
+        err.clear();
+        CHECK(!ve->decode_to_patches(pdf_img.data(), pdf_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob));
+        CHECK(!ob && tmp_patches.empty() && !err.empty());
+
+        const std::string url_tiff = "data:image/tiff;base64," + b64_encode(tiff_img.data(), tiff_img.size());
+        const std::string url_pdf = "data:application/pdf;base64," + b64_encode(pdf_img.data(), pdf_img.size());
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_tiff})).status == 400);
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_pdf})).status == 400);
+
+        CHECK(ve->inspect_image_header(bmp_img.data(), bmp_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
+        CHECK(ve->inspect_image_header(gif_img.data(), gif_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
+      }
+
+      // Strict base64 validation: reject mid-stream '=', trailing garbage after '=', invalid padding counts,
+      // 1-char trailing remainders, and non-zero trailing bits; accept valid unpadded base64; enforce byte cap.
+      {
+        const std::vector<std::string> bad_b64 = {
+            "AA==AAAA",  // mid-stream padding
+            "AA=A",      // mid-stream padding
+            "AA==!",     // trailing garbage after padding
+            "AA==xyz",   // trailing base64 chars after padding
+            "AA=",       // invalid padding count (quantum 2, pad 1)
+            "AAA==",     // invalid padding count (quantum 3, pad 2)
+            "AAAA=",     // extra padding on complete quantum
+            "A===",      // >2 padding chars
+            "A",         // 1-char trailing remainder
+            "AAAAA",     // 1-char trailing remainder after full quantum
+            "AB==",      // non-zero trailing bits in 2-char quantum
+            "AAB=",      // non-zero trailing bits in 3-char quantum
+        };
+        for (const auto& bad : bad_b64) {
+          json::Value jb;
+          CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + bad + R"("}})", jb,
+                            &err));
+          bool ob = false;
+          err.clear();
+          CHECK(!ve->encode_json_block(jb, /*allow_local_file=*/false, &err, &ob));
+          CHECK(!ob && !err.empty());
+        }
+
+        // Valid unpadded base64 must remain accepted
+        std::string unpadded = b64_encode(png_120x80.data(), png_120x80.size());
+        while (!unpadded.empty() && unpadded.back() == '=') unpadded.pop_back();
+        json::Value jb_unpadded;
+        CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + unpadded + R"("}})",
+                          jb_unpadded, &err));
+        bool ob = false;
+        err.clear();
+        CHECK(ve->encode_json_block(jb_unpadded, /*allow_local_file=*/false, &err, &ob) != nullptr);
+
+        // Byte-cap overflow inside base64_decode (payload fits max_b64_chars due to whitespace slack, exceeds max_image_bytes)
+        ds41::VisionLimits tight = orig_limits;
+        tight.max_image_bytes = png_120x80.size() - 1;
+        ve->set_limits(tight);
+        json::Value jb_cap;
+        CHECK(json::parse(R"({"type":"image_url","image_url":{"url":")" + url_120x80 + R"("}})", jb_cap, &err));
+        ob = false;
+        err.clear();
+        CHECK(!ve->encode_json_block(jb_cap, /*allow_local_file=*/false, &err, &ob));
+        CHECK(ob && !err.empty());
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_120x80})).status == 413);
+        ve->set_limits(orig_limits);
+      }
+
+      // Invalid mmproj GGUF metadata rejected cleanly by VisionEncoder::load before allocation or division
+      {
+        struct BadMetaCase { int64_t nl, ps, ds, mp; };
+        const std::vector<BadMetaCase> bad_cases = {
+            {0, 14, 3, 7056},
+            {-1, 14, 3, 7056},
+            {512, 14, 3, 7056},
+            {2, 0, 3, 7056},
+            {2, -14, 3, 7056},
+            {2, 512, 3, 7056},
+            {2, 14, 0, 7056},
+            {2, 14, -3, 7056},
+            {2, 14, 64, 7056},
+            {2, 14, 3, -1},
+            {2, 14, 3, (int64_t)1 << 40},
+        };
+        for (const auto& c : bad_cases) {
+          const std::string bad_path = write_bad_mmproj_meta(c.nl, c.ps, c.ds, c.mp);
+          err.clear();
+          auto bad_ve = ds41::VisionEncoder::load(bad_path, &err, false);
+          unlink(bad_path.c_str());
+          CHECK(!bad_ve && !err.empty());
+        }
+      }
 
       // Incompatible projector width (256 vs model_dim 5120) -> 400 Bad Request
       be.set_model_dim(5120);
