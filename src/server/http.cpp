@@ -4,8 +4,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -125,11 +127,63 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
   return true;
 }
 
+bool constant_time_equals(std::string_view a, std::string_view b) {
+  const size_t max_len = std::max(a.size(), b.size());
+  volatile unsigned char diff = (a.size() != b.size()) ? 1u : 0u;
+  for (size_t i = 0; i < max_len; i++) {
+    const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0u;
+    const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0u;
+    diff = static_cast<unsigned char>(diff | (ca ^ cb));
+  }
+  return diff == 0;
+}
+
+void append_cors_origins(std::vector<std::string>& out, std::string_view raw) {
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t comma = raw.find(',', pos);
+    std::string_view item = comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos);
+    size_t a = item.find_first_not_of(" \t\r\n");
+    if (a != std::string_view::npos) {
+      size_t b = item.find_last_not_of(" \t\r\n");
+      out.emplace_back(item.substr(a, b - a + 1));
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+}
+
+static bool origin_allowed(const std::string& origin, const std::vector<std::string>& allowlist) {
+  if (origin.empty() || origin == "*") return false;
+  if (origin.find('\r') != std::string::npos || origin.find('\n') != std::string::npos) return false;
+  for (const auto& allowed : allowlist) {
+    if (!allowed.empty() && allowed != "*" && allowed == origin) return true;
+  }
+  return false;
+}
+
+static std::string cors_headers(const std::string& origin, const std::vector<std::string>& allowlist,
+                                bool is_preflight) {
+  std::string h;
+  if (origin_allowed(origin, allowlist)) {
+    h += "Access-Control-Allow-Origin: " + origin + "\r\n";
+    h += "Vary: Origin\r\n";
+    if (is_preflight) {
+      h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+      h += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+    }
+  } else if (!allowlist.empty()) {
+    h += "Vary: Origin\r\n";
+  }
+  return h;
+}
+
 static const char* status_text(int code) {
   switch (code) {
     case 200: return "OK";
     case 204: return "No Content";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
@@ -139,11 +193,13 @@ static const char* status_text(int code) {
 }
 
 static bool send_response(int fd, int code, const std::string& body, bool keep_alive,
+                          const std::string& cors_hdrs = "", const std::string& extra_hdrs = "",
                           const char* ctype = "application/json") {
   std::string h = "HTTP/1.1 " + std::to_string(code) + " " + status_text(code) + "\r\n";
   h += std::string("Content-Type: ") + ctype + "\r\n";
   h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  h += "Access-Control-Allow-Origin: *\r\n";
+  h += cors_hdrs;
+  h += extra_hdrs;
   h += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   h += "\r\n";
   return send_str(fd, h) && send_str(fd, body);
@@ -161,10 +217,10 @@ static std::string error_json(const std::string& msg, const char* type = "invali
 struct SseWriter {
   int fd;
   bool ok = true;
-  bool begin(bool keep_alive) {
+  bool begin(bool keep_alive, const std::string& cors_hdrs = "") {
     std::string h =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\nTransfer-Encoding: chunked\r\n";
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
+        cors_hdrs + "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
     return ok = send_str(fd, h);
   }
@@ -194,16 +250,76 @@ Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t),
 Server::~Server() { stop(); }
 
 bool Server::start(std::string* err) {
+  std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)cfg_.port);
+  if (inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
+    if (err) *err = "invalid IPv4 host '" + cfg_.host + "' (expected an IPv4 address or 'localhost')";
+    return false;
+  }
+
+  cached_ui_.clear();
+  if (!cfg_.ui_path.empty()) {
+    struct stat st{};
+    if (::stat(cfg_.ui_path.c_str(), &st) != 0) {
+      if (errno != ENOENT) {
+        if (err) *err = "failed to stat UI file '" + cfg_.ui_path + "': " + strerror(errno);
+        return false;
+      }
+    } else {
+      if (!S_ISREG(st.st_mode)) {
+        if (err) *err = "UI path is not a regular file: " + cfg_.ui_path;
+        return false;
+      }
+      if (st.st_size < 0 || (uint64_t)st.st_size > cfg_.max_ui_bytes) {
+        if (err) {
+          *err = "UI file exceeds max_ui_bytes (" + std::to_string(cfg_.max_ui_bytes) + "): " + cfg_.ui_path;
+        }
+        return false;
+      }
+      FILE* f = fopen(cfg_.ui_path.c_str(), "rb");
+      if (!f) {
+        if (err) *err = "failed to open UI file '" + cfg_.ui_path + "': " + strerror(errno);
+        return false;
+      }
+      struct stat fst{};
+      if (fstat(fileno(f), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0 ||
+          (uint64_t)fst.st_size > cfg_.max_ui_bytes) {
+        fclose(f);
+        if (err) *err = "UI file is not a regular file within max_ui_bytes: " + cfg_.ui_path;
+        return false;
+      }
+      std::string html;
+      html.reserve((size_t)fst.st_size);
+      char b[65536];
+      size_t k;
+      while ((k = fread(b, 1, sizeof b, f)) > 0) {
+        if (html.size() + k > cfg_.max_ui_bytes) {
+          fclose(f);
+          if (err) {
+            *err = "UI file exceeds max_ui_bytes (" + std::to_string(cfg_.max_ui_bytes) + "): " + cfg_.ui_path;
+          }
+          return false;
+        }
+        html.append(b, k);
+      }
+      const bool read_err = ferror(f) != 0;
+      fclose(f);
+      if (read_err) {
+        if (err) *err = "failed to read UI file: " + cfg_.ui_path;
+        return false;
+      }
+      cached_ui_ = std::move(html);
+    }
+  }
+
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd_ < 0) { if (err) *err = "socket() failed"; return false; }
   int one = 1;
   setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons((uint16_t)cfg_.port);
-  if (inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (::bind(listen_fd_, (sockaddr*)&addr, sizeof addr) != 0) {
-    if (err) *err = "bind() failed on " + cfg_.host + ":" + std::to_string(cfg_.port) + ": " + strerror(errno);
+    if (err) *err = "bind() failed on " + bind_host + ":" + std::to_string(cfg_.port) + ": " + strerror(errno);
     ::close(listen_fd_);
     listen_fd_ = -1;
     return false;
@@ -217,6 +333,20 @@ bool Server::start(std::string* err) {
   socklen_t len = sizeof addr;
   getsockname(listen_fd_, (sockaddr*)&addr, &len);
   port_ = ntohs(addr.sin_port);
+  bound_host_ = bind_host;
+  const uint32_t ip_host = ntohl(addr.sin_addr.s_addr);
+  loopback_ = ((ip_host >> 24) & 0xFFu) == 127u;
+  if (!loopback_) {
+    if (cfg_.api_key.empty()) {
+      fprintf(stderr,
+              "macseek: WARNING: listening on non-loopback address %s:%d without API key authentication "
+              "(set --api-key or MACSEEK_API_KEY)\n",
+              bound_host_.c_str(), port_);
+    } else {
+      fprintf(stderr, "macseek: WARNING: listening on non-loopback address %s:%d (API key auth enabled)\n",
+              bound_host_.c_str(), port_);
+    }
+  }
   stopping_ = false;
   accept_thr_ = std::thread([this] { accept_loop(); });
   return true;
@@ -275,25 +405,38 @@ void Server::serve_conn(int fd) {
 }
 
 bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
+  const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
-    std::string h =
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, "
-        "OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\n\r\n";
+    std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true) +
+                    "Content-Length: 0\r\n" + (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") +
+                    "\r\n";
     return send_str(fd, h);
   }
-  if (rq.path == "/health" || rq.path == "/v1/health") return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive);
-  if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
-    std::string html;
-    if (!cfg_.ui_path.empty()) {
-      FILE* f = fopen(cfg_.ui_path.c_str(), "rb");
-      if (f) { char b[65536]; size_t k; while ((k = fread(b, 1, sizeof b, f)) > 0) html.append(b, k); fclose(f); }
-    }
-    if (html.empty()) return send_response(fd, 404, error_json("no UI file (serve --ui PATH)"), keep_alive);
-    std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
-                    std::to_string(html.size()) + (keep_alive ? "\r\nConnection: keep-alive" : "\r\nConnection: close") + "\r\n\r\n";
-    return send_str(fd, h) && send_str(fd, html);
+  const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
+  if (rq.path == "/health" || rq.path == "/v1/health") {
+    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs);
   }
-  if (rq.path == "/v1/stats" || rq.path == "/stats") return send_response(fd, 200, be_.status_json(), keep_alive);
+  if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
+    if (cached_ui_.empty()) {
+      return send_response(fd, 404, error_json("no UI file (serve --ui PATH)"), keep_alive, cors_hdrs);
+    }
+    return send_response(fd, 200, cached_ui_, keep_alive, cors_hdrs, "Cache-Control: no-store\r\n",
+                         "text/html; charset=utf-8");
+  }
+  if (!cfg_.api_key.empty()) {
+    const std::string auth = rq.header("authorization");
+    bool authorized = false;
+    if (auth.size() >= 7 && lower(auth.substr(0, 7)) == "bearer ") {
+      authorized = constant_time_equals(std::string_view(auth).substr(7), cfg_.api_key);
+    }
+    if (!authorized) {
+      return send_response(fd, 401, error_json("missing or invalid API key", "authentication_error"), keep_alive,
+                           cors_hdrs, "WWW-Authenticate: Bearer\r\n");
+    }
+  }
+  if (rq.path == "/v1/stats" || rq.path == "/stats") {
+    return send_response(fd, 200, be_.status_json(), keep_alive, cors_hdrs);
+  }
   if (rq.path == "/props" || rq.path == "/v1/props") {
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
@@ -306,10 +449,10 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
                           "tools", "tool_choice", "response_format"})
       sp.push_back(Value(k));
     r.set("supported_params", std::move(sp));
-    return send_response(fd, 200, r.dump(), keep_alive);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
-    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive);
+    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive, cors_hdrs);
     Value m = Value::object();
     m.set("id", Value(cfg_.model_name));
     m.set("object", Value("model"));
@@ -320,17 +463,17 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     Value r = Value::object();
     r.set("object", Value("list"));
     r.set("data", std::move(data));
-    return send_response(fd, 200, r.dump(), keep_alive);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
-    return handle_chat(fd, rq, keep_alive);
+    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs);
+    return handle_chat(fd, rq, keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/completions" || rq.path == "/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive);
-    return handle_completion(fd, rq, keep_alive);
+    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs);
+    return handle_completion(fd, rq, keep_alive, cors_hdrs);
   }
-  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive);
+  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, cors_hdrs);
 }
 
 namespace {
@@ -452,16 +595,16 @@ struct TextStream {
 
 }  // namespace
 
-bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
+bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
   Value body;
   std::string err;
   if (!json::parse(rq.body, body, &err) || !body.is_object())
-    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
+    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs);
   chat::Options opt;
   std::string prompt;
   std::vector<Value> image_blocks;
   if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
-    return send_response(fd, 400, error_json(err), keep_alive);
+    return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs);
   const bool thinking = opt.thinking_mode == "thinking";
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
@@ -470,7 +613,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     int status = 400;
     if (!be_.prepare_images(image_blocks, raw_ids, ids, gp.images, &err, &status)) {
       const int code = (status >= 400 && status < 500) ? status : 400;
-      return send_response(fd, code, error_json(err), keep_alive);
+      return send_response(fd, code, error_json(err), keep_alive, cors_hdrs);
     }
   } else {
     ids = std::move(raw_ids);
@@ -536,7 +679,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   };
 
   if (stream) {
-    if (!sse.begin(keep_alive)) return false;
+    if (!sse.begin(keep_alive, cors_hdrs)) return false;
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
@@ -658,14 +801,14 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("choices", std::move(choices));
   r.set("usage", std::move(u));
   r.set("timings", timings_json(be_.last_stats()));
-  return send_response(fd, 200, r.dump(), keep_alive);
+  return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs);
 }
 
-bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
+bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
   Value body;
   std::string err;
   if (!json::parse(rq.body, body, &err) || !body.is_object())
-    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
+    return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs);
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
   if (pr.is_string()) {
@@ -675,7 +818,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
-    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
+    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive, cors_hdrs);
   }
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
   const bool stream = body["stream"].as_bool(false);
@@ -707,7 +850,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
       ts.emitted = end;
     }
   };
-  if (stream && !sse.begin(keep_alive)) return false;
+  if (stream && !sse.begin(keep_alive, cors_hdrs)) return false;
   Finish fin;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
@@ -736,7 +879,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   u.set("total_tokens", Value((long long)ids.size() + n_gen));
   r.set("usage", std::move(u));
   r.set("timings", timings_json(be_.last_stats()));
-  return send_response(fd, 200, r.dump(), keep_alive);
+  return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs);
 }
 
 bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,

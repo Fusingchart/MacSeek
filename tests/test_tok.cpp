@@ -316,17 +316,22 @@ static bool read_resp(int fd, std::string& buf, Resp& r) {
   buf.erase(0, cl);
   return true;
 }
-static Resp http(int port, const std::string& method, const std::string& path, const std::string& body = "") {
+static Resp http_hdr(int port, const std::string& method, const std::string& path,
+                     const std::vector<std::pair<std::string, std::string>>& hdrs, const std::string& body = "") {
   Resp r;
   int fd = connect_to(port);
   if (fd < 0) return r;
-  std::string req = method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n"
-                    "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n";
+  for (const auto& [k, v] : hdrs) req += k + ": " + v + "\r\n";
+  req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
   server::send_all(fd, req.data(), req.size());
   std::string buf;
   read_resp(fd, buf, r);
   close(fd);
   return r;
+}
+static Resp http(int port, const std::string& method, const std::string& path, const std::string& body = "") {
+  return http_hdr(port, method, path, {}, body);
 }
 // parse SSE body into json events
 static std::vector<json::Value> sse_events(const std::string& body, bool* done) {
@@ -453,10 +458,281 @@ static void test_server(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+static std::unique_ptr<tok::Tokenizer> make_test_tokenizer() {
+  tok::VocabData vd;
+  vd.model = "gpt2";
+  vd.pre = "deepseek-v3";
+  vd.bos = 0;
+  vd.eos = 1;
+  auto add = [&](const std::string& s, int32_t t) {
+    vd.tokens.push_back(s);
+    vd.types.push_back(t);
+  };
+  add("<｜begin▁of▁sentence｜>", tok::kTokControl);
+  add("<｜end▁of▁sentence｜>", tok::kTokControl);
+  add("<｜User｜>", tok::kTokControl);
+  add("<｜Assistant｜>", tok::kTokControl);
+  add("<think>", tok::kTokUserDefined);
+  add("</think>", tok::kTokUserDefined);
+  // 256 GPT-2 byte tokens
+  for (int b = 0, n = 0; b < 256; b++) {
+    bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n++);
+    std::string s;
+    if (cp < 0x80) {
+      s += (char)cp;
+    } else {
+      s += (char)(0xC0 | (cp >> 6));
+      s += (char)(0x80 | (cp & 63));
+    }
+    add(s, tok::kTokNormal);
+  }
+  auto tk = std::make_unique<tok::Tokenizer>();
+  std::string err;
+  CHECK(tk->init(std::move(vd), &err));
+  return tk;
+}
+
+static std::string lower_str(std::string s) {
+  for (char& c : s) c = (char)tolower((unsigned char)c);
+  return s;
+}
+
+static void test_server_hardening() {
+  // 1. Constant-time comparison
+  CHECK(server::constant_time_equals("secret-key", "secret-key"));
+  CHECK(server::constant_time_equals("", ""));
+  CHECK(!server::constant_time_equals("secret-key", "secret"));
+  CHECK(!server::constant_time_equals("secret", "secret-key"));
+  CHECK(!server::constant_time_equals("secret-key", "secret-kez"));
+  CHECK(!server::constant_time_equals("secret-key", "xecret-key"));
+  CHECK(!server::constant_time_equals("a", ""));
+
+  // 2. CORS origin list parser
+  {
+    std::vector<std::string> origins;
+    server::append_cors_origins(origins, " https://a.example , ,https://b.example:8443 ");
+    CHECK_EQ(origins.size(), (size_t)2);
+    CHECK(origins[0] == "https://a.example");
+    CHECK(origins[1] == "https://b.example:8443");
+  }
+
+  auto tk = make_test_tokenizer();
+  server::EchoBackend be(*tk);
+
+  // 3. Auth enabled + default CORS (no ACAO, no wildcard) + --ui "" (404) + --model-id override
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.api_key = "test-secret-123";
+    cfg.model_name = "custom-model-v1";
+    cfg.ui_path = "";
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // /health and /v1/health remain accessible without auth
+    Resp h1 = http_hdr(port, "GET", "/health", {{"Origin", "https://evil.example"}});
+    CHECK_EQ(h1.status, 200);
+    std::string lh1 = lower_str(h1.headers);
+    CHECK(lh1.find("access-control-allow-origin") == std::string::npos);
+    CHECK(h1.headers.find('*') == std::string::npos);
+    CHECK_EQ(http(port, "GET", "/v1/health").status, 200);
+
+    // --ui "" returns 404 on GET / and GET /index.html
+    CHECK_EQ(http(port, "GET", "/").status, 404);
+    CHECK_EQ(http(port, "GET", "/index.html").status, 404);
+
+    // OPTIONS without allowlist omits ACAO and never sends '*'
+    Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://evil.example"}});
+    CHECK_EQ(opt.status, 204);
+    CHECK(lower_str(opt.headers).find("access-control-allow-origin") == std::string::npos);
+    CHECK(opt.headers.find('*') == std::string::npos);
+
+    // Protected routes return 401 with WWW-Authenticate: Bearer and authentication_error JSON
+    const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat"})";
+    const std::string cmpl_body = R"({"prompt":"hi"})";
+    struct RouteCase { const char* method; const char* path; const char* body; };
+    RouteCase protected_routes[] = {
+        {"GET", "/v1/models", ""},
+        {"POST", "/v1/chat/completions", chat_body.c_str()},
+        {"POST", "/v1/completions", cmpl_body.c_str()},
+        {"GET", "/v1/stats", ""},
+        {"GET", "/v1/props", ""},
+    };
+    for (const auto& rc : protected_routes) {
+      Resp r = http(port, rc.method, rc.path, rc.body);
+      CHECK_EQ(r.status, 401);
+      CHECK(lower_str(r.headers).find("www-authenticate: bearer") != std::string::npos);
+      CHECK(json::parse_or_null(r.body)["error"]["type"].str() == "authentication_error");
+    }
+
+    // Wrong / prefix / non-Bearer tokens rejected
+    CHECK_EQ(http_hdr(port, "GET", "/v1/models", {{"Authorization", "Bearer test-secret-12"}}).status, 401);
+    CHECK_EQ(http_hdr(port, "GET", "/v1/models", {{"Authorization", "Bearer wrong"}}).status, 401);
+    CHECK_EQ(http_hdr(port, "GET", "/v1/models", {{"Authorization", "Basic dGVzdA=="}}).status, 401);
+
+    // Exact valid Bearer token accepted; custom model_name reported
+    const std::vector<std::pair<std::string, std::string>> auth_hdr = {{"Authorization", "Bearer test-secret-123"}};
+    Resp m = http_hdr(port, "GET", "/v1/models", auth_hdr);
+    CHECK_EQ(m.status, 200);
+    CHECK(json::parse_or_null(m.body)["data"][0]["id"].str() == "custom-model-v1");
+    Resp pr = http_hdr(port, "GET", "/v1/props", auth_hdr);
+    CHECK_EQ(pr.status, 200);
+    CHECK(json::parse_or_null(pr.body)["model"].str() == "custom-model-v1");
+    CHECK_EQ(http_hdr(port, "GET", "/v1/stats", auth_hdr).status, 200);
+    CHECK_EQ(http_hdr(port, "POST", "/v1/chat/completions", auth_hdr, chat_body).status, 200);
+    CHECK_EQ(http_hdr(port, "POST", "/v1/completions", auth_hdr, cmpl_body).status, 200);
+
+    // Streaming SSE omits ACAO by default
+    Resp sse = http_hdr(port, "POST", "/v1/completions", auth_hdr, R"({"prompt":"hi","stream":true})");
+    CHECK_EQ(sse.status, 200);
+    CHECK(lower_str(sse.headers).find("access-control-allow-origin") == std::string::npos);
+    CHECK(sse.headers.find('*') == std::string::npos);
+
+    srv.stop();
+  }
+
+  // 4. Scoped CORS allowlist (exact match + Vary: Origin + no '*' even if '*' in config)
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.cors_origins = {"https://app.example", "*"};
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    Resp ok = http_hdr(port, "GET", "/v1/models", {{"Origin", "https://app.example"}});
+    CHECK_EQ(ok.status, 200);
+    CHECK(ok.headers.find("Access-Control-Allow-Origin: https://app.example") != std::string::npos);
+    CHECK(ok.headers.find("Vary: Origin") != std::string::npos);
+
+    Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://app.example"}});
+    CHECK_EQ(opt.status, 204);
+    CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example") != std::string::npos);
+    CHECK(opt.headers.find("Vary: Origin") != std::string::npos);
+    CHECK(opt.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type") != std::string::npos);
+    CHECK(opt.headers.find('*') == std::string::npos);
+
+    Resp bad = http_hdr(port, "GET", "/v1/models", {{"Origin", "https://other.example"}});
+    CHECK_EQ(bad.status, 200);
+    CHECK(lower_str(bad.headers).find("access-control-allow-origin") == std::string::npos);
+
+    Resp star = http_hdr(port, "GET", "/v1/models", {{"Origin", "*"}});
+    CHECK_EQ(star.status, 200);
+    CHECK(lower_str(star.headers).find("access-control-allow-origin") == std::string::npos);
+
+    Resp sse = http_hdr(port, "POST", "/v1/completions", {{"Origin", "https://app.example"}},
+                        R"({"prompt":"hi","stream":true})");
+    CHECK_EQ(sse.status, 200);
+    CHECK(sse.headers.find("Access-Control-Allow-Origin: https://app.example") != std::string::npos);
+    CHECK(sse.headers.find("Vary: Origin") != std::string::npos);
+
+    srv.stop();
+  }
+
+  // 5. Strict IPv4 host parsing + localhost mapping + non-loopback stderr warning (no secret leak)
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.host = "localhost";
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    CHECK(srv.host() == "127.0.0.1");
+    CHECK(srv.is_loopback());
+    srv.stop();
+  }
+  for (const char* bad_host : {"not-an-ip", "999.1.2.3", ""}) {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.host = bad_host;
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    CHECK(!srv.start(&err));
+    CHECK(!err.empty());
+  }
+  {
+    int pfd[2];
+    CHECK_EQ(pipe(pfd), 0);
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    dup2(pfd[1], STDERR_FILENO);
+    close(pfd[1]);
+
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.host = "0.0.0.0";
+    cfg.api_key = "super-secret-never-log";
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    bool started = srv.start(&err);
+    fflush(stderr);
+    dup2(saved_stderr, STDERR_FILENO);
+    close(saved_stderr);
+
+    std::string captured;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(pfd[0], buf, sizeof buf)) > 0) captured.append(buf, (size_t)n);
+    close(pfd[0]);
+
+    CHECK(started);
+    CHECK(!srv.is_loopback());
+    CHECK(captured.find("WARNING") != std::string::npos);
+    CHECK(captured.find("0.0.0.0") != std::string::npos);
+    CHECK(captured.find("super-secret-never-log") == std::string::npos);
+    srv.stop();
+  }
+
+  // 6. Startup UI caching + oversized UI / non-regular UI rejection
+  {
+    std::string tmp_ui = "/tmp/macseek_test_ui_" + std::to_string(getpid()) + ".html";
+    {
+      std::ofstream out(tmp_ui, std::ios::binary);
+      out << "<html><body>cached-ui</body></html>";
+    }
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.ui_path = tmp_ui;
+    cfg.max_ui_bytes = 1024;
+    server::Server srv(*tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    // Delete file after start() to prove GET / serves from memory, not disk
+    unlink(tmp_ui.c_str());
+    Resp ui = http(srv.port(), "GET", "/");
+    CHECK_EQ(ui.status, 200);
+    CHECK(ui.body == "<html><body>cached-ui</body></html>");
+    srv.stop();
+
+    // Oversized UI fails safely at start()
+    {
+      std::ofstream out(tmp_ui, std::ios::binary);
+      out << std::string(2048, 'A');
+    }
+    server::Server srv_big(*tk, be, cfg);
+    err.clear();
+    CHECK(!srv_big.start(&err));
+    CHECK(!err.empty());
+    unlink(tmp_ui.c_str());
+
+    // Directory path as UI fails safely at start()
+    cfg.ui_path = "/tmp";
+    server::Server srv_dir(*tk, be, cfg);
+    err.clear();
+    CHECK(!srv_dir.start(&err));
+    CHECK(!err.empty());
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
+  test_server_hardening();
   std::string path = tok::default_gguf_path(), err;
   Timer t;
   auto tk = tok::Tokenizer::load_from_gguf(path, &err);

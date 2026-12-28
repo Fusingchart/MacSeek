@@ -52,12 +52,18 @@ struct Args {
       if (a == k) return true;
     return false;
   }
+  std::vector<std::string> get_all(const char* k) const {
+    std::vector<std::string> out;
+    for (auto& [a, b] : kv)
+      if (a == k) out.push_back(b);
+    return out;
+  }
 };
 
 // options that take a value
 bool takes_value(const std::string& a) {
   static const char* kv[] = {"-m", "--model", "--mmproj", "--engram", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
-                             "--effort", "--host", "--port", "--max-tokens"};
+                             "--effort", "--host", "--port", "--max-tokens", "--ui", "--model-id", "--api-key", "--cors-origin"};
   for (auto* k : kv)
     if (a == k) return true;
   return false;
@@ -271,7 +277,7 @@ int cmd_serve(const Args& a) {
   auto tk = load_tok(a);
   std::unique_ptr<server::Backend> backend;
   if (a.flag("--echo")) {
-    backend = std::make_unique<server::EchoBackend>(*tk);
+    backend = std::make_unique<server::EchoBackend>(*tk, a.get("--model-id", "macseek-echo"));
   } else {
     backend = ms::make_model_backend(*tk, a.get("--model-id", "deepseek-v4.1-flash"));
   }
@@ -279,6 +285,16 @@ int cmd_serve(const Args& a) {
   cfg.host = a.get("--host", "127.0.0.1");
   cfg.port = atoi(a.get("--port", "8080").c_str());
   if (a.has("--max-tokens")) cfg.default_max_tokens = atoi(a.get("--max-tokens").c_str());
+  if (a.has("--api-key")) {
+    cfg.api_key = a.get("--api-key");
+  } else if (const char* env_key = getenv("MACSEEK_API_KEY")) {
+    cfg.api_key = env_key;
+  }
+  if (a.has("--cors-origin")) {
+    for (const std::string& raw : a.get_all("--cors-origin")) server::append_cors_origins(cfg.cors_origins, raw);
+  } else if (const char* env_cors = getenv("MACSEEK_CORS_ORIGINS")) {
+    server::append_cors_origins(cfg.cors_origins, env_cors);
+  }
   {
     std::string src = __FILE__;   // <repo>/src/app/main.cpp -> <repo>/web/index.html
     std::string root = src.substr(0, src.rfind("/src/app/"));
@@ -287,8 +303,12 @@ int cmd_serve(const Args& a) {
   server::Server srv(*tk, *backend, cfg);
   std::string err;
   if (!srv.start(&err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
-  fprintf(stderr, "macseek: serving %s on http://%s:%d/v1\n", backend->model_id().c_str(), cfg.host.c_str(),
-          srv.port());
+  fprintf(stderr, "macseek: serving %s on http://%s:%d/v1%s\n", backend->model_id().c_str(), srv.host().c_str(),
+          srv.port(), cfg.api_key.empty() ? "" : " (auth enabled)");
+  if (!srv.is_loopback()) {
+    fprintf(stderr, "macseek: WARNING: server is exposed on non-loopback host %s%s\n", srv.host().c_str(),
+            cfg.api_key.empty() ? " with no API key authentication" : "");
+  }
   g_server = &srv;
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
@@ -308,7 +328,8 @@ void usage() {
           "  tokenize     text -> token ids (llama-tokenize compatible output)\n"
           "  detok        token ids -> text\n"
           "  chat-format  render a chat request with the DeepSeek V4.1 template\n"
-          "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --max-tokens, --ui, --echo)\n"
+          "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --max-tokens, --model-id, "
+          "--ui, --api-key, --cors-origin, --echo)\n"
           "  gen | bench | logits | snapshot   (integration hooks)\n");
 }
 
