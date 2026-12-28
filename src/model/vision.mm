@@ -1,16 +1,22 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <dispatch/dispatch.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "model/vision.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <string_view>
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
@@ -60,7 +66,36 @@ void hash128_bytes(const uint8_t* data, size_t len, uint64_t& out_lo, uint64_t& 
   out_hi = h2;
 }
 
-bool base64_decode(const std::string& in, std::vector<uint8_t>& out) {
+bool is_allowed_image_uti(CFStringRef uti) {
+  if (!uti) return false;
+  static const CFStringRef kAllowedUtis[] = {
+      CFSTR("public.png"),
+      CFSTR("public.jpeg"),
+      CFSTR("org.webmproject.webp"),
+      CFSTR("com.compuserve.gif"),
+      CFSTR("public.heic"),
+      CFSTR("com.microsoft.bmp"),
+  };
+  for (CFStringRef allowed : kAllowedUtis) {
+    if (CFStringCompare(uti, allowed, 0) == kCFCompareEqualTo) return true;
+  }
+  return false;
+}
+
+bool check_allowed_image_source_uti(CGImageSourceRef src, std::string* err) {
+  CFStringRef uti = CGImageSourceGetType(src);
+  if (is_allowed_image_uti(uti)) return true;
+  if (err) {
+    NSString* ns_uti = (__bridge NSString*)uti;
+    const char* utf8 = ns_uti ? [ns_uti UTF8String] : nullptr;
+    std::string name = utf8 ? utf8 : "unknown";
+    *err = "unsupported image format (" + name + "); allowed: PNG, JPEG, WebP, GIF, HEIC, BMP";
+  }
+  return false;
+}
+
+bool base64_decode(std::string_view in, std::vector<uint8_t>& out, size_t max_out_bytes,
+                   bool* over_budget = nullptr) {
   static const int8_t kLut[256] = {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
@@ -70,21 +105,74 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out) {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  if (over_budget) *over_budget = false;
   out.clear();
-  out.reserve((in.size() * 3) / 4);
+  const size_t est_bytes = (in.size() / 4) * 3 + 3;
+  out.reserve(std::min(est_bytes, max_out_bytes));
   uint32_t val = 0;
-  int bits = -8;
+  int quantum = 0;
+  int pad = 0;
   for (unsigned char c : in) {
     int8_t d = kLut[c];
     if (d == -2) continue;  // whitespace
-    if (d == -3) break;     // '=' padding
-    if (d < 0) return false;
-    val = (val << 6) | (uint32_t)d;
-    bits += 6;
-    if (bits >= 0) {
-      out.push_back((uint8_t)((val >> bits) & 0xFFu));
-      bits -= 8;
+    if (d == -3) {          // '=' padding
+      pad++;
+      if (pad > 2) {
+        out.clear();
+        return false;
+      }
+      continue;
     }
+    if (d < 0 || pad > 0) {
+      out.clear();
+      return false;
+    }
+    val = (val << 6) | (uint32_t)d;
+    quantum++;
+    if (quantum == 4) {
+      if (out.size() + 3 > max_out_bytes) {
+        out.clear();
+        if (over_budget) *over_budget = true;
+        return false;
+      }
+      out.push_back((uint8_t)((val >> 16) & 0xFFu));
+      out.push_back((uint8_t)((val >> 8) & 0xFFu));
+      out.push_back((uint8_t)(val & 0xFFu));
+      val = 0;
+      quantum = 0;
+    }
+  }
+  if (quantum == 0) {
+    if (pad != 0) {
+      out.clear();
+      return false;
+    }
+  } else if (quantum == 1) {
+    out.clear();
+    return false;
+  } else if (quantum == 2) {
+    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 1 > max_out_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 4) & 0xFFu));
+  } else if (quantum == 3) {
+    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 2 > max_out_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 10) & 0xFFu));
+    out.push_back((uint8_t)((val >> 2) & 0xFFu));
   }
   return !out.empty();
 }
@@ -133,44 +221,109 @@ ResampleCoeffs make_bicubic_coeffs(int in_size, int out_size) {
   return c;
 }
 
-// Separable RGB8 bicubic resize matching PIL.Image.resize(..., BICUBIC)
-void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
-  if (in_w == out_w && in_h == out_h) {
-    memcpy(dst, src, (size_t)in_w * in_h * 3);
-    return;
-  }
-  ResampleCoeffs cx = make_bicubic_coeffs(in_w, out_w);
-  ResampleCoeffs cy = make_bicubic_coeffs(in_h, out_h);
-  std::vector<uint8_t> horiz((size_t)in_h * out_w * 3);
-  for (int y = 0; y < in_h; y++) {
-    const uint8_t* srow = src + (size_t)y * in_w * 3;
-    uint8_t* drow = horiz.data() + (size_t)y * out_w * 3;
+constexpr uint64_t kResizeParallelPixelThreshold = 65536ull;
+
+void resize_horiz_rows(const uint8_t* __restrict__ src, uint8_t* __restrict__ horiz,
+                       int in_w, int out_w, int y0, int y1,
+                       const int* __restrict__ bounds, const float* __restrict__ kk, int ksize) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const size_t in_stride = (size_t)in_w * 3;
+  const size_t out_stride = (size_t)out_w * 3;
+  for (int y = y0; y < y1; y++) {
+    const uint8_t* __restrict__ srow = src + (size_t)y * in_stride;
+    uint8_t* __restrict__ drow = horiz + (size_t)y * out_stride;
     for (int xx = 0; xx < out_w; xx++) {
-      const int xmin = cx.bounds[xx * 2 + 0];
-      const int cnt = cx.bounds[xx * 2 + 1];
-      const float* k = cx.kk.data() + (size_t)xx * cx.ksize;
+      const int xmin = bounds[xx * 2 + 0];
+      const int cnt = bounds[xx * 2 + 1];
+      const float* __restrict__ k = kk + (size_t)xx * ksize;
       float r = 0.f, g = 0.f, b = 0.f;
-      for (int i = 0; i < cnt; i++) {
-        const uint8_t* p = srow + (size_t)(xmin + i) * 3;
+      const uint8_t* __restrict__ p = srow + (size_t)xmin * 3;
+      for (int i = 0; i < cnt; i++, p += 3) {
         const float w = k[i];
-        r += w * p[0]; g += w * p[1]; b += w * p[2];
+        r += w * (float)p[0];
+        g += w * (float)p[1];
+        b += w * (float)p[2];
       }
       drow[xx * 3 + 0] = (uint8_t)std::clamp((int)std::floor(r + 0.5f), 0, 255);
       drow[xx * 3 + 1] = (uint8_t)std::clamp((int)std::floor(g + 0.5f), 0, 255);
       drow[xx * 3 + 2] = (uint8_t)std::clamp((int)std::floor(b + 0.5f), 0, 255);
     }
   }
-  for (int yy = 0; yy < out_h; yy++) {
-    const int ymin = cy.bounds[yy * 2 + 0];
-    const int cnt = cy.bounds[yy * 2 + 1];
-    const float* k = cy.kk.data() + (size_t)yy * cy.ksize;
-    uint8_t* drow = dst + (size_t)yy * out_w * 3;
-    for (int xx = 0; xx < out_w * 3; xx++) {
-      float acc = 0.f;
-      for (int i = 0; i < cnt; i++) {
-        acc += k[i] * horiz[((size_t)(ymin + i) * out_w * 3) + xx];
+}
+
+void resize_vert_rows(const uint8_t* __restrict__ horiz, uint8_t* __restrict__ dst,
+                      int out_w, int y0, int y1,
+                      const int* __restrict__ bounds, const float* __restrict__ kk, int ksize) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const size_t row_bytes = (size_t)out_w * 3;
+  std::vector<float> acc_buf(row_bytes);
+  float* __restrict__ acc = acc_buf.data();
+  for (int yy = y0; yy < y1; yy++) {
+    const int ymin = bounds[yy * 2 + 0];
+    const int cnt = bounds[yy * 2 + 1];
+    const float* __restrict__ k = kk + (size_t)yy * ksize;
+    uint8_t* __restrict__ drow = dst + (size_t)yy * row_bytes;
+    if (cnt <= 0) {
+      memset(drow, 0, row_bytes);
+      continue;
+    }
+    {
+      const float w0 = k[0];
+      const uint8_t* __restrict__ srow0 = horiz + (size_t)ymin * row_bytes;
+      size_t xx = 0;
+#if defined(__ARM_NEON)
+      const float32x4_t vw0 = vdupq_n_f32(w0);
+      for (; xx + 16 <= row_bytes; xx += 16) {
+        const uint8x16_t u8 = vld1q_u8(srow0 + xx);
+        const uint16x8_t u16_lo = vmovl_u8(vget_low_u8(u8));
+        const uint16x8_t u16_hi = vmovl_u8(vget_high_u8(u8));
+        vst1q_f32(acc + xx +  0, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))),  vw0));
+        vst1q_f32(acc + xx +  4, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo))), vw0));
+        vst1q_f32(acc + xx +  8, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))),  vw0));
+        vst1q_f32(acc + xx + 12, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi))), vw0));
       }
-      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc + 0.5f), 0, 255);
+#endif
+      for (; xx < row_bytes; xx++) acc[xx] = w0 * (float)srow0[xx];
+    }
+    for (int i = 1; i < cnt; i++) {
+      const float w = k[i];
+      const uint8_t* __restrict__ srow = horiz + (size_t)(ymin + i) * row_bytes;
+      size_t xx = 0;
+#if defined(__ARM_NEON)
+      const float32x4_t vw = vdupq_n_f32(w);
+      for (; xx + 16 <= row_bytes; xx += 16) {
+        const uint8x16_t u8 = vld1q_u8(srow + xx);
+        const uint16x8_t u16_lo = vmovl_u8(vget_low_u8(u8));
+        const uint16x8_t u16_hi = vmovl_u8(vget_high_u8(u8));
+        vst1q_f32(acc + xx +  0, vaddq_f32(vld1q_f32(acc + xx +  0), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))),  vw)));
+        vst1q_f32(acc + xx +  4, vaddq_f32(vld1q_f32(acc + xx +  4), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo))), vw)));
+        vst1q_f32(acc + xx +  8, vaddq_f32(vld1q_f32(acc + xx +  8), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))),  vw)));
+        vst1q_f32(acc + xx + 12, vaddq_f32(vld1q_f32(acc + xx + 12), vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi))), vw)));
+      }
+#endif
+      for (; xx < row_bytes; xx++) acc[xx] += w * (float)srow[xx];
+    }
+    size_t xx = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t v255  = vdupq_n_f32(255.0f);
+    for (; xx + 16 <= row_bytes; xx += 16) {
+      const float32x4_t f0 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  0), vhalf))));
+      const float32x4_t f1 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  4), vhalf))));
+      const float32x4_t f2 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx +  8), vhalf))));
+      const float32x4_t f3 = vmaxq_f32(vzero, vminq_f32(v255, vrndmq_f32(vaddq_f32(vld1q_f32(acc + xx + 12), vhalf))));
+      const uint16x8_t lo16 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f0)), vmovn_u32(vcvtq_u32_f32(f1)));
+      const uint16x8_t hi16 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f2)), vmovn_u32(vcvtq_u32_f32(f3)));
+      vst1q_u8(drow + xx, vcombine_u8(vmovn_u16(lo16), vmovn_u16(hi16)));
+    }
+#endif
+    for (; xx < row_bytes; xx++) {
+      drow[xx] = (uint8_t)std::clamp((int)std::floor(acc[xx] + 0.5f), 0, 255);
     }
   }
 }
@@ -297,6 +450,53 @@ struct VisPso {
 
 }  // namespace
 
+// Separable RGB8 bicubic resize matching PIL.Image.resize(..., BICUBIC)
+void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h) {
+  if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return;
+  if (in_w == out_w && in_h == out_h) {
+    memcpy(dst, src, (size_t)in_w * (size_t)in_h * 3);
+    return;
+  }
+  ResampleCoeffs cx = make_bicubic_coeffs(in_w, out_w);
+  ResampleCoeffs cy = make_bicubic_coeffs(in_h, out_h);
+  std::vector<uint8_t> horiz((size_t)in_h * (size_t)out_w * 3);
+
+  uint8_t* horiz_ptr = horiz.data();
+  const int* cx_bounds = cx.bounds.data();
+  const float* cx_kk = cx.kk.data();
+  const int cx_ksize = cx.ksize;
+  const int* cy_bounds = cy.bounds.data();
+  const float* cy_kk = cy.kk.data();
+  const int cy_ksize = cy.ksize;
+
+  const uint64_t work_pixels = std::max((uint64_t)in_w * (uint64_t)in_h, (uint64_t)out_w * (uint64_t)out_h);
+  const bool use_parallel = work_pixels >= kResizeParallelPixelThreshold;
+
+  const int h_blk = std::max(16, (in_h + 31) / 32);
+  const size_t h_chunks = (size_t)((in_h + h_blk - 1) / h_blk);
+  if (!use_parallel || h_chunks <= 1) {
+    resize_horiz_rows(src, horiz_ptr, in_w, out_w, 0, in_h, cx_bounds, cx_kk, cx_ksize);
+  } else {
+    dispatch_apply(h_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+      const int y0 = (int)bi * h_blk;
+      const int y1 = std::min(in_h, y0 + h_blk);
+      resize_horiz_rows(src, horiz_ptr, in_w, out_w, y0, y1, cx_bounds, cx_kk, cx_ksize);
+    });
+  }
+
+  const int v_blk = std::max(16, (out_h + 31) / 32);
+  const size_t v_chunks = (size_t)((out_h + v_blk - 1) / v_blk);
+  if (!use_parallel || v_chunks <= 1) {
+    resize_vert_rows(horiz_ptr, dst, out_w, 0, out_h, cy_bounds, cy_kk, cy_ksize);
+  } else {
+    dispatch_apply(v_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+      const int y0 = (int)bi * v_blk;
+      const int y1 = std::min(out_h, y0 + v_blk);
+      resize_vert_rows(horiz_ptr, dst, out_w, y0, y1, cy_bounds, cy_kk, cy_ksize);
+    });
+  }
+}
+
 VisionLimits VisionLimits::from_env() {
   VisionLimits l;
   l.max_images_per_request = (int)std::max<int64_t>(1, env_int("MACSEEK_VISION_MAX_IMAGES", l.max_images_per_request));
@@ -344,24 +544,39 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   Gguf g(mmproj_path);
   auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
   ve->path_ = mmproj_path;
-  ve->n_layers_ = (int)g.get_i64("clip.vision.block_count", 32);
-  ve->dim_ = (int)g.get_i64("clip.vision.embedding_length", 1024);
-  ve->n_heads_ = (int)g.get_i64("clip.vision.attention.head_count", 16);
-  ve->inter_dim_ = (int)g.get_i64("clip.vision.feed_forward_length", 2816);
-  ve->patch_size_ = (int)g.get_i64("clip.vision.patch_size", 14);
-  ve->proj_dim_ = (int)g.get_i64("clip.vision.projection_dim", 5120);
-  ve->downsample_ = (int)g.get_i64("clip.vision.projector.scale_factor", 3);
-  ve->min_pixels_ = (int)g.get_i64("clip.vision.image_min_pixels", 295936);
+  const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
+  const int64_t dim = g.get_i64("clip.vision.embedding_length", 1024);
+  const int64_t n_heads = g.get_i64("clip.vision.attention.head_count", 16);
+  const int64_t inter_dim = g.get_i64("clip.vision.feed_forward_length", 2816);
+  const int64_t patch_size = g.get_i64("clip.vision.patch_size", 14);
+  const int64_t proj_dim = g.get_i64("clip.vision.projection_dim", 5120);
+  const int64_t downsample = g.get_i64("clip.vision.projector.scale_factor", 3);
+  const int64_t min_pixels = g.get_i64("clip.vision.image_min_pixels", 295936);
   ve->max_n_token_ = 1024;
   ve->eps_ = (float)g.get_f64("clip.vision.attention.layer_norm_epsilon", 1e-6);
   ve->rope_theta_ = 10000.0f;
   ve->limits_ = VisionLimits::from_env();
 
-  if (ve->dim_ <= 0 || ve->dim_ % 128 != 0 || ve->n_heads_ * 64 != ve->dim_ ||
-      ve->inter_dim_ <= 0 || ve->inter_dim_ % 64 != 0 || ve->proj_dim_ <= 0 || ve->proj_dim_ % 64 != 0) {
+  if (n_layers <= 0 || n_layers > 256 || patch_size <= 0 || patch_size > 256 ||
+      downsample <= 0 || downsample > 16 || min_pixels < 0 || min_pixels > 100000000LL) {
+    if (err) *err = "mmproj metadata out of supported bounds";
+    return nullptr;
+  }
+  if (dim <= 0 || dim > 65536 || dim % 128 != 0 || n_heads <= 0 || n_heads * 64 != dim ||
+      inter_dim <= 0 || inter_dim > 262144 || inter_dim % 64 != 0 ||
+      proj_dim <= 0 || proj_dim > 65536 || proj_dim % 64 != 0) {
     if (err) *err = "mmproj dimensions unsupported by Metal ViT kernels";
     return nullptr;
   }
+
+  ve->n_layers_ = (int)n_layers;
+  ve->dim_ = (int)dim;
+  ve->n_heads_ = (int)n_heads;
+  ve->inter_dim_ = (int)inter_dim;
+  ve->patch_size_ = (int)patch_size;
+  ve->proj_dim_ = (int)proj_dim;
+  ve->downsample_ = (int)downsample;
+  ve->min_pixels_ = (int)min_pixels;
 
   const size_t D = (size_t)ve->dim_;
   const size_t I = (size_t)ve->inter_dim_;
@@ -560,6 +775,10 @@ bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& 
       if (err) *err = "unsupported or corrupted image data";
       return false;
     }
+    if (!check_allowed_image_source_uti(src, err)) {
+      CFRelease(src);
+      return false;
+    }
     if (CGImageSourceGetCount(src) < 1) {
       CFRelease(src);
       if (err) *err = "unsupported or empty image container";
@@ -656,29 +875,35 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
       if (err) *err = "unsupported or corrupted image data";
       return false;
     }
+    if (!check_allowed_image_source_uti(src, err)) {
+      CFRelease(src);
+      return false;
+    }
     CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)dec_opts);
     CFRelease(src);
     if (!cg) {
       if (err) *err = "failed to decode image frame";
       return false;
     }
-    orig_w = (int)CGImageGetWidth(cg);
-    orig_h = (int)CGImageGetHeight(cg);
-    if (orig_w <= 0 || orig_h <= 0) {
+    const size_t raw_w = CGImageGetWidth(cg);
+    const size_t raw_h = CGImageGetHeight(cg);
+    if (raw_w == 0 || raw_h == 0) {
       CGImageRelease(cg);
       if (err) *err = "decoded image has invalid dimensions";
       return false;
     }
-    if (orig_w > limits_.max_image_edge || orig_h > limits_.max_image_edge ||
-        (uint64_t)orig_w > eff_max_pixels / (uint64_t)orig_h) {
+    if (limits_.max_image_edge <= 0 || raw_w > (size_t)limits_.max_image_edge ||
+        raw_h > (size_t)limits_.max_image_edge || (uint64_t)raw_w > eff_max_pixels / (uint64_t)raw_h) {
       CGImageRelease(cg);
       if (over_budget) *over_budget = true;
       if (err) {
-        *err = "decoded image dimensions (" + std::to_string(orig_w) + "x" + std::to_string(orig_h) +
+        *err = "decoded image dimensions (" + std::to_string(raw_w) + "x" + std::to_string(raw_h) +
                ") exceed vision budget";
       }
       return false;
     }
+    orig_w = (int)raw_w;
+    orig_h = (int)raw_h;
     std::vector<uint8_t> rgba((size_t)orig_w * orig_h * 4, 0);  // zero-filled = black background for alpha->RGB
     CGColorSpaceRef img_cs = CGImageGetColorSpace(cg);
     CGColorSpaceRef cs = (img_cs && CGColorSpaceGetNumberOfComponents(img_cs) == 3)
@@ -1089,25 +1314,39 @@ std::shared_ptr<const EncodedImageSpan> VisionEncoder::encode_json_block(const j
         if (err) *err = "base64 image payload exceeds compressed size limit";
         return false;
       }
-      if (!base64_decode(url, out)) {
-        if (err) *err = "invalid base64 image data";
+      bool b64_over = false;
+      if (!base64_decode(url, out, limits_.max_image_bytes, &b64_over)) {
+        if (b64_over) {
+          if (over_budget) *over_budget = true;
+          if (err) *err = "base64 image payload exceeds compressed size limit";
+        } else if (err) {
+          *err = "invalid base64 image data";
+        }
         return false;
       }
       return true;
     }
     if (url.rfind("data:", 0) == 0) {
-      size_t comma = url.find(',');
-      if (comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) {
+      const std::string_view url_sv(url);
+      const size_t comma = url_sv.find(',');
+      if (comma == std::string_view::npos || url_sv.substr(0, comma).find(";base64") == std::string_view::npos) {
         if (err) *err = "unsupported data: image URL (expected ;base64,)";
         return false;
       }
-      if (url.size() - (comma + 1) > max_b64_chars) {
+      const std::string_view payload = url_sv.substr(comma + 1);
+      if (payload.size() > max_b64_chars) {
         if (over_budget) *over_budget = true;
         if (err) *err = "data: image URL exceeds compressed size limit";
         return false;
       }
-      if (!base64_decode(url.substr(comma + 1), out)) {
-        if (err) *err = "invalid base64 payload in data: image URL";
+      bool b64_over = false;
+      if (!base64_decode(payload, out, limits_.max_image_bytes, &b64_over)) {
+        if (b64_over) {
+          if (over_budget) *over_budget = true;
+          if (err) *err = "data: image URL exceeds compressed size limit";
+        } else if (err) {
+          *err = "invalid base64 payload in data: image URL";
+        }
         return false;
       }
       return true;
