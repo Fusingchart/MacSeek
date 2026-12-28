@@ -117,6 +117,11 @@ class MockElement extends MockNode {
         else set.delete(cls);
         this.className = [...set].join(" ");
       },
+      remove: (...classes) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const cls of classes) set.delete(cls);
+        this.className = [...set].join(" ");
+      },
       contains: (cls) => this.className.split(/\s+/).includes(cls),
     };
   }
@@ -277,7 +282,7 @@ function createHarness(initialMsgs = []) {
     navigator: {
       clipboard: { writeText: async (t) => copied.push(t) },
     },
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
