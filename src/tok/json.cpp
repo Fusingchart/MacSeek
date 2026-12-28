@@ -5,12 +5,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <unordered_map>
 
 namespace ms::json {
 
 static const Value kNull;
 
-Value::Value(long long v) : t_(Type::Number), is_int_(true), n_((double)v), s_(std::to_string(v)) {}
+Value::Value(long long v)
+    : t_(Type::Number), is_int_(true), has_i64_(true), i_((int64_t)v), n_((double)v), s_(std::to_string(v)) {}
 Value::Value(double v) : t_(Type::Number), is_int_(false), n_(v), s_(py_float_repr(v)) {}
 
 Value Value::number_text(std::string text, double v, bool is_int) {
@@ -19,14 +22,33 @@ Value Value::number_text(std::string text, double v, bool is_int) {
   r.n_ = v;
   r.is_int_ = is_int;
   r.s_ = std::move(text);
+  if (is_int) {
+    int64_t iv = 0;
+    auto [ptr, ec] = std::from_chars(r.s_.data(), r.s_.data() + r.s_.size(), iv);
+    if (ec == std::errc{} && ptr == r.s_.data() + r.s_.size()) {
+      r.i_ = iv;
+      r.has_i64_ = true;
+    }
+  }
   return r;
+}
+
+long long Value::as_int(long long d) const {
+  if (t_ != Type::Number) return d;
+  if (is_int_) return has_i64_ ? (long long)i_ : d;
+  if (!std::isfinite(n_)) return d;
+  // Exact UB-free bounds for 64-bit signed integer: [-2^63, 2^63).
+  constexpr double kMinI64 = -9223372036854775808.0;
+  constexpr double kMaxI64Excl = 9223372036854775808.0;
+  if (n_ < kMinI64 || n_ >= kMaxI64Excl) return d;
+  return (long long)n_;
 }
 
 bool Value::truthy() const {
   switch (t_) {
     case Type::Null: return false;
     case Type::Bool: return b_;
-    case Type::Number: return n_ != 0;
+    case Type::Number: return has_i64_ ? (i_ != 0) : (n_ != 0);
     case Type::String: return !s_.empty();
     case Type::Array: return !a_.empty();
     case Type::Object: return !o_.empty();
@@ -52,10 +74,12 @@ const Value& Value::operator[](std::string_view k) const {
 }
 void Value::set(std::string_view k, Value v) {
   if (t_ == Type::Null) t_ = Type::Object;
+  if (t_ != Type::Object) return;
   if (Value* p = find(k)) { *p = std::move(v); return; }
   o_.emplace_back(std::string(k), std::move(v));
 }
 void Value::erase(std::string_view k) {
+  if (t_ != Type::Object) return;
   for (size_t i = 0; i < o_.size(); i++)
     if (o_[i].first == k) { o_.erase(o_.begin() + (long)i); return; }
 }
@@ -166,7 +190,9 @@ struct Parser {
   const char* b;
   const char* e;
   std::string err;
+  ParseOptions opt;
   int depth = 0;
+  size_t nodes = 0;
 
   bool fail(const char* m) {
     if (err.empty()) err = std::string(m) + " at offset " + std::to_string(p - b);
@@ -198,10 +224,11 @@ struct Parser {
     p++;  // opening quote
     while (true) {
       const char* q = p;
-      while (q < e && *q != '"' && *q != '\\') q++;
+      while (q < e && *q != '"' && *q != '\\' && static_cast<unsigned char>(*q) >= 0x20) q++;
       s.append(p, q);
       p = q;
       if (p >= e) return fail("unterminated string");
+      if (static_cast<unsigned char>(*p) < 0x20) return fail("unescaped control character");
       if (*p == '"') { p++; return true; }
       p++;  // backslash
       if (p >= e) return fail("bad escape");
@@ -218,13 +245,15 @@ struct Parser {
         case 'u': {
           uint32_t cp;
           if (!hex4(cp)) return false;
-          if (cp >= 0xD800 && cp < 0xDC00 && e - p >= 6 && p[0] == '\\' && p[1] == 'u') {
-            const char* save = p;
+          if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (e - p < 6 || p[0] != '\\' || p[1] != 'u') return fail("lone high surrogate");
             p += 2;
             uint32_t lo;
             if (!hex4(lo)) return false;
-            if (lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-            else p = save;
+            if (lo < 0xDC00 || lo > 0xDFFF) return fail("lone high surrogate");
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            return fail("lone low surrogate");
           }
           put_utf8(s, cp);
           break;
@@ -237,33 +266,39 @@ struct Parser {
     const char* s = p;
     bool is_int = true;
     if (p < e && *p == '-') p++;
-    if (e - p >= 8 && memcmp(p, "Infinity", 8) == 0) {
+    if (opt.allow_non_finite && e - p >= 8 && memcmp(p, "Infinity", 8) == 0) {
       p += 8;
       out = Value(*s == '-' ? -INFINITY : INFINITY);
       return true;
     }
     if (p >= e || !(*p >= '0' && *p <= '9')) return fail("bad number");
-    while (p < e && *p >= '0' && *p <= '9') p++;
+    if (*p == '0') {
+      p++;
+      if (p < e && *p >= '0' && *p <= '9') return fail("leading zero in number");
+    } else {
+      while (p < e && *p >= '0' && *p <= '9') p++;
+    }
     if (p < e && *p == '.') {
       is_int = false;
       p++;
+      if (p >= e || !(*p >= '0' && *p <= '9')) return fail("trailing decimal point");
       while (p < e && *p >= '0' && *p <= '9') p++;
     }
     if (p < e && (*p == 'e' || *p == 'E')) {
       is_int = false;
       p++;
       if (p < e && (*p == '+' || *p == '-')) p++;
+      if (p >= e || !(*p >= '0' && *p <= '9')) return fail("empty exponent");
       while (p < e && *p >= '0' && *p <= '9') p++;
     }
     std::string text(s, p);
     double v = strtod(text.c_str(), nullptr);
     if (is_int) {
       // Python int(): strip "-0" sign and keep arbitrary precision text
-      size_t i = text[0] == '-' ? 1 : 0;
-      bool all_zero = text.find_first_not_of('0', i) == std::string::npos;
-      if (all_zero) text = "0";
-      out = Value::number_text(text, v, true);
+      if (text == "-0") text = "0";
+      out = Value::number_text(std::move(text), v, true);
     } else {
+      if (!opt.allow_non_finite && !std::isfinite(v)) return fail("number out of range");
       out = Value::number_text(py_float_repr(v), v, false);
     }
     return true;
@@ -271,7 +306,10 @@ struct Parser {
   bool value(Value& out) {
     ws();
     if (p >= e) return fail("unexpected end");
-    if (++depth > 512) return fail("nesting too deep");
+    if (nodes >= opt.max_nodes) return fail("too many JSON nodes");
+    nodes++;
+    if (depth >= opt.max_depth) return fail("nesting too deep");
+    depth++;
     bool ok = true;
     char c = *p;
     if (c == '{') {
@@ -280,6 +318,7 @@ struct Parser {
       ws();
       if (p < e && *p == '}') { p++; }
       else {
+        std::unordered_map<std::string, size_t> key_idx;
         while (true) {
           ws();
           if (p >= e || *p != '"') { ok = fail("expected key"); break; }
@@ -290,7 +329,14 @@ struct Parser {
           p++;
           Value v;
           if (!value(v)) { ok = false; break; }
-          out.set(k, std::move(v));  // duplicate keys: last wins (Python)
+          auto it = key_idx.find(k);
+          if (it != key_idx.end()) {
+            out.obj()[it->second].second = std::move(v);  // duplicate keys: last wins (Python)
+          } else {
+            size_t idx = out.obj().size();
+            key_idx.emplace(k, idx);
+            out.obj().emplace_back(std::move(k), std::move(v));
+          }
           ws();
           if (p < e && *p == ',') { p++; continue; }
           if (p < e && *p == '}') { p++; break; }
@@ -322,14 +368,14 @@ struct Parser {
     } else if (c == 't' && e - p >= 4 && memcmp(p, "true", 4) == 0) { p += 4; out = Value(true); }
     else if (c == 'f' && e - p >= 5 && memcmp(p, "false", 5) == 0) { p += 5; out = Value(false); }
     else if (c == 'n' && e - p >= 4 && memcmp(p, "null", 4) == 0) { p += 4; out = Value(); }
-    else if (c == 'N' && e - p >= 3 && memcmp(p, "NaN", 3) == 0) { p += 3; out = Value(NAN); }
-    else if (c == '-' || c == 'I' || (c >= '0' && c <= '9')) {
-      if (c == 'I') {
-        if (e - p >= 8 && memcmp(p, "Infinity", 8) == 0) { p += 8; out = Value(INFINITY); }
-        else ok = fail("bad literal");
-      } else {
-        ok = number(out);
-      }
+    else if (opt.allow_non_finite && c == 'N' && e - p >= 3 && memcmp(p, "NaN", 3) == 0) {
+      p += 3;
+      out = Value(NAN);
+    } else if (opt.allow_non_finite && c == 'I' && e - p >= 8 && memcmp(p, "Infinity", 8) == 0) {
+      p += 8;
+      out = Value(INFINITY);
+    } else if (c == '-' || (c >= '0' && c <= '9')) {
+      ok = number(out);
     } else {
       ok = fail("unexpected character");
     }
@@ -339,8 +385,8 @@ struct Parser {
 };
 }  // namespace
 
-bool parse(std::string_view text, Value& out, std::string* err) {
-  Parser ps{text.data(), text.data(), text.data() + text.size(), {}};
+bool parse(std::string_view text, Value& out, std::string* err, const ParseOptions& opt) {
+  Parser ps{text.data(), text.data(), text.data() + text.size(), {}, opt};
   bool ok = ps.value(out);
   if (ok) {
     ps.ws();

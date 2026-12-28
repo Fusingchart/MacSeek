@@ -27,7 +27,7 @@ struct ModelOptions {
   double arena_gb = 0;         // expert arena; 0 = auto (memguard, <= 40 GiB). env MACSEEK_ARENA_GB
   int max_chunk = 4096;        // prefill chunk (<= attn max_chunk)
   int max_logits_rows = 1024;  // rows of full logits a prefill call may return
-  bool actq_out = true;        // fp8 sim of the attention output before wo_a (reference act_quant). env MACSEEK_ACTQ_OUT
+  bool actq_out = false;       // fp8 sim of the attention output before wo_a (reference act_quant). env MACSEEK_ACTQ_OUT
   int moe_group = 64;          // prefill: experts per MoE group (must fit the cache comfortably). env MACSEEK_MOE_GROUP
   bool verbose = true;
   static ModelOptions from_env();
@@ -54,6 +54,20 @@ struct MemState {
   std::vector<char> hasher;
   std::vector<std::vector<char>> spans;
   size_t bytes() const { size_t b = hasher.size(); for (auto& s : spans) b += s.size(); return b; }
+};
+
+// Lightweight O(1) rollback checkpoint for an active conversation cut point: snapshots only the rolling window
+// rings win[0..39] (5.00 MiB), compressor partial states cst[0..3] (28 KiB), EngramHasher::State, position, and
+// kv_epoch_. Append-only ckv[0..3] and ikey[0..3] rows remain in place; rollback validates epoch == kv_epoch_ and
+// pos_ >= pos, increments kv_epoch_ (invalidating checkpoints from discarded branches), and updates ckpt.epoch to
+// the new kv_epoch_ so repeated rollbacks to the same cut point stay valid.
+struct RollbackCheckpoint {
+  int pos = 0;
+  uint64_t epoch = 0;
+  std::vector<char> hasher;
+  std::vector<char> win;  // concatenated win[0..39] (5,242,880 B)
+  std::vector<char> cst;  // concatenated cst[0..3] (28,672 B)
+  size_t bytes() const { return hasher.size() + win.size() + cst.size(); }
 };
 
 // GPU top-k sampling result (avoids copying 517 KB of logits and sorting 129K floats on CPU in serve mode).
@@ -125,6 +139,9 @@ class Model {
   bool load_state(const std::string& path);
   std::shared_ptr<MemState> snapshot() const;
   bool restore(const MemState& s);
+  std::shared_ptr<RollbackCheckpoint> checkpoint() const;
+  bool rollback(RollbackCheckpoint& ckpt);
+  uint64_t kv_epoch() const { return kv_epoch_; }
   int max_pos() const;
   // called after each prefill chunk with (tokens done, tokens total) of the current prefill() call
   void set_progress(std::function<void(int, int)> f) { progress_ = std::move(f); }
@@ -140,6 +157,7 @@ class Model {
   Config cfg_;
   ModelOptions o_;
   int pos_ = 0;
+  uint64_t kv_epoch_ = 0;
   float last_margin_ = 0.f;
   DecodeProfile prof_;
   PrefillProfile pprof_;
@@ -182,5 +200,9 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos);
 bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
                    const std::function<void()>& before_mutate = {});
+std::shared_ptr<RollbackCheckpoint> checkpoint_state(const attn::State& ast, const EngramHasher::State& hs, int pos,
+                                                     uint64_t kv_epoch);
+bool rollback_state(RollbackCheckpoint& ckpt, attn::State& ast, EngramHasher::State& hs, int& pos, uint64_t& kv_epoch,
+                    const std::function<void()>& before_mutate = {});
 
 }  // namespace ms::ds41
