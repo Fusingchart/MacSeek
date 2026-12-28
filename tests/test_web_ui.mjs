@@ -228,7 +228,7 @@ function createHarness(initialMsgs = []) {
     "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
     "togglesettings", "main", "composer", "input", "send", "hint-left",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
-    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
+    "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "f-api-key", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -315,7 +315,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, refreshStats, loadProps, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -689,4 +689,58 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("API key input sends Bearer auth header across /props, /v1/stats, /v1/models, and /v1/chat/completions and handles 401", async () => {
+  const h = createHarness();
+  const seen = [];
+
+  // 401 before key is set -> shows AUTH REQUIRED rather than OFFLINE.
+  h.setFetch(async (url, opts) => {
+    seen.push({ url: String(url), auth: opts?.headers?.Authorization || null });
+    return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+  });
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("phase").textContent, "AUTH REQUIRED");
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Authorization: Bearer $MACSEEK_API_KEY"));
+
+  // Set API key in Settings and verify Bearer header is sent on all API routes.
+  seen.length = 0;
+  const keyInput = h.byId.get("f-api-key");
+  keyInput.value = "my-secret-token";
+  keyInput.dispatchEvent({ type: "input", target: keyInput });
+
+  h.setFetch(async (url, opts) => {
+    seen.push({ url: String(url), auth: opts?.headers?.Authorization || null });
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "deepseek-v4.1-flash", n_ctx: 4096 }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ phase: "idle", model: "deepseek-v4.1-flash", context_used: 0, context_max: 4096, requests: 1, last: {} }),
+    };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  await h.api.apiFetch("/v1/models");
+  h.byId.get("input").value = "hello";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.byId.get("phase").textContent, "IDLE");
+  for (const path of ["/props", "/v1/stats", "/v1/models", "/v1/chat/completions"]) {
+    const match = seen.find((s) => s.url.endsWith(path));
+    assert.ok(match, `Expected fetch to ${path}`);
+    assert.equal(match.auth, "Bearer my-secret-token", `Expected Bearer auth on ${path}`);
+  }
 });

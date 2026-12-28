@@ -381,6 +381,73 @@ Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t),
 }
 Server::~Server() { stop(); }
 
+enum class UiReadResult { Ok, NotFound, TooLarge, Invalid };
+
+static UiReadResult read_ui_file(const std::string& path, size_t max_bytes, std::string& out, std::string* err) {
+  out.clear();
+  if (path.empty()) {
+    if (err) *err = "no UI file (serve --ui PATH)";
+    return UiReadResult::NotFound;
+  }
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    if (errno == ENOENT) {
+      if (err) *err = "no UI file (serve --ui PATH)";
+      return UiReadResult::NotFound;
+    }
+    if (err) *err = "failed to stat UI file '" + path + "': " + strerror(errno);
+    return UiReadResult::Invalid;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    if (err) *err = "UI path is not a regular file: " + path;
+    return UiReadResult::Invalid;
+  }
+  if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+    if (err) *err = "UI file exceeds max_ui_bytes (" + std::to_string(max_bytes) + "): " + path;
+    return UiReadResult::TooLarge;
+  }
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) {
+    if (errno == ENOENT) {
+      if (err) *err = "no UI file (serve --ui PATH)";
+      return UiReadResult::NotFound;
+    }
+    if (err) *err = "failed to open UI file '" + path + "': " + strerror(errno);
+    return UiReadResult::Invalid;
+  }
+  struct stat fst{};
+  if (fstat(fileno(f), &fst) != 0 || !S_ISREG(fst.st_mode)) {
+    fclose(f);
+    if (err) *err = "UI path is not a regular file: " + path;
+    return UiReadResult::Invalid;
+  }
+  if (fst.st_size < 0 || (uint64_t)fst.st_size > max_bytes) {
+    fclose(f);
+    if (err) *err = "UI file exceeds max_ui_bytes (" + std::to_string(max_bytes) + "): " + path;
+    return UiReadResult::TooLarge;
+  }
+  std::string html;
+  html.reserve((size_t)fst.st_size);
+  char b[65536];
+  size_t k;
+  while ((k = fread(b, 1, sizeof b, f)) > 0) {
+    if (html.size() + k > max_bytes) {
+      fclose(f);
+      if (err) *err = "UI file exceeds max_ui_bytes (" + std::to_string(max_bytes) + "): " + path;
+      return UiReadResult::TooLarge;
+    }
+    html.append(b, k);
+  }
+  const bool read_err = ferror(f) != 0;
+  fclose(f);
+  if (read_err) {
+    if (err) *err = "failed to read UI file: " + path;
+    return UiReadResult::Invalid;
+  }
+  out = std::move(html);
+  return UiReadResult::Ok;
+}
+
 bool Server::start(std::string* err) {
   std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
   sockaddr_in addr{};
@@ -391,7 +458,6 @@ bool Server::start(std::string* err) {
     return false;
   }
 
-  cached_ui_.clear();
   if (!cfg_.ui_path.empty()) {
     struct stat st{};
     if (::stat(cfg_.ui_path.c_str(), &st) != 0) {
@@ -410,39 +476,6 @@ bool Server::start(std::string* err) {
         }
         return false;
       }
-      FILE* f = fopen(cfg_.ui_path.c_str(), "rb");
-      if (!f) {
-        if (err) *err = "failed to open UI file '" + cfg_.ui_path + "': " + strerror(errno);
-        return false;
-      }
-      struct stat fst{};
-      if (fstat(fileno(f), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0 ||
-          (uint64_t)fst.st_size > cfg_.max_ui_bytes) {
-        fclose(f);
-        if (err) *err = "UI file is not a regular file within max_ui_bytes: " + cfg_.ui_path;
-        return false;
-      }
-      std::string html;
-      html.reserve((size_t)fst.st_size);
-      char b[65536];
-      size_t k;
-      while ((k = fread(b, 1, sizeof b, f)) > 0) {
-        if (html.size() + k > cfg_.max_ui_bytes) {
-          fclose(f);
-          if (err) {
-            *err = "UI file exceeds max_ui_bytes (" + std::to_string(cfg_.max_ui_bytes) + "): " + cfg_.ui_path;
-          }
-          return false;
-        }
-        html.append(b, k);
-      }
-      const bool read_err = ferror(f) != 0;
-      fclose(f);
-      if (read_err) {
-        if (err) *err = "failed to read UI file: " + cfg_.ui_path;
-        return false;
-      }
-      cached_ui_ = std::move(html);
     }
   }
 
@@ -551,11 +584,19 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs);
   }
   if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
-    if (cached_ui_.empty()) {
-      return send_response(fd, 404, error_json("no UI file (serve --ui PATH)"), keep_alive, cors_hdrs);
+    std::string html;
+    std::string ui_err;
+    switch (read_ui_file(cfg_.ui_path, cfg_.max_ui_bytes, html, &ui_err)) {
+      case UiReadResult::Ok:
+        return send_response(fd, 200, html, keep_alive, cors_hdrs, "Cache-Control: no-store\r\n",
+                             "text/html; charset=utf-8");
+      case UiReadResult::NotFound:
+        return send_response(fd, 404, error_json(ui_err), keep_alive, cors_hdrs);
+      case UiReadResult::TooLarge:
+        return send_response(fd, 413, error_json(ui_err), keep_alive, cors_hdrs);
+      case UiReadResult::Invalid:
+        return send_response(fd, 500, error_json(ui_err), keep_alive, cors_hdrs);
     }
-    return send_response(fd, 200, cached_ui_, keep_alive, cors_hdrs, "Cache-Control: no-store\r\n",
-                         "text/html; charset=utf-8");
   }
   if (!cfg_.api_key.empty()) {
     const std::string auth = rq.header("authorization");

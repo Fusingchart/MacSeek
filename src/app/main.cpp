@@ -243,10 +243,6 @@ int cmd_serve(const cli::ParsedArgs& a) {
   if (!srv.start(&err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
   fprintf(stderr, "macseek: serving %s on http://%s:%d/v1%s\n", backend->model_id().c_str(), srv.host().c_str(),
           srv.port(), cfg.api_key.empty() ? "" : " (auth enabled)");
-  if (!srv.is_loopback()) {
-    fprintf(stderr, "macseek: WARNING: server is exposed on non-loopback host %s%s\n", srv.host().c_str(),
-            cfg.api_key.empty() ? " with no API key authentication" : "");
-  }
   g_server = &srv;
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);

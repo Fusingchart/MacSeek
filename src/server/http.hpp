@@ -138,7 +138,7 @@ struct ServerConfig {
   int port = 8080;  // 0 = ephemeral (see Server::port())
   std::string model_name;  // default: backend.model_id()
   int default_max_tokens = 1024;
-  std::string ui_path;     // GET / serves this HTML file (cached at startup); "" = no UI
+  std::string ui_path;     // GET / serves this HTML file (read per request, bounded by max_ui_bytes); "" = no UI
   size_t max_body_bytes = 64u << 20;
   std::string api_key;  // empty = no auth; non-empty = require Authorization: Bearer <api_key>
   std::vector<std::string> cors_origins;  // empty = omit Access-Control-Allow-Origin
@@ -173,7 +173,6 @@ class Server {
   ServerConfig cfg_;
   std::string bound_host_;
   bool loopback_ = true;
-  std::string cached_ui_;
   int listen_fd_ = -1;
   int port_ = 0;
   std::thread accept_thr_;

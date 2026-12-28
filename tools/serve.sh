@@ -20,15 +20,5 @@ HOST_BIND=${HOST:-127.0.0.1}
 PORT_BIND=${PORT:-8080}
 if [ -n "${MACSEEK_API_KEY:-}" ]; then export MACSEEK_API_KEY; fi
 if [ -n "${MACSEEK_CORS_ORIGINS:-}" ]; then export MACSEEK_CORS_ORIGINS; fi
-case "$HOST_BIND" in
-  localhost|127.*) ;;
-  *)
-    if [ -n "${MACSEEK_API_KEY:-}" ]; then
-      echo "macseek: WARNING: binding to non-loopback host $HOST_BIND (API key auth enabled)" >&2
-    else
-      echo "macseek: WARNING: binding to non-loopback host $HOST_BIND without MACSEEK_API_KEY" >&2
-    fi
-    ;;
-esac
 echo "macseek: loading the model (~2-3 s warm shader cache), then open http://${HOST_BIND}:${PORT_BIND}"
 exec "$D/tools/modellock.sh" "$B/macseek" serve --host "$HOST_BIND" --port "$PORT_BIND" "$@"

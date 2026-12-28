@@ -754,12 +754,12 @@ static void test_server_hardening() {
     srv.stop();
   }
 
-  // 6. Startup UI caching + oversized UI / non-regular UI rejection
+  // 6. Bounded per-request UI reads (edit-and-reload) + oversized / non-regular UI rejection
   {
     std::string tmp_ui = "/tmp/macseek_test_ui_" + std::to_string(getpid()) + ".html";
     {
-      std::ofstream out(tmp_ui, std::ios::binary);
-      out << "<html><body>cached-ui</body></html>";
+      std::ofstream out(tmp_ui, std::ios::binary | std::ios::trunc);
+      out << "<html><body>ui-v1</body></html>";
     }
     server::ServerConfig cfg;
     cfg.port = 0;
@@ -768,16 +768,36 @@ static void test_server_hardening() {
     server::Server srv(*tk, be, cfg);
     std::string err;
     CHECK(srv.start(&err));
-    // Delete file after start() to prove GET / serves from memory, not disk
+    Resp ui1 = http(srv.port(), "GET", "/");
+    CHECK_EQ(ui1.status, 200);
+    CHECK(ui1.body == "<html><body>ui-v1</body></html>");
+
+    // Edit file on disk and verify reload sees updated contents without restart
+    {
+      std::ofstream out(tmp_ui, std::ios::binary | std::ios::trunc);
+      out << "<html><body>ui-v2</body></html>";
+    }
+    Resp ui2 = http(srv.port(), "GET", "/");
+    CHECK_EQ(ui2.status, 200);
+    CHECK(ui2.body == "<html><body>ui-v2</body></html>");
+
+    // Growing UI file past max_ui_bytes is rejected with 413 on request
+    {
+      std::ofstream out(tmp_ui, std::ios::binary | std::ios::trunc);
+      out << std::string(2048, 'A');
+    }
+    Resp ui_big = http(srv.port(), "GET", "/");
+    CHECK_EQ(ui_big.status, 413);
+
+    // Removing file after start returns 404
     unlink(tmp_ui.c_str());
-    Resp ui = http(srv.port(), "GET", "/");
-    CHECK_EQ(ui.status, 200);
-    CHECK(ui.body == "<html><body>cached-ui</body></html>");
+    Resp ui_gone = http(srv.port(), "GET", "/");
+    CHECK_EQ(ui_gone.status, 404);
     srv.stop();
 
     // Oversized UI fails safely at start()
     {
-      std::ofstream out(tmp_ui, std::ios::binary);
+      std::ofstream out(tmp_ui, std::ios::binary | std::ios::trunc);
       out << std::string(2048, 'A');
     }
     server::Server srv_big(*tk, be, cfg);

@@ -392,6 +392,7 @@ button.api:hover:focus-visible { outline: 2px solid var(--paper); outline-offset
     </section>
     <section>
       <h2><span>06</span><em>API · CLICK TO COPY</em></h2>
+      <div class="field"><label for="f-api-key">API KEY<small>optional bearer</small></label><input id="f-api-key" type="password" autocomplete="off" placeholder="—" style="text-align:left"></div>
       <button type="button" class="api" id="api-base" aria-label="Copy API base URL"><code></code></button>
       <button type="button" class="api" id="api-curl" aria-label="Copy sample curl command"><code></code></button>
     </section>
@@ -420,6 +421,28 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
 };
+const authStore = {
+  get() { try { return typeof sessionStorage !== "undefined" ? (sessionStorage.getItem("macseek.api_key") || "") : ""; } catch { return ""; } },
+  set(v) {
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        if (v) sessionStorage.setItem("macseek.api_key", v);
+        else sessionStorage.removeItem("macseek.api_key");
+      }
+    } catch {}
+  },
+};
+let apiKey = authStore.get();
+let authRequired = false;
+function authHeaders(extra = {}) {
+  const h = Object.assign({}, extra);
+  if (apiKey) h["Authorization"] = "Bearer " + apiKey;
+  return h;
+}
+function apiFetch(path, init = {}) {
+  const opts = Object.assign({}, init, { headers: authHeaders(init.headers) });
+  return fetch(BASE + path, opts);
+}
 const savedPrefs = store.get("prefs", null);
 const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
 let userEditedMaxTokens = false;
@@ -1192,7 +1215,9 @@ async function generate() {
   const t0 = performance.now(); let first = null;
   poll = setInterval(async () => {
     try {
-      const s = await (await fetch(BASE + "/v1/stats")).json();
+      const r = await apiFetch("/v1/stats");
+      if (!r.ok) return;
+      const s = await r.json();
       if (s.phase === "prefill" && s.prefill_total > 0 && first == null) {
         a.progress = `${s.prefill_done.toLocaleString()} / ${s.prefill_total.toLocaleString()}`;
         a.progressPct = (100 * s.prefill_done) / s.prefill_total; renderSoon();
@@ -1200,7 +1225,15 @@ async function generate() {
     } catch {}
   }, 700);
   try {
-    const r = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildBody()), signal: ctrl.signal });
+    const r = await apiFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildBody()), signal: ctrl.signal });
+    if (r.status === 401) {
+      authRequired = true;
+      renderApiBox();
+      setSettingsOpen(true);
+      const ak = $("#f-api-key");
+      if (ak) ak.focus();
+      throw new Error("401 Unauthorized — set API key in Settings");
+    }
     if (!r.ok) throw new Error((await r.text()).slice(0, 300));
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -1322,7 +1355,23 @@ newchat.addEventListener("click", () => {
 // ---------- engine status ----------
 async function refreshStats() {
   try {
-    const s = await (await fetch(BASE + "/v1/stats")).json();
+    const r = await apiFetch("/v1/stats");
+    if (r.status === 401) {
+      authRequired = true;
+      $("#dot").className = "dot off";
+      $("#phase").textContent = "AUTH REQUIRED";
+      if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+      renderApiBox();
+      return;
+    }
+    if (!r.ok) throw new Error("http " + r.status);
+    const s = await r.json();
+    if (authRequired) {
+      authRequired = false;
+      if (!busy) $("#hint-left").textContent = "READY";
+      renderApiBox();
+      if (!serverProps) loadProps();
+    }
     $("#dot").className = "dot" + (s.phase === "idle" ? "" : " busy");
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
@@ -1345,8 +1394,9 @@ setInterval(refreshStats, 1500);
 // ---------- server props & capabilities ----------
 function renderApiBox() {
   const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
+  const authFlag = (apiKey || authRequired) ? " -H 'Authorization: Bearer $MACSEEK_API_KEY'" : "";
   $("#api-base code").textContent = BASE + "/v1";
-  $("#api-curl code").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  $("#api-curl code").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json'${authFlag} -d '${payload}'`;
 }
 function renderCapabilities() {
   if (!serverProps) return;
@@ -1366,7 +1416,15 @@ function renderCapabilities() {
 }
 async function loadProps() {
   try {
-    const r = await fetch(BASE + "/props");
+    const r = await apiFetch("/props");
+    if (r.status === 401) {
+      authRequired = true;
+      $("#dot").className = "dot off";
+      $("#phase").textContent = "AUTH REQUIRED";
+      if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+      renderApiBox();
+      return;
+    }
     if (!r.ok) return;
     const p = await r.json();
     if (!p || typeof p !== "object") return;
@@ -1387,7 +1445,27 @@ async function loadProps() {
   } catch {}
 }
 
-// ---------- API box ----------
+// ---------- API box & auth ----------
+const apiKeyInput = $("#f-api-key");
+if (apiKeyInput) {
+  apiKeyInput.value = apiKey;
+  apiKeyInput.addEventListener("input", (e) => {
+    apiKey = e.target.value.trim();
+    authStore.set(apiKey);
+    renderApiBox();
+  });
+  apiKeyInput.addEventListener("change", () => {
+    loadProps();
+    refreshStats();
+  });
+  apiKeyInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      loadProps();
+      refreshStats();
+    }
+  });
+}
 renderApiBox();
 document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", () => navigator.clipboard.writeText(b.querySelector("code").textContent)));
 
