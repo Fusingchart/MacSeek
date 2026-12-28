@@ -52,7 +52,6 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
   kernel (n < 8). The last tile shifts back to stay in bounds.
 - Multi-token exact verify (`exact_verify = true`, `n = 2..8`): `arch_hc_step_n` co-schedules all `n` tokens on the
   same dim chunk so the 2 MB `hc_*_fn` weights stay L2-hot across tokens (`-0.7 ms` K=4, `-1.3 ms` K=6, 0-ULP exact).
-- `encode_hc_mean(h, out, n)`: mean over the copies (dspark main_hidden).
 
 ### Router
 - `encode_router_fused(x, W=ffn_gate_inp [384][5120] BF16|F32, bias=exp_probs_b, ids, w, scratch, bf16)`: decode.

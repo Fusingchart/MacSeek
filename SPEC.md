@@ -121,6 +121,7 @@ Kernel function names must be globally unique across .metal files (prefix with y
 
 ```
 src/core/      metal.hpp/.mm   Device/queue/library/pipeline cache, Buffer (MTLBuffer + offset + size), Encoder helper
+               cli.hpp/.cpp    shared declarative CLI command/flag table, parser, help formatter, env forwarding
                timer.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF + external Engram discovery)
 src/gguf/      gguf.hpp/.cpp   mmap-free parser of all splits: metadata map, tensor table {name,type,dims,file,offset,nbytes}
 src/store/     weights.*       loads resident (dense) tensors into arena buffers, optional repack per kernel layout;
@@ -148,8 +149,10 @@ src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server
                unicode_table.inc  Unicode category table for pre-tokenization
 src/server/    http.*          OpenAI-compatible HTTP/1.1 + SSE server; generation via ms::server::Backend (docs/modules/tok.md)
-src/app/       main.cpp        `macseek` CLI: tokenize, detok, chat-format, serve, gen, bench, logits, snapshot
-               model_backend.hpp/.mm  HTTP server backend adapter;  model_cmds.mm  CLI model commands
+src/sample/    sampling.hpp/.cpp  sampling routing, GPU top-k exactness check, and full-vocabulary CPU fallback
+src/app/       main.cpp        `macseek` CLI entrypoint: tokenize, detok, chat-format, serve, gen, bench, logits, snapshot, profile (global `--engram`)
+               model_cmds.mm   model-backed CLI commands: gen, bench, logits, snapshot, profile
+               model_backend.hpp/.mm  server ModelBackend wrapping ds41::Model (prefix reuse, GPU sampling, speculative decode)
 tests/         unit tests per module (ctest), CPU references in tests/ref/*.cpp
 tools/         gguf_dump.py, oracle/ (llama.cpp logits dumper), quality.py, bench scripts, modellock.sh
 bench/         microbenchmarks (membw, matvec, matmul, attention)

@@ -238,7 +238,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 - Thinking mode: `reasoning_effort` or `chat_template_kwargs.thinking_mode`
 - Details: [docs/serve.md](docs/serve.md)
 
-Other commands: `macseek tokenize | detok | chat-format | gen | bench | logits | snapshot` (run `build/macseek` for usage). Only one process should load the model at a time; the tools take a lock (`tools/modellock.sh`).
+Other commands: `macseek tokenize | detok | chat-format | gen | bench | logits | snapshot | profile` (all accept `--engram`; run `build/macseek --help` for usage). Only one process should load the model at a time; the tools take a lock (`tools/modellock.sh`).
 
 ## Let an AI agent do it
 
