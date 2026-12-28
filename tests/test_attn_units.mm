@@ -129,6 +129,27 @@ static void test_sparse() {
       check(es.rel_rms() < 3e-3 && es.rel_max() < 1e-2, msg);
     }
   }
+  // Fused last-TG combine vs 2-dispatch split-K combine (bit-identical for h8/h16, decode and batched verify)
+  const int nver = 4, vpos = 6000;
+  Buffer qn = d.alloc((size_t)nver * 64 * 512 * 4), out_ref = d.alloc((size_t)nver * 64 * 512 * 4);
+  Buffer out_lc = d.alloc((size_t)nver * 64 * 512 * 4), ckv_chunk = d.alloc((size_t)nver * 512 * 2);
+  for (int i = 0; i < nver * 64 * 512; i++) ((float*)qn.cpu())[i] = r.normal(0.1f);
+  for (int i = 0; i < nver * 512; i++) ((uint16_t*)ckv_chunk.cpu())[i] = R::f32_to_f16(r.normal(1));
+  int* tk = (int*)st.topk.cpu();
+  for (int t = 0; t < nver; t++)
+    for (int i = 0; i < 512; i++) tk[t * 512 + i] = (int)r.uni(0, crow - 1);
+  for (int hg : {8, 16}) {
+    st.opt.dec_heads_tg = hg;
+    { Enc e; A::encode_sparse(e, st, L, q, sinks, out_ref, vpos, 1, false); e.wait(); }
+    { Enc e; A::encode_sparse(e, st, L, q, sinks, out_lc, vpos, 1, true); e.wait(); }
+    char msg[128];
+    snprintf(msg, sizeof msg, "decode fused combine h%d bit-identical to split combine", hg);
+    check(memcmp(out_ref.cpu(), out_lc.cpu(), 64 * 512 * 4) == 0, msg);
+    { Enc e; A::encode_sparse_verify(e, st, L, qn, ckv_chunk, sinks, out_ref, vpos, nver, false); e.wait(); }
+    { Enc e; A::encode_sparse_verify(e, st, L, qn, ckv_chunk, sinks, out_lc, vpos, nver, true); e.wait(); }
+    snprintf(msg, sizeof msg, "verify fused combine h%d_n (n=%d) bit-identical to split combine", hg, nver);
+    check(memcmp(out_ref.cpu(), out_lc.cpu(), (size_t)nver * 64 * 512 * 4) == 0, msg);
+  }
 }
 
 static void test_index_decode() {

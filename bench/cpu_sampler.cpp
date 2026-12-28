@@ -9,7 +9,7 @@
 
 #include "core/timer.hpp"
 #include "model/config.hpp"
-#include "sample/cpu_sampler.hpp"
+#include "sample/sampling.hpp"
 
 using namespace ms;
 
@@ -43,47 +43,7 @@ struct BaselineSampler {
         if (id >= 0 && id < V) lg[id] -= (float)(p.frequency_penalty * c + p.presence_penalty);
       }
     }
-    int best = 0;
-    for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-    if (p.temperature <= 0.0 || p.top_k == 1) return best;
-    const float inv_t = 1.0f / (float)p.temperature;
-    const float mx = lg[best];
-    const bool truncate = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
-    cand.clear();
-    if (!truncate) {
-      probs.resize(V);
-      double z = 0;
-      for (int i = 0; i < V; i++) { probs[i] = std::exp((lg[i] - mx) * inv_t); z += probs[i]; }
-      double r = std::uniform_real_distribution<double>(0, z)(rng), acc = 0;
-      for (int i = 0; i < V; i++) { acc += probs[i]; if (acc >= r) return i; }
-      return best;
-    }
-    int K = p.top_k > 0 ? std::min(p.top_k, V) : std::min(4096, V);
-    cand.reserve(V);
-    for (int i = 0; i < V; i++) if (std::isfinite(lg[i])) cand.push_back({lg[i], i});
-    K = std::min<int>(K, (int)cand.size());
-    if (K <= 0) return best;
-    std::partial_sort(cand.begin(), cand.begin() + K, cand.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-    cand.resize(K);
-    std::vector<double> pr(K);
-    double z = 0;
-    for (int i = 0; i < K; i++) { pr[i] = std::exp((cand[i].first - mx) * inv_t); z += pr[i]; }
-    for (auto& x : pr) x /= z;
-    int keep = K;
-    if (p.min_p > 0.0) {
-      const double th = p.min_p * pr[0];
-      for (int i = 1; i < keep; i++) if (pr[i] < th) { keep = i; break; }
-    }
-    if (p.top_p < 1.0) {
-      double acc = 0;
-      for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= p.top_p) { keep = i + 1; break; } }
-    }
-    double tot = 0;
-    for (int i = 0; i < keep; i++) tot += pr[i];
-    double r = std::uniform_real_distribution<double>(0, tot)(rng), acc = 0;
-    for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= r) return cand[i].second; }
-    return cand[0].second;
+    return sample::sample_logits_cpu(lg.data(), V, p, rng, cand, probs);
   }
 };
 

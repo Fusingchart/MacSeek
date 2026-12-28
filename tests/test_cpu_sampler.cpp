@@ -1,5 +1,6 @@
 // Unit and regression tests for ms::sample::CpuSampler: exact logit and token-sequence parity against
-// the reference ModelBackend::sample implementation, sliding-window eviction, multi-request reuse, and edge cases.
+// reference penalties + exact full-vocab sample_logits_cpu(), sliding-window eviction, multi-request reuse,
+// rank-4096 full-vocab expansion with penalties, and edge cases.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -9,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "sample/cpu_sampler.hpp"
+#include "sample/sampling.hpp"
 
 using namespace ms;
 
@@ -23,7 +24,7 @@ using namespace ms;
 
 namespace {
 
-// Reference implementation matching the original ModelBackend::sample semantics (with deterministic tie-breaking).
+// Reference implementation: unoptimized sort+unique / unordered_map penalties + exact full-vocab sample_logits_cpu().
 int32_t ref_sample(std::vector<float>& lg, const server::GenParams& p, const std::vector<int32_t>& hist,
                    const std::vector<int32_t>& gen, const std::vector<int32_t>& eog, std::mt19937_64& rng) {
   const int V = (int)lg.size();
@@ -55,76 +56,9 @@ int32_t ref_sample(std::vector<float>& lg, const server::GenParams& p, const std
     }
   }
 
-  int best = 0;
-  for (int i = 1; i < V; i++) {
-    if (lg[i] > lg[best]) best = i;
-  }
-  if (p.temperature <= 0.0 || p.top_k == 1) return best;
-
-  const float inv_t = 1.0f / (float)p.temperature;
-  const float mx = lg[best];
-  const bool truncate = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
-  if (!truncate) {
-    std::vector<float> probs(V);
-    double z = 0;
-    for (int i = 0; i < V; i++) {
-      probs[i] = std::exp((lg[i] - mx) * inv_t);
-      z += probs[i];
-    }
-    double r = std::uniform_real_distribution<double>(0, z)(rng), acc = 0;
-    for (int i = 0; i < V; i++) {
-      acc += probs[i];
-      if (acc >= r) return i;
-    }
-    return best;
-  }
-
-  int K = p.top_k > 0 ? std::min(p.top_k, V) : std::min(4096, V);
   std::vector<std::pair<float, int32_t>> cand;
-  cand.reserve(V);
-  for (int i = 0; i < V; i++) {
-    if (std::isfinite(lg[i])) cand.push_back({lg[i], i});
-  }
-  K = std::min<int>(K, (int)cand.size());
-  if (K <= 0) return best;
-
-  auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-    return a.first > b.first || (a.first == b.first && a.second < b.second);
-  };
-  std::partial_sort(cand.begin(), cand.begin() + K, cand.end(), cmp);
-  cand.resize(K);
-
-  std::vector<double> pr(K);
-  double z = 0;
-  for (int i = 0; i < K; i++) {
-    pr[i] = std::exp((cand[i].first - mx) * inv_t);
-    z += pr[i];
-  }
-  for (auto& x : pr) x /= z;
-
-  int keep = K;
-  if (p.min_p > 0.0) {
-    const double th = p.min_p * pr[0];
-    for (int i = 1; i < keep; i++) {
-      if (pr[i] < th) { keep = i; break; }
-    }
-  }
-  if (p.top_p < 1.0) {
-    double acc = 0;
-    for (int i = 0; i < keep; i++) {
-      acc += pr[i];
-      if (acc >= p.top_p) { keep = i + 1; break; }
-    }
-  }
-
-  double tot = 0;
-  for (int i = 0; i < keep; i++) tot += pr[i];
-  double r = std::uniform_real_distribution<double>(0, tot)(rng), acc = 0;
-  for (int i = 0; i < keep; i++) {
-    acc += pr[i];
-    if (acc >= r) return cand[i].second;
-  }
-  return cand[0].second;
+  std::vector<float> probs;
+  return sample::sample_logits_cpu(lg.data(), V, p, rng, cand, probs);
 }
 
 bool logits_equal_exact(const std::vector<float>& a, const std::vector<float>& b) {
@@ -563,6 +497,78 @@ void test_edge_cases() {
   }
 }
 
+void test_full_vocab_exact_expansion_with_penalties() {
+  // Verify CpuSampler preserves exact full-vocab Z_full normalization and rank > 4096 expansion
+  // (no legacy K = min(4096, V) cap and no mx - 20*T floor approximation).
+  {
+    const int V = 10000;
+    sample::CpuSampler sampler(V, {});
+    server::GenParams p;
+    p.temperature = 1.0;
+    p.top_p = 0.9;
+    p.top_k = 0;
+    p.repetition_penalty = 1.2;
+    p.repeat_last_n = 32;
+    p.presence_penalty = 0.3;
+    p.frequency_penalty = 0.1;
+
+    std::vector<int32_t> hist = {0, 1, 2, 3, 4};
+    std::vector<int32_t> gen;
+    sampler.begin_request(hist, p);
+
+    std::mt19937_64 r_ref(2026), r_got(2026);
+    int past_4096 = 0;
+    for (int s = 0; s < 200; s++) {
+      std::vector<float> lg_ref(V, 0.0f);
+      std::vector<float> lg_got = lg_ref;
+      const int32_t t_ref = ref_sample(lg_ref, p, hist, gen, {}, r_ref);
+      const int32_t t_got = sampler.sample(lg_got, p, r_got);
+      CHECK(logits_equal_exact(lg_got, lg_ref));
+      CHECK(t_got == t_ref);
+      if (t_got >= 4096) past_4096++;
+
+      int32_t evicted = (hist.size() >= (size_t)p.repeat_last_n)
+                            ? hist[hist.size() - (size_t)p.repeat_last_n]
+                            : -1;
+      hist.push_back(t_got);
+      gen.push_back(t_got);
+      sampler.observe_token(t_got, evicted);
+    }
+    CHECK(past_4096 > 60);
+  }
+
+  // Tail-heavy plateau of 5000 tokens with min_p = 0.5 and active penalties: must expand past 4096.
+  {
+    const int V = 12000;
+    sample::CpuSampler sampler(V, {});
+    server::GenParams p;
+    p.temperature = 1.0;
+    p.min_p = 0.5;
+    p.top_p = 1.0;
+    p.top_k = 0;
+    p.repetition_penalty = 1.1;
+    p.repeat_last_n = -1;
+
+    std::vector<int32_t> hist = {10, 20, 30};
+    sampler.begin_request(hist, p);
+    std::mt19937_64 r_ref(3030), r_got(3030);
+    int past_4096 = 0;
+    int tail_hits = 0;
+    for (int s = 0; s < 300; s++) {
+      std::vector<float> lg_ref(V, -10.0f);
+      for (int i = 0; i < 5000; i++) lg_ref[i] = 2.0f;
+      std::vector<float> lg_got = lg_ref;
+      const int32_t t_ref = ref_sample(lg_ref, p, hist, {}, {}, r_ref);
+      const int32_t t_got = sampler.sample(lg_got, p, r_got);
+      CHECK(logits_equal_exact(lg_got, lg_ref));
+      CHECK(t_got == t_ref);
+      if (t_got >= 4096 && t_got < 5000) past_4096++;
+      if (t_got >= 5000) tail_hits++;
+    }
+    CHECK(past_4096 > 20 && tail_hits == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -570,6 +576,7 @@ int main() {
   test_sliding_window_eviction();
   test_multi_request_reuse();
   test_edge_cases();
+  test_full_vocab_exact_expansion_with_penalties();
   printf("test_cpu_sampler: all checks OK\n");
   return 0;
 }

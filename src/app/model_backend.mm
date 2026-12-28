@@ -6,6 +6,7 @@
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "sample/sampling.hpp"
 #include "store/experts.hpp"
 #include "tok/json.hpp"
 
@@ -48,7 +49,7 @@ std::string ModelBackend::status_json() const {
   r.set("prefill_total", json::Value((long long)pf_total_));
   r.set("generated", json::Value((long long)gen_n_));
   r.set("decode_tok_s", json::Value(gen_ms_ > 0 ? gen_n_ / (gen_ms_ / 1e3) : 0.0));
-  r.set("context_used", json::Value((long long)hist_.size()));
+  r.set("context_used", json::Value((long long)context_used_.load(std::memory_order_relaxed)));
   r.set("context_max", json::Value((long long)max_ctx_));
   r.set("requests", json::Value(requests_));
   json::Value l = json::Value::object();
@@ -59,6 +60,21 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
   return r.dump();
+}
+
+server::BackendCapabilities ModelBackend::capabilities() const {
+  server::BackendCapabilities c;
+  c.spec_k = spec_k_;
+  if (const ds41::VisionEncoder* ve = m_ ? m_->vision() : nullptr) {
+    const auto& lim = ve->limits();
+    c.vision_loaded = true;
+    c.max_images_per_request = lim.max_images_per_request;
+    c.max_image_edge = lim.max_image_edge;
+    c.max_image_pixels = lim.max_image_pixels;
+    c.max_request_pixels = lim.max_request_pixels;
+    c.max_image_bytes = lim.max_image_bytes;
+  }
+  return c;
 }
 
 static bool is_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {   // a is a prefix of b
@@ -93,7 +109,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (p.has_seed) rng_.seed(p.seed);
   auto prefix_imgs_match = [&](size_t plen, const std::vector<ImgMeta>& prev) -> bool {
     for (const auto& cur : p.images) {
-      if ((size_t)cur.start < plen && plen < (size_t)(cur.start + cur.n_tokens)) return false;
+      if ((size_t)cur.start < plen && plen < (size_t)((int64_t)cur.start + (int64_t)cur.n_tokens)) return false;
     }
     size_t k = 0;
     for (const auto& cur : p.images) {
@@ -109,7 +125,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   auto to_img_meta = [&](size_t limit) {
     std::vector<ImgMeta> out;
     for (const auto& cur : p.images) {
-      if ((size_t)(cur.start + cur.n_tokens) <= limit)
+      if ((size_t)((int64_t)cur.start + (int64_t)cur.n_tokens) <= limit)
         out.push_back(ImgMeta{cur.start, cur.n_tokens, cur.hash_lo, cur.hash_hi});
     }
     return out;
@@ -137,49 +153,36 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     cached = live;
   } else if (sn > 0 && m_->restore(*snap_)) {
     hist_ = snap_toks_;
+    context_used_.store(hist_.size(), std::memory_order_relaxed);
     hist_imgs_ = snap_imgs_;
     cached = sn;
   } else {
     m_->reset();
     hist_.clear();
+    context_used_.store(0, std::memory_order_relaxed);
     hist_imgs_.clear();
   }
   const int V = m_->config().vocab;
-  const bool need_cpu_logits = !p.logit_bias.empty() || p.ignore_eos ||
-                               (p.repetition_penalty != 1.0 && p.repeat_last_n != 0) ||
-                               p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 ||
-                               (p.top_k > 64);
-  const bool gpu_greedy = !need_cpu_logits && (p.temperature <= 0.0 || p.top_k == 1);
-  const bool gpu_gumbel = !need_cpu_logits && !gpu_greedy && p.top_k <= 0 && p.top_p >= 1.0 && p.min_p <= 0.0;
-  const bool gpu_topk = !need_cpu_logits && !gpu_greedy && !gpu_gumbel;
+  const bool gpu_sampling = env_int("MACSEEK_GPU_SAMPLING", 1) != 0;
+  const sample::SamplingPlan splan = sample::plan_sampling(p, gpu_sampling);
+  const bool need_cpu_logits = splan.mode == sample::SamplingMode::CpuLogits;
+  const bool gpu_greedy = splan.mode == sample::SamplingMode::GpuGreedy;
+  const bool gpu_gumbel = splan.mode == sample::SamplingMode::GpuGumbel;
+  const bool gpu_topk = splan.mode == sample::SamplingMode::GpuTopK;
 
   auto sample_from_topk = [&](const ds41::TopKOut& tk) -> int32_t {
-    const int K = tk.k;
-    if (K <= 1 || p.temperature <= 0.0) return (int32_t)tk.ids[0];
-    const double inv_t = 1.0 / p.temperature;
-    double pr[64];
-    for (int i = 0; i < K; i++) pr[i] = std::exp((double)tk.vals[i] * inv_t - (double)tk.lse);
-    int keep = K;
-    if (p.min_p > 0.0) {
-      const double th = p.min_p * pr[0];
-      for (int i = 1; i < keep; i++) if (pr[i] < th) { keep = i; break; }
-    }
-    if (p.top_p < 1.0) {
-      double acc = 0.0;
-      for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= p.top_p) { keep = i + 1; break; } }
-    }
-    double tot = 0.0;
-    for (int i = 0; i < keep; i++) tot += pr[i];
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng_), acc = 0.0;
-    for (int i = 0; i < keep; i++) { acc += pr[i]; if (acc >= r) return (int32_t)tk.ids[i]; }
-    return (int32_t)tk.ids[keep - 1];
+    int32_t tok = -1;
+    if (sample::try_sample_from_topk(tk, V, p, rng_, &tok)) return tok;
+    const float* last_lg = m_->last_logits();
+    if (last_lg) return sampler_.sample_logits(last_lg, V, p, rng_);
+    return (int32_t)tk.ids[0];
   };
 
   std::vector<float> lg;
   if (need_cpu_logits) lg.resize(V);
   ds41::TopKOut tk_out;
   int32_t first_tok = -1;
-  const int gpu_k = p.top_k > 0 ? std::min(p.top_k, 64) : 64;
+  const int gpu_k = splan.gpu_k;
   auto run_tail_prefill = [&](int seg_off, int len) -> bool {
     const int32_t* ptr = prompt.data() + seg_off;
     std::vector<ds41::VlSpan> vsp;
@@ -187,16 +190,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     const ds41::VlSpan* vp = vsp.empty() ? nullptr : vsp.data();
     const int vn = (int)vsp.size();
     if (need_cpu_logits) {
-      m_->prefill(ptr, len, nullptr, lg.data(), vp, vn);
+      if (m_->prefill(ptr, len, nullptr, lg.data(), vp, vn) < 0) return false;
     } else if (gpu_topk) {
-      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn);
+      if (m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn) < 0) return false;
       first_tok = sample_from_topk(tk_out);
     } else if (gpu_gumbel) {
-      // Prefill runs greedy on the final step; sample temperature-only via topk(64) or greedy if T<=0.
-      m_->prefill_topk(ptr, len, 64, (float)p.temperature, tk_out, vp, vn);
-      first_tok = sample_from_topk(tk_out);
+      first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn, (float)p.temperature, rng_());
+      if (first_tok < 0) return false;
     } else {
       first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn);
+      if (first_tok < 0) return false;
     }
     return true;
   };
@@ -211,8 +214,11 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
     if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
-    m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
-                vsp.empty() ? nullptr : vsp.data(), (int)vsp.size());
+    if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
+                    vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
+      set_phase("idle");
+      return Finish::Error;
+    }
     snap_ = m_->snapshot();
     snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
     snap_imgs_ = to_img_meta(cut);
@@ -223,6 +229,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
+  context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
   if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
@@ -265,6 +272,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         evicted_rep_tok = hist_[hist_.size() - (size_t)p.repeat_last_n];
       }
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
       sampler_.observe_token(t, evicted_rep_tok);
     } else if (use_spec) {
       drafter_->observe_one(t, true, last_m);
@@ -279,6 +287,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       if (k <= 1) {
         next_gpu_tok = m_->decode(t);
         hist_.push_back(t);
+        context_used_.store(hist_.size(), std::memory_order_relaxed);
         last_m = m_->last_margin();
         drafter_->record_step(1, 1, tstep.ms(), 0);
       } else {
@@ -291,6 +300,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
+        context_used_.store(hist_.size(), std::memory_order_relaxed);
         bool stop_burst = false;
         for (int j = 0; j < keep - 1; j++) {
           int32_t atok = out_buf[j];
@@ -313,13 +323,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     } else if (gpu_greedy) {
       next_gpu_tok = m_->decode(t);
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else if (gpu_gumbel) {
       next_gpu_tok = m_->decode(t, nullptr, (float)p.temperature, rng_());
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else {
       m_->decode_topk(t, gpu_k, (float)p.temperature, tk_out);
       next_gpu_tok = sample_from_topk(tk_out);
       hist_.push_back(t);
+      context_used_.store(hist_.size(), std::memory_order_relaxed);
     }
   }
   {
