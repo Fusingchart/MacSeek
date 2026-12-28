@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -83,6 +84,11 @@ void write_kv_u32(std::vector<uint8_t>& b, const std::string& k, uint32_t v) {
   write_u32(b, 4);  // GGUF_TYPE_UINT32
   write_u32(b, v);
 }
+void write_kv_i64(std::vector<uint8_t>& b, const std::string& k, int64_t v) {
+  write_str(b, k);
+  write_u32(b, 11);  // GGUF_TYPE_INT64
+  write_u64(b, (uint64_t)v);
+}
 void write_kv_f32(std::vector<uint8_t>& b, const std::string& k, float v) {
   write_str(b, k);
   write_u32(b, 6);  // GGUF_TYPE_FLOAT32
@@ -146,6 +152,57 @@ std::vector<uint8_t> make_test_image(int w, int h, CFStringRef uti = CFSTR("publ
 
 std::vector<uint8_t> make_test_png(int w, int h) { return make_test_image(w, h, CFSTR("public.png")); }
 std::vector<uint8_t> make_test_jpeg(int w, int h) { return make_test_image(w, h, CFSTR("public.jpeg")); }
+std::vector<uint8_t> make_test_tiff(int w, int h) { return make_test_image(w, h, CFSTR("public.tiff")); }
+std::vector<uint8_t> make_test_bmp(int w, int h) { return make_test_image(w, h, CFSTR("com.microsoft.bmp")); }
+std::vector<uint8_t> make_test_gif(int w, int h) { return make_test_image(w, h, CFSTR("com.compuserve.gif")); }
+
+std::vector<uint8_t> make_test_pdf(int w, int h) {
+  NSMutableData* out = [NSMutableData data];
+  CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)out);
+  CHECK(consumer != nullptr);
+  CGRect media_box = CGRectMake(0, 0, w, h);
+  CGContextRef pdf = CGPDFContextCreate(consumer, &media_box, nullptr);
+  CGDataConsumerRelease(consumer);
+  CHECK(pdf != nullptr);
+  CGPDFContextBeginPage(pdf, nullptr);
+  CGContextSetRGBFillColor(pdf, 0.2, 0.4, 0.8, 1.0);
+  CGContextFillRect(pdf, media_box);
+  CGPDFContextEndPage(pdf);
+  CGPDFContextClose(pdf);
+  CGContextRelease(pdf);
+  const uint8_t* bytes = (const uint8_t*)[out bytes];
+  CHECK([out length] > 0);
+  return std::vector<uint8_t>(bytes, bytes + [out length]);
+}
+
+std::string write_bad_mmproj_meta(int64_t n_layers, int64_t patch_size, int64_t downsample, int64_t min_pixels) {
+  std::vector<uint8_t> gguf;
+  gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
+  write_u32(gguf, 3);
+  write_u64(gguf, 0);  // 0 tensors
+  write_u64(gguf, 9);  // 9 metadata KVs
+  write_kv_i64(gguf, "clip.vision.block_count", n_layers);
+  write_kv_i64(gguf, "clip.vision.embedding_length", 128);
+  write_kv_i64(gguf, "clip.vision.attention.head_count", 2);
+  write_kv_i64(gguf, "clip.vision.feed_forward_length", 256);
+  write_kv_i64(gguf, "clip.vision.patch_size", patch_size);
+  write_kv_i64(gguf, "clip.vision.projection_dim", 256);
+  write_kv_i64(gguf, "clip.vision.projector.scale_factor", downsample);
+  write_kv_i64(gguf, "clip.vision.image_min_pixels", min_pixels);
+  write_kv_f32(gguf, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  while (gguf.size() % 32 != 0) gguf.push_back(0);
+  char tmpl[] = "/tmp/macseek_bad_mmproj_XXXXXX";
+  int fd = mkstemp(tmpl);
+  CHECK(fd >= 0);
+  size_t off = 0;
+  while (off < gguf.size()) {
+    ssize_t w = write(fd, gguf.data() + off, gguf.size() - off);
+    CHECK(w > 0);
+    off += (size_t)w;
+  }
+  close(fd);
+  return std::string(tmpl);
+}
 
 uint32_t png_crc32(const uint8_t* data, size_t len) {
   uint32_t c = 0xFFFFFFFFu;
@@ -920,6 +977,26 @@ int main() {
       err.clear();
       CHECK(!ds41::validate_vl_spans(&null_span, 1, 0, 8, 5120, &err) && !err.empty());
 
+      // Signed 32-bit span overflow bounds + null/negative span counts (must return false cleanly, never abort)
+      server::ImageAttachment att_ovf = att_ok;
+      att_ovf.start = INT_MAX - 1;
+      att_ovf.n_tokens = 4;
+      err.clear();
+      CHECK(!server::slice_image_attachments({att_ovf}, 0, 8, PD, sliced, &err) && !err.empty());
+      err.clear();
+      CHECK(!server::slice_image_attachments({att_ok}, INT_MAX - 2, 5, PD, sliced, &err) && !err.empty());
+
+      ds41::VlSpan ovf_span{INT_MAX - 1, 4, valid_buf.data(), valid_buf.size()};
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(&ovf_span, 1, 0, 8, PD, &err) && !err.empty());
+      ds41::VlSpan valid_span{0, 4, valid_buf.data(), valid_buf.size()};
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(&valid_span, 1, INT_MAX - 2, 5, PD, &err) && !err.empty());
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(nullptr, 1, 0, 8, PD, &err) && !err.empty());
+      err.clear();
+      CHECK(!ds41::validate_vl_spans(nullptr, -1, 0, 8, PD, &err) && !err.empty());
+
       // (3) Pre-decode decompression-bomb rejection (20000x20000 = 400 MP IHDR header rejected before pixel allocation)
       const auto bomb_png = make_png_header_bomb(20000, 20000);
       CHECK(bomb_png.size() < 128);
@@ -1036,6 +1113,116 @@ int main() {
       HttpResp r_bad = http_post_json(port, "/v1/chat/completions",
                                       make_chat_body({"data:image/png;base64,bm90LWEtcG5n"}));
       CHECK(r_bad.status == 400);
+
+      // Disallowed ImageIO UTIs (TIFF, PDF) rejected in inspect_image_header, decode_to_patches, and HTTP 400;
+      // allowed formats (BMP, GIF) pass inspect_image_header.
+      {
+        const auto tiff_img = make_test_tiff(32, 32);
+        const auto pdf_img = make_test_pdf(32, 32);
+        const auto bmp_img = make_test_bmp(32, 32);
+        const auto gif_img = make_test_gif(32, 32);
+        int iw = 0, ih = 0;
+        bool ob = false;
+        err.clear();
+        CHECK(!ve->inspect_image_header(tiff_img.data(), tiff_img.size(), iw, ih, &err, &ob));
+        CHECK(!ob && !err.empty());
+        std::vector<float> tmp_patches;
+        int tvh = 0, tvw = 0, tlh = 0, tlw = 0;
+        err.clear();
+        CHECK(!ve->decode_to_patches(tiff_img.data(), tiff_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob));
+        CHECK(!ob && tmp_patches.empty() && !err.empty());
+
+        err.clear();
+        CHECK(!ve->inspect_image_header(pdf_img.data(), pdf_img.size(), iw, ih, &err, &ob));
+        CHECK(!ob && !err.empty());
+        err.clear();
+        CHECK(!ve->decode_to_patches(pdf_img.data(), pdf_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob));
+        CHECK(!ob && tmp_patches.empty() && !err.empty());
+
+        const std::string url_tiff = "data:image/tiff;base64," + b64_encode(tiff_img.data(), tiff_img.size());
+        const std::string url_pdf = "data:application/pdf;base64," + b64_encode(pdf_img.data(), pdf_img.size());
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_tiff})).status == 400);
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_pdf})).status == 400);
+
+        CHECK(ve->inspect_image_header(bmp_img.data(), bmp_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
+        CHECK(ve->inspect_image_header(gif_img.data(), gif_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
+      }
+
+      // Strict base64 validation: reject mid-stream '=', trailing garbage after '=', invalid padding counts,
+      // 1-char trailing remainders, and non-zero trailing bits; accept valid unpadded base64; enforce byte cap.
+      {
+        const std::vector<std::string> bad_b64 = {
+            "AA==AAAA",  // mid-stream padding
+            "AA=A",      // mid-stream padding
+            "AA==!",     // trailing garbage after padding
+            "AA==xyz",   // trailing base64 chars after padding
+            "AA=",       // invalid padding count (quantum 2, pad 1)
+            "AAA==",     // invalid padding count (quantum 3, pad 2)
+            "AAAA=",     // extra padding on complete quantum
+            "A===",      // >2 padding chars
+            "A",         // 1-char trailing remainder
+            "AAAAA",     // 1-char trailing remainder after full quantum
+            "AB==",      // non-zero trailing bits in 2-char quantum
+            "AAB=",      // non-zero trailing bits in 3-char quantum
+        };
+        for (const auto& bad : bad_b64) {
+          json::Value jb;
+          CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + bad + R"("}})", jb,
+                            &err));
+          bool ob = false;
+          err.clear();
+          CHECK(!ve->encode_json_block(jb, /*allow_local_file=*/false, &err, &ob));
+          CHECK(!ob && !err.empty());
+        }
+
+        // Valid unpadded base64 must remain accepted
+        std::string unpadded = b64_encode(png_120x80.data(), png_120x80.size());
+        while (!unpadded.empty() && unpadded.back() == '=') unpadded.pop_back();
+        json::Value jb_unpadded;
+        CHECK(json::parse(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + unpadded + R"("}})",
+                          jb_unpadded, &err));
+        bool ob = false;
+        err.clear();
+        CHECK(ve->encode_json_block(jb_unpadded, /*allow_local_file=*/false, &err, &ob) != nullptr);
+
+        // Byte-cap overflow inside base64_decode (payload fits max_b64_chars due to whitespace slack, exceeds max_image_bytes)
+        ds41::VisionLimits tight = orig_limits;
+        tight.max_image_bytes = png_120x80.size() - 1;
+        ve->set_limits(tight);
+        json::Value jb_cap;
+        CHECK(json::parse(R"({"type":"image_url","image_url":{"url":")" + url_120x80 + R"("}})", jb_cap, &err));
+        ob = false;
+        err.clear();
+        CHECK(!ve->encode_json_block(jb_cap, /*allow_local_file=*/false, &err, &ob));
+        CHECK(ob && !err.empty());
+        CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_120x80})).status == 413);
+        ve->set_limits(orig_limits);
+      }
+
+      // Invalid mmproj GGUF metadata rejected cleanly by VisionEncoder::load before allocation or division
+      {
+        struct BadMetaCase { int64_t nl, ps, ds, mp; };
+        const std::vector<BadMetaCase> bad_cases = {
+            {0, 14, 3, 7056},
+            {-1, 14, 3, 7056},
+            {512, 14, 3, 7056},
+            {2, 0, 3, 7056},
+            {2, -14, 3, 7056},
+            {2, 512, 3, 7056},
+            {2, 14, 0, 7056},
+            {2, 14, -3, 7056},
+            {2, 14, 64, 7056},
+            {2, 14, 3, -1},
+            {2, 14, 3, (int64_t)1 << 40},
+        };
+        for (const auto& c : bad_cases) {
+          const std::string bad_path = write_bad_mmproj_meta(c.nl, c.ps, c.ds, c.mp);
+          err.clear();
+          auto bad_ve = ds41::VisionEncoder::load(bad_path, &err, false);
+          unlink(bad_path.c_str());
+          CHECK(!bad_ve && !err.empty());
+        }
+      }
 
       // Incompatible projector width (256 vs model_dim 5120) -> 400 Bad Request
       be.set_model_dim(5120);
