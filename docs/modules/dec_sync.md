@@ -69,6 +69,13 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 - Kernels: `q::encode_moe_decode_table_part(e, a, table, MoePart::{SharedGu, AfterSharedGu, Shared, Routed})`. It
   reuses the existing `q_moe_*_t` kernels by rebasing the scratch to the shared row and setting n_routed = 0 for the
   shared-only pieces. No kernel changes.
+- **Rolling prior-layer lease release (`MACSEEK_LEASE_RELEASE_EARLY=1`, default):** Because GPU fences and `rdy`/`vrdy`
+  event ordering guarantee layer `l-1`'s routed MoE finishes before layer `l` signals `rdy`/`vrdy`, both table decode
+  (`Model::forward`) and `Model::verify_step` release layer `l-1`'s `ExpertLease` immediately after layer `l`'s
+  `rdy`/`vrdy` spin-wait succeeds and before calling `cache_->ensure(l, ...)`. The final layer's lease (`l == 39`) is
+  retained until after `e->wait()` (decode) or `e1->wait()` and `e0.wait()` (`verify_step`). Set
+  `MACSEEK_LEASE_RELEASE_EARLY=0` to restore legacy whole-token 40-layer lease retention. Apple Silicon GPU throughput
+  and latency measurements are untested pending local hardware verification.
 
 Synthetic verification (tests/test_dec_sync.mm):
 - (A) SharedGu + AfterSharedGu is bit-identical to the fused table MoE. Shared + Routed matches within 1e-7
