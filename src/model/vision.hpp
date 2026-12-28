@@ -43,6 +43,9 @@ struct EncodedImageSpan {
 // Discover mmproj*.gguf alongside `model_path` (or from $MACSEEK_MMPROJ; "none"/"0"/"off" disables).
 std::string find_mmproj_path(const std::string& model_path);
 
+// Separable RGB8 bicubic resize matching PIL.Image.resize(..., BICUBIC) with exact pixel parity.
+void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, int out_w, int out_h);
+
 class VisionEncoder {
  public:
   VisionEncoder() = default;
