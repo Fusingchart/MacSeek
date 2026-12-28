@@ -6,14 +6,18 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/timer.hpp"
@@ -948,6 +952,8 @@ static std::unique_ptr<tok::Tokenizer> make_synthetic_tokenizer() {
   add_tok("<think>", tok::kTokUserDefined);
   add_tok("</think>", tok::kTokUserDefined);
   add_tok("｜DSML｜", tok::kTokUserDefined);
+  // Multi-kilobyte token so stalled-client tests reliably saturate kernel TCP buffers on both macOS and Linux.
+  add_tok(std::string(4096, 'A'), tok::kTokNormal);
 
   auto tk = std::make_unique<tok::Tokenizer>();
   std::string err;
@@ -955,6 +961,301 @@ static std::unique_ptr<tok::Tokenizer> make_synthetic_tokenizer() {
   if (!ok) fprintf(stderr, "synthetic tokenizer init failed: %s\n", err.c_str());
   CHECK(ok);
   return tk;
+}
+
+class StallTestBackend : public server::Backend {
+ public:
+  StallTestBackend(const tok::Tokenizer& t, int32_t big_tok, int32_t small_tok)
+      : t_(t), big_tok_(big_tok), small_tok_(small_tok) {}
+  std::string model_id() const override { return "stall-test-model"; }
+
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    const int call_idx = call_count_.fetch_add(1);
+    const bool is_bulk = p.max_tokens >= 100;
+    if (is_bulk) {
+      std::lock_guard<std::mutex> lk(mu_);
+      bulk_started_ = true;
+      cv_.notify_all();
+    }
+    const int limit = p.max_tokens > 0 ? p.max_tokens : 4;
+    const int32_t tok = is_bulk ? big_tok_ : small_tok_;
+    Timer td;
+    int emitted = 0;
+    server::Finish fin = server::Finish::Stop;
+    for (int i = 0; i < limit; i++) {
+      emitted++;
+      if (!emit(tok)) {
+        fin = server::Finish::Cancelled;
+        break;
+      }
+      if (is_bulk && (i % 16) == 15) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    if (fin == server::Finish::Stop) emit(t_.eos());
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      last_.prompt_n = (int)prompt.size();
+      last_.predicted_n = emitted;
+      last_.predicted_ms = td.ms();
+      if (is_bulk) {
+        bulk_finish_ = fin;
+        bulk_done_ = true;
+        cv_.notify_all();
+      }
+      (void)call_idx;
+    }
+    return fin;
+  }
+
+  server::GenStats last_stats() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_;
+  }
+
+  void reset_bulk() {
+    std::lock_guard<std::mutex> lk(mu_);
+    bulk_started_ = false;
+    bulk_done_ = false;
+    bulk_finish_ = server::Finish::Stop;
+  }
+
+  bool wait_bulk_started(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return bulk_started_; });
+  }
+
+  bool wait_bulk_done(int timeout_ms, server::Finish* fin_out = nullptr) {
+    std::unique_lock<std::mutex> lk(mu_);
+    bool ok = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return bulk_done_; });
+    if (ok && fin_out) *fin_out = bulk_finish_;
+    return ok;
+  }
+
+ private:
+  const tok::Tokenizer& t_;
+  int32_t big_tok_;
+  int32_t small_tok_;
+  std::atomic<int> call_count_{0};
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  bool bulk_started_ = false;
+  bool bulk_done_ = false;
+  server::Finish bulk_finish_ = server::Finish::Stop;
+  server::GenStats last_;
+};
+
+static int connect_with_rcvbuf(int port, int rcvbuf) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (rcvbuf > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+  if (connect(fd, (sockaddr*)&a, sizeof a) != 0) { close(fd); return -1; }
+  return fd;
+}
+
+static void test_server_async_sse(const tok::Tokenizer& tk) {
+  const int32_t big_tok = tk.find_token(std::string(4096, 'A'));
+  const int32_t small_tok = tk.find_token("a");
+  CHECK(big_tok >= 0 && small_tok >= 0);
+
+  // 1. Keep-alive connection reuse after a healthy SSE stream.
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int fd = connect_to(srv.port());
+    CHECK(fd >= 0);
+    std::string body1 = R"({"messages":[{"role":"user","content":"hello"}],"thinking_mode":"chat","stream":true})";
+    std::string req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                       "Content-Length: " + std::to_string(body1.size()) + "\r\n\r\n" + body1;
+    CHECK(server::send_all(fd, req1.data(), req1.size()));
+    std::string buf;
+    Resp r1, r2;
+    CHECK(read_resp(fd, buf, r1));
+    CHECK_EQ(r1.status, 200);
+    bool done = false;
+    auto ev = sse_events(r1.body, &done);
+    CHECK(done);
+    std::string acc;
+    for (const auto& e : ev) acc += e["choices"][0]["delta"]["content"].as_string();
+    CHECK(acc == "hello");
+
+    // Second request on the exact same keep-alive connection.
+    std::string req2 = "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, req2.data(), req2.size()));
+    CHECK(read_resp(fd, buf, r2));
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.body.find("macseek-echo") != std::string::npos);
+    close(fd);
+    srv.stop();
+  }
+
+  // 2. Stalled streaming client unblocks concurrent inference on both /v1/chat/completions and /v1/completions.
+  for (int ep = 0; ep < 2; ep++) {
+    StallTestBackend be(tk, big_tok, small_tok);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.send_timeout_ms = 150;
+    cfg.sse_max_queued_chunks = 16;
+    cfg.sse_max_queued_bytes = 32768;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    int stalled_fd = connect_with_rcvbuf(port, 4096);
+    CHECK(stalled_fd >= 0);
+    std::string path = ep == 0 ? "/v1/chat/completions" : "/v1/completions";
+    std::string body_a =
+        ep == 0 ? R"({"messages":[{"role":"user","content":"stall"}],"thinking_mode":"chat","stream":true,"max_tokens":4000})"
+                : R"({"prompt":"stall","stream":true,"max_tokens":4000})";
+    std::string req_a = "POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                        "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
+    CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
+    CHECK(be.wait_bulk_started(2000));
+
+    // Client B issues a concurrent request while Client A never reads from its socket.
+    Timer t_b;
+    Resp rb = http(port, "POST", "/v1/chat/completions",
+                   R"({"messages":[{"role":"user","content":"ok"}],"thinking_mode":"chat","stream":false,"max_tokens":3})");
+    double b_ms = t_b.ms();
+    CHECK_EQ(rb.status, 200);
+    CHECK(json::parse_or_null(rb.body)["choices"][0]["message"]["content"].str() == "aaa");
+    CHECK(b_ms < 2000.0);
+
+    server::Finish bulk_fin = server::Finish::Stop;
+    CHECK(be.wait_bulk_done(2000, &bulk_fin));
+    CHECK(bulk_fin == server::Finish::Cancelled);
+
+    // Client A's socket must be closed by the server after stream failure (no keep-alive reuse after partial frame).
+    {
+      timeval rtv{2, 0};
+      setsockopt(stalled_fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
+      char drain[8192];
+      bool saw_eof = false;
+      while (true) {
+        ssize_t k = recv(stalled_fd, drain, sizeof drain, 0);
+        if (k == 0) { saw_eof = true; break; }
+        if (k < 0) { saw_eof = (errno == ECONNRESET); break; }
+      }
+      CHECK(saw_eof);
+    }
+    close(stalled_fd);
+    srv.stop();
+  }
+
+  // 3a. Bounded queue cap cancels generation and releases gen_mu_ much faster than a long SO_SNDTIMEO.
+  {
+    StallTestBackend be(tk, big_tok, small_tok);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.send_timeout_ms = 4000;
+    cfg.sse_max_queued_chunks = 8;
+    cfg.sse_max_queued_bytes = 16384;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+
+    int stalled_fd = connect_with_rcvbuf(srv.port(), 4096);
+    CHECK(stalled_fd >= 0);
+    std::string body_a =
+        R"({"messages":[{"role":"user","content":"stall"}],"thinking_mode":"chat","stream":true,"max_tokens":4000})";
+    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                        "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
+    CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
+    CHECK(be.wait_bulk_started(2000));
+
+    Timer t_b;
+    Resp rb = http(srv.port(), "POST", "/v1/chat/completions",
+                   R"({"messages":[{"role":"user","content":"fast"}],"thinking_mode":"chat","stream":false,"max_tokens":2})");
+    double b_ms = t_b.ms();
+    CHECK_EQ(rb.status, 200);
+    CHECK(b_ms < 1500.0);  // must complete well before the 4000 ms SO_SNDTIMEO
+
+    server::Finish bulk_fin = server::Finish::Stop;
+    CHECK(be.wait_bulk_done(1500, &bulk_fin));
+    CHECK(bulk_fin == server::Finish::Cancelled);
+
+    close(stalled_fd);
+    srv.stop();
+  }
+
+  // 3b. SO_SNDTIMEO alone cancels a stalled writer even with unbounded queue limits.
+  {
+    StallTestBackend be(tk, big_tok, small_tok);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.send_timeout_ms = 150;
+    cfg.sse_max_queued_chunks = 0;
+    cfg.sse_max_queued_bytes = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+
+    int stalled_fd = connect_with_rcvbuf(srv.port(), 4096);
+    CHECK(stalled_fd >= 0);
+    std::string body_a =
+        R"({"messages":[{"role":"user","content":"timeout"}],"thinking_mode":"chat","stream":true,"max_tokens":20000})";
+    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                        "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
+    CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
+    CHECK(be.wait_bulk_started(2000));
+
+    Timer t_b;
+    Resp rb = http(srv.port(), "POST", "/v1/chat/completions",
+                   R"({"messages":[{"role":"user","content":"after"}],"thinking_mode":"chat","stream":false,"max_tokens":2})");
+    double b_ms = t_b.ms();
+    CHECK_EQ(rb.status, 200);
+    CHECK(b_ms < 2000.0);
+
+    server::Finish bulk_fin = server::Finish::Stop;
+    CHECK(be.wait_bulk_done(2000, &bulk_fin));
+    CHECK(bulk_fin == server::Finish::Cancelled);
+
+    close(stalled_fd);
+    srv.stop();
+  }
+
+  // 4. Stress test: rapid client disconnects (FIN & RST) mid-stream and clean Server::stop().
+  {
+    StallTestBackend be(tk, big_tok, small_tok);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.send_timeout_ms = 100;
+    cfg.sse_max_queued_chunks = 32;
+    cfg.sse_max_queued_bytes = 65536;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    for (int i = 0; i < 20; i++) {
+      int fd = connect_with_rcvbuf(srv.port(), 4096);
+      CHECK(fd >= 0);
+      std::string body =
+          R"({"messages":[{"role":"user","content":"disc"}],"thinking_mode":"chat","stream":true,"max_tokens":500})";
+      std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      server::send_all(fd, req.data(), req.size());
+      if (i % 2 == 0) {
+        char tmp[128];
+        (void)recv(fd, tmp, sizeof tmp, 0);
+      }
+      if (i % 3 == 0) {
+        linger lg{1, 0};  // force TCP RST on close
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+      }
+      close(fd);
+    }
+    // Verify server still serves healthy requests cleanly after disconnect storm.
+    Resp ok_r = http(srv.port(), "GET", "/health");
+    CHECK_EQ(ok_r.status, 200);
+    srv.stop();
+  }
 }
 
 class BoundedEchoBackend : public server::EchoBackend {
@@ -1505,6 +1806,7 @@ int main() {
   test_server_validation();
   test_read_gguf_vocab_synth();
   if (auto syn = make_synthetic_tokenizer()) {
+    test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
     test_synthetic_http_limits_and_streaming(*syn);
   }
