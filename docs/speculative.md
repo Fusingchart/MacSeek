@@ -79,6 +79,7 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 ## Controls
 
 - `MACSEEK_SPEC=8` (default; set `0` or pass `--spec 0` to disable speculative decoding)
+- `MACSEEK_SPEC_NORM_CURVE=1` (default; rescales unmeasured `K=2..8` cost priors from live `K=1` latency using dimensionless M5 Pro ratios; set `0` to restore legacy fixed-millisecond priors; M2–M5 GPU throughput/latency untested until verified on physical hardware)
 - `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)
 - `MACSEEK_VERIFY_TWOPHASE=1` (Two-Phase `GU-first` verify I/O)
 - `MACSEEK_VERIFY_LATE_PF=1` (overlap `prefetch_next_n` with GPU `RoutedGu`)

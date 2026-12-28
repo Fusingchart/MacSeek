@@ -1,4 +1,4 @@
-# MacSeek — bespoke inference engine for DeepSeek-V4.1-Flash-1017 (Unsloth UD-IQ1_S GGUF) on a 64 GB Apple Silicon Mac
+# MacSeek — bespoke inference engine for DeepSeek-V4.1-Flash (1214 / 1017 GGUF) on a 64 GB Apple Silicon Mac
 
 This file is the contract between modules. If you change an interface, update this file in the same change.
 
@@ -29,11 +29,10 @@ This file is the contract between modules. If you change an interface, update th
 
 ## 2. Model facts (from the GGUF; full tables in docs/tensors.txt and docs/metadata.txt)
 
-Files (read-only, never copy), Hugging Face repo `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at revision
-`8a6ec9cf118e785a362ea94ee123c61c70553be6`, found in the HF hub cache or `$MACSEEK_MODEL_DIR` (`src/core/model_path.hpp`):
-- `UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-0000{1..5}-of-00005.gguf` (main model, arch `deepseek41`)
-- `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (arch `dflash`, native 3-layer block drafter, block 5) — later
-- `mmproj-F16.gguf` (vision) — out of scope
+Files (read-only, never copy), discovered via `$MACSEEK_MODEL`, `$MACSEEK_MODEL_DIR`, the HF hub cache, or `~/.omlx/models` (`src/core/model_path.hpp`), covering 1214 builds (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`) and the pinned 1017 baseline (`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at revision `8a6ec9cf118e785a362ea94ee123c61c70553be6`):
+- `UD-IQ1_S/DeepSeek-V4.1-Flash-{1214,1017}-UD-IQ1_S-0000{1..5}-of-00005.gguf` (or AtomicChat 1214 7-split GGUFs; arch `deepseek41`), plus optional standalone external Engram GGUF (`--engram` / `MACSEEK_ENGRAM` / `MACSEEK_ENGRAM_GGUF` / `find_engram_path`)
+- `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (arch `dflash`, native 3-layer block drafter) — superseded by the built-in zero-weight `SpecDrafter v6.2` (`src/model/spec_drafter.hpp`)
+- `mmproj-F16.gguf` (vision) — supported by the native Metal 4 SigLIP2 ViT and 3×3 pixel-unshuffle Aligner (`src/model/vision.hpp`, `src/model/vision.mm`, `src/kernels/vision.metal`)
 
 `docs/tensors.txt` columns: name, type, dims (ggml order: dims[0] is the contiguous/input dim), nbytes, file, absolute
 byte offset of the tensor data in that file.
@@ -48,10 +47,7 @@ indices of the nearest index source <= L), candidate_source_layer 20 (candidate_
 Layers with compress_ratio 0 use theta 10000 and NO YaRN; layers with ratio>0 use theta 160000 with YaRN
 (factor 16, original 65536, beta_fast 32, beta_slow 1). Engram at layers 1 and 14.
 
-Quant mix (UD-IQ1_S): experts IQ1_S (gate/up 34 layers, down 20 layers) and IQ2_XXS (down layers 20-39, gate/up
-layers 30-34,39); attention Q6_K (layers 0-26) / Q5_K (27-39); shared expert Q6_K / Q8_0 (14-26); indexer +
-compressor BF16; router, norms, hc_* F32; token_embd + output Q6_K; engram table `per_layer_token_embd` IQ4_NL
-[256, 768022850] (103 GiB, 144 B per row); engram_kv Q6_K [6144, 25600]; engram_gate F32 [5120, 4].
+Quant mix (Unsloth `UD-IQ1_S` baseline; broader builds supported): routed experts `IQ1_S` / `IQ2_XXS` (engine also supports `IQ1_M`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K`, `Q3_K`, `Q4_K`, `MXFP4`, `Q1_0`); attention `Q6_K` / `Q5_K` (plus `Q8_0`, `Q4_K`, `Q3_K`, `Q2_K`, `MXFP4`, `BF16`, `F16`, `F32`); shared expert `Q5_K` / `Q6_K` / `Q8_0` / `BF16`; indexer + compressor `BF16` (`indexer.attn_k` `Q8_0`/`F16`/`F32` normalized to `BF16` at load); router, norms, `hc_*` `F32`; `token_embd` supports 5 formats (`Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`); `output` `Q6_K`/`Q5_K`/`Q8_0`; engram table `per_layer_token_embd` [256, 768022850] (103 GiB / 110.6 GB in `IQ4_NL`, 144 B/row; engine supports 9 row formats: `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F8_E4M3`, either inside the main GGUF or loaded from a standalone external Engram GGUF via `--engram` / `MACSEEK_ENGRAM` / `MACSEEK_ENGRAM_GGUF` / `find_engram_path`); `engram_kv` `Q6_K` [6144, 25600]; `engram_gate` `F32` [5120, 4].
 
 Byte budget: resident dense read per decode token ~5.91 GiB (attention 3.86, shared expert 1.19, output 0.51,
 router 0.29, hc 0.07); active experts ~1.68 GiB/token (6 x 40 slices); experts total 107.3 GiB; engram table 103 GiB.
@@ -65,7 +61,7 @@ attn_norm, ffn_norm (RMSNorm 5120); attn_q_a [5120->1280] = wq_a; attn_q_a_norm 
 .. +4095]); attn_output_b [8192->5120] = wo_b; attn_compressor_kv [5120->512], attn_compressor_gate [5120->512] (only
 ratio>1 sources 2,8,14), attn_compressor_norm [512]; indexer.attn_q_b [1280->4096] = indexer.wq_b; indexer.proj
 [5120->32] = weights_proj; indexer.attn_k [512->128] = indexer.wk; indexer.k_norm [128]; ffn_gate_inp [5120->384]
-= gate.weight (F32); exp_probs_b.bias = gate.bias; exp_probs_b_vl.bias (vision only, ignore); ffn_{gate,up,down}_exps
+= gate.weight (F32); exp_probs_b.bias = gate.bias; exp_probs_b_vl.bias (loaded and used by `encode_router_topk_vl` for image-span tokens); ffn_{gate,up,down}_exps
 = experts w1,w3,w2 (3D, expert is the outermost dim, each expert's matrix contiguous); ffn_*_shexp = shared expert;
 hc_attn_fn [20480->24], hc_attn_base [24], hc_attn_scale [3] (same for hc_ffn_*); engram_kv [6144->25600] = wkv;
 engram_gate [5120,4] = q_weight*k_weight product (one row of 5120 per hc copy — verify orientation against the
@@ -125,8 +121,8 @@ Kernel function names must be globally unique across .metal files (prefix with y
 
 ```
 src/core/      metal.hpp/.mm   Device/queue/library/pipeline cache, Buffer (MTLBuffer + offset + size), Encoder helper
-               arena.hpp/.cpp  page-aligned allocations wrapped as no-copy shared MTLBuffers; residency set
-               timer.hpp, log.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF location)
+               cli.hpp/.cpp    shared declarative CLI command/flag table, parser, help formatter, env forwarding
+               timer.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF + external Engram discovery)
 src/gguf/      gguf.hpp/.cpp   mmap-free parser of all splits: metadata map, tensor table {name,type,dims,file,offset,nbytes}
 src/store/     weights.*       loads resident (dense) tensors into arena buffers, optional repack per kernel layout;
                                TokenEmbd = token_embd rows by pread (not resident by default)
@@ -134,20 +130,29 @@ src/store/     weights.*       loads resident (dense) tensors into arena buffers
                                pools), pread pool (F_NOCACHE, 8-16 threads), policy.cpp (LRU / sampled LFU with aging /
                                static frequency-pinned), stats, ensure/prefetch/pin, leases released by command-buffer
                                completion, io_event (MTLSharedEvent) GPU waits, bulk stream ring for prefill
-               engram.*        engram row fetcher: rows -> packed 144 B rows (dedupe, 8-way row cache, async batches)
+               engram.*        engram row fetcher: rows -> raw row bytes (dedupe, 8-way row cache, async batches; main or external GGUF)
                io_pool.*       pread thread pool (2 priorities);  memguard.* free RAM / swap / arena sizing
                                (full API + bench numbers: docs/modules/store.md)
-src/kernels/   *.metal         all GPU kernels;  kernels.hpp/.mm  host-side `encode_*` functions (one per kernel family)
-src/model/     ds41.hpp/.mm    model state (KV rings, compressed caches, indexer caches, compressor states, engram hash
+src/kernels/   quant_types.hpp, quant.hpp/.mm   quantized matvec/matvec_n/matvec_exact_n/matmul/MoE host encoders
+               arch.hpp/.mm    hyper-connections, router, engram, embedding, sampling/logits, RMSNorm host encoders
+               attn.hpp/.mm    sparse attention, indexer, compressor, KV state + host encoders
+               *.metal, *.h    Metal 4 kernels and shared headers (quant_*, arch_*, attn_*, model, vision, sync, smoke, debug)
+src/model/     config.hpp      model hyperparameters and layer role helpers
+               ds41.hpp/.mm    model state (KV rings, compressed caches, indexer caches, compressor states, engram hash
                                history), decode(token), prefill(tokens chunk), verify_step(tokens, n) (0-ULP bit-exact
                                multi-token verification), warmup_verify(max_k), save/load state snapshot
-               spec_drafter.hpp zero-weight multi-tier SpecDrafter v6.2 (S4+/S3/Resync/Byte/Tri/Bi/IDF-PPM/Ident/Indent)
+               dec_layer.hpp/.mm  decode layer module helper;  engram_hash.hpp/.cpp  streaming CPU n-gram hasher
+               spec_drafter.hpp   zero-weight multi-tier SpecDrafter v6.2 (S4+/S3/Resync/Byte/Tri/Bi/IDF-PPM/Ident/Indent)
+               vision.hpp/.mm     optional mmproj vision encoder
 src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-tokenizer `joyai-llm`, special tokens
                chat.*          DeepSeek V4.1 chat formatting (hard-coded, matches the GGUF jinja template)
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server
+               unicode_table.inc  Unicode category table for pre-tokenization
 src/server/    http.*          OpenAI-compatible HTTP/1.1 + SSE server; generation via ms::server::Backend (docs/modules/tok.md)
-src/sample/    sampler.*       greedy / temp / top-p (GPU argmax for greedy)
-src/app/       main.cpp        `macseek` CLI: tokenize, detok, chat-format, serve; gen, bench, logits, snapshot (hooks)
+src/sample/    sampling.hpp/.cpp  sampling routing, GPU top-k exactness check, and full-vocabulary CPU fallback
+src/app/       main.cpp        `macseek` CLI entrypoint: tokenize, detok, chat-format, serve, gen, bench, logits, snapshot, profile (global `--engram`)
+               model_cmds.mm   model-backed CLI commands: gen, bench, logits, snapshot, profile
+               model_backend.hpp/.mm  server ModelBackend wrapping ds41::Model (prefix reuse, GPU sampling, speculative decode)
 tests/         unit tests per module (ctest), CPU references in tests/ref/*.cpp
 tools/         gguf_dump.py, oracle/ (llama.cpp logits dumper), quality.py, bench scripts, modellock.sh
 bench/         microbenchmarks (membw, matvec, matmul, attention)
@@ -182,8 +187,8 @@ Quant kernels live in `src/kernels/quant.hpp` (namespace `ms::q`, full docs: `do
 7. Attention: indexer scoring (decode: split over positions; prefill: tiled q x k with causal mask), top-k (512 of up to
    200K; candidate-block select), sparse attention decode (64 heads x 512, rows = window ∪ selected, sink), sparse
    attention prefill (per query its own window + its own top-k).
-Supported qtypes: F32, F16, BF16, Q4_0, Q8_0, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, plus Q2_K / Q3_K / IQ4_NL (engram rows, GPU + CPU dequant) and Q5_K / Q6_K (`token_embd`).
-IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS need the iq1s_grid / iq2xxs_grid / iq2xs_grid / ksigns tables: generate them from the published format description
+Supported qtypes: all 20 `QType` values (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `MXFP4`, `Q1_0`) plus `F8_E4M3` (`GType::F8_E4M3` for Engram). MoE shared experts support `Q5_K`, `Q6_K`, `Q8_0`, `BF16`; Engram rows support 9 formats (`IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F8_E4M3`, in-GGUF or external standalone Engram GGUF); `token_embd` supports 5 formats (`Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`).
+IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/Q1_0 need their grid/sign tables (`src/kernels/quant_grids.h`): generate them from the published format description
 (the grid values are data, not code — taking the table values is fine) and verify the CPU dequant against llama.cpp's
 `llama-quantize`-free path: `tools/oracle/dequant_check` (links libggml from Homebrew, test-only).
 
@@ -199,9 +204,10 @@ Unified GPU budget up to `60.0 GiB` (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wi
 `sysctl vm.swapusage` before/after every run). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
 `6.15 GiB` on Unsloth 1214 / 1017 `UD-IQ1_S`); `token_embd` stays pread-on-demand. Prefill activations/scratch share a
 unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), verify scratch uses ~8.5 MB lazily, and `P.logits`
-allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. Expert slot arena = remainder,
-auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9% residency on 1214
-`UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headroom=3.0 GiB)`. Engram row cache <= 0.5 GB.
+allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. If an optional `mmproj` vision tower
+is loaded, it allocates ~1.1 GiB before expert arena sizing (`src/model/ds41.mm`) so `memguard` accounts for it. Expert
+slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9%
+residency on 1214 `UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headroom=3.0 GiB)`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels: every kernel has a CPU reference (tests/ref) and a ctest with abs/rel tolerances on random data and the

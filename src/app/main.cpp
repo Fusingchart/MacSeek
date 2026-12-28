@@ -1,16 +1,7 @@
-// macseek CLI.
-//
-// Implemented here (module tok):
-//   macseek tokenize    [-m GGUF] (-p TEXT | -f FILE | --stdin) [--no-parse-special] [--bos] [--pieces] [--count]
-//                       [--bench N]
-//   macseek detok       [-m GGUF] (IDS... | -f FILE | --stdin) [--no-special] [--stream]
-//   macseek chat-format [-m GGUF] (-f REQUEST.json | --stdin) [--thinking-mode thinking|chat] [--effort E]
-//                       [--no-drop-thinking] [--no-gen-prompt] [--ids] [--batch]
-//   macseek serve       [-m GGUF] [--host H] [--port P] --echo        (echo backend; real backend: INTEGRATION HOOK)
-// Integration hooks (filled by the integration step, see "INTEGRATION HOOK" markers):
-//   macseek gen | bench | logits | snapshot | serve (with the model backend)
-//
-// -m defaults to $MACSEEK_GGUF or the UD-IQ1_S split 00001 (it holds the metadata + tokenizer, 5.8 MB).
+// macseek CLI entrypoint.
+// Commands and flags are defined in src/core/cli.{hpp,cpp} (shared with tests/test_cli.cpp).
+// Model-backed commands (gen, bench, logits, snapshot, profile) live in src/app/model_cmds.mm.
+// -m defaults to $MACSEEK_MODEL / auto-detected split 1 (holds metadata + tokenizer).
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "core/cli.hpp"
 #include "core/env.hpp"
 #include "core/timer.hpp"
 #include "server/http.hpp"
@@ -33,52 +25,6 @@ using namespace ms;
 namespace ms { std::unique_ptr<server::Backend> make_model_backend(const tok::Tokenizer& t, const std::string& id); }
 
 namespace {
-
-struct Args {
-  std::vector<std::string> pos;
-  std::vector<std::pair<std::string, std::string>> kv;
-  std::vector<std::string> flags;
-  bool flag(const char* f) const {
-    for (auto& x : flags)
-      if (x == f) return true;
-    return false;
-  }
-  std::string get(const char* k, const std::string& d = "") const {
-    for (auto& [a, b] : kv)
-      if (a == k) return b;
-    return d;
-  }
-  bool has(const char* k) const {
-    for (auto& [a, b] : kv)
-      if (a == k) return true;
-    return false;
-  }
-};
-
-// options that take a value
-bool takes_value(const std::string& a) {
-  static const char* kv[] = {"-m", "--model", "--mmproj", "--engram", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
-                             "--effort", "--host", "--port", "--max-tokens"};
-  for (auto* k : kv)
-    if (a == k) return true;
-  return false;
-}
-
-Args parse_args(int argc, char** argv, int start) {
-  Args a;
-  for (int i = start; i < argc; i++) {
-    std::string s = argv[i];
-    if (takes_value(s) && i + 1 < argc) {
-      std::string k = s == "--model" ? "-m" : s == "--prompt" ? "-p" : s == "--file" ? "-f" : s;
-      a.kv.emplace_back(k, argv[++i]);
-    } else if (s.size() > 1 && s[0] == '-' && !(s[1] >= '0' && s[1] <= '9')) {
-      a.flags.push_back(s);
-    } else {
-      a.pos.push_back(s);
-    }
-  }
-  return a;
-}
 
 bool read_file(const std::string& path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
@@ -95,7 +41,7 @@ std::string read_stdin() {
   return ss.str();
 }
 
-std::unique_ptr<tok::Tokenizer> load_tok(const Args& a) {
+std::unique_ptr<tok::Tokenizer> load_tok(const cli::ParsedArgs& a) {
   std::string path = a.get("-m", tok::default_gguf_path());
   std::string err;
   Timer t;
@@ -109,7 +55,7 @@ std::unique_ptr<tok::Tokenizer> load_tok(const Args& a) {
   return tk;
 }
 
-std::string input_text(const Args& a, bool* ok) {
+std::string input_text(const cli::ParsedArgs& a, bool* ok) {
   *ok = true;
   if (a.flag("--stdin")) return read_stdin();
   if (a.has("-f")) {
@@ -135,12 +81,11 @@ void print_ids(const std::vector<int32_t>& ids) {
   fwrite(s.data(), 1, s.size(), stdout);
 }
 
-int cmd_tokenize(const Args& a) {
+int cmd_tokenize(const cli::ParsedArgs& a) {
   bool ok;
   std::string text = input_text(a, &ok);
   if (!ok) {
-    fprintf(stderr, "usage: macseek tokenize [-m GGUF] (-p TEXT | -f FILE | --stdin) [--no-parse-special] "
-                    "[--bos] [--pieces] [--count] [--bench N]\n");
+    fputs(cli::format_command_help(*cli::find_command("tokenize")).c_str(), stderr);
     return 2;
   }
   auto tk = load_tok(a);
@@ -172,7 +117,7 @@ int cmd_tokenize(const Args& a) {
   return 0;
 }
 
-int cmd_detok(const Args& a) {
+int cmd_detok(const cli::ParsedArgs& a) {
   std::string src;
   if (a.flag("--stdin")) src = read_stdin();
   else if (a.has("-f")) {
@@ -209,14 +154,13 @@ int cmd_detok(const Args& a) {
   return 0;
 }
 
-int cmd_chat_format(const Args& a) {
+int cmd_chat_format(const cli::ParsedArgs& a) {
   std::string src;
   if (a.flag("--stdin")) src = read_stdin();
   else if (!a.has("-f") || !read_file(a.get("-f"), src)) {
-    fprintf(stderr, "usage: macseek chat-format (-f REQUEST.json | --stdin) [--thinking-mode thinking|chat] "
-                    "[--effort E] [--no-drop-thinking] [--no-gen-prompt] [--ids]\n"
-                    "  REQUEST: OpenAI chat request {messages, tools, ...}, an encoding.py test case, or a bare "
-                    "message array\n");
+    fputs(cli::format_command_help(*cli::find_command("chat-format")).c_str(), stderr);
+    fprintf(stderr,
+            "  REQUEST: OpenAI chat request {messages, tools, ...}, an encoding.py test case, or a bare message array\n");
     return 2;
   }
   json::Value body;
@@ -268,8 +212,8 @@ void on_signal(int) {
   if (g_server) g_server->stop();
 }
 
-int cmd_serve(const Args& a) {
-  if (a.has("--mmproj")) setenv("MACSEEK_MMPROJ", a.get("--mmproj").c_str(), 1);
+int cmd_serve(const cli::ParsedArgs& a) {
+  cli::apply_serve_env(a);
   auto tk = load_tok(a);
   std::unique_ptr<server::Backend> backend;
   if (a.flag("--echo")) {
@@ -299,56 +243,58 @@ int cmd_serve(const Args& a) {
   return 0;
 }
 
-int not_integrated(const char* cmd) {
-  fprintf(stderr, "macseek %s: not implemented yet (integration hook)\n", cmd);
-  return 3;
-}
-
-void usage() {
-  fprintf(stderr,
-          "usage: macseek <command> [options]\n"
-          "  tokenize     text -> token ids (llama-tokenize compatible output)\n"
-          "  detok        token ids -> text\n"
-          "  chat-format  render a chat request with the DeepSeek V4.1 template\n"
-          "  serve        OpenAI-compatible HTTP server + web chat UI (--host, --port 8080, --max-tokens, --ui, --echo)\n"
-          "  gen | bench | logits | snapshot   (integration hooks)\n"
-          "  common opts: -m/--model GGUF, --mmproj GGUF, --engram GGUF\n"
-          "\n"
-          "environment (see docs/env.md for full reference):\n"
-          "  MACSEEK_MODEL, MACSEEK_MODEL_DIR   model split 1 path or directory\n"
-          "  MACSEEK_MMPROJ, MACSEEK_ENGRAM, MACSEEK_ENGRAM_GGUF   vision / standalone Engram GGUF\n"
-          "  MACSEEK_SPEC (default 8), MACSEEK_VERBOSE (default 1)\n");
-}
-
 }  // namespace
 
-int cmd_gen(int argc, char** argv);
-int cmd_bench(int argc, char** argv);
-int cmd_logits(int argc, char** argv);
-int cmd_snapshot(int argc, char** argv);
-int cmd_profile(int argc, char** argv);
+int cmd_gen(const ms::cli::ParsedArgs& a);
+int cmd_bench(const ms::cli::ParsedArgs& a);
+int cmd_logits(const ms::cli::ParsedArgs& a);
+int cmd_snapshot(const ms::cli::ParsedArgs& a);
+int cmd_profile(const ms::cli::ParsedArgs& a);
 
 int main(int argc, char** argv) {
-  if (argc < 2) { usage(); return 2; }
+  if (argc < 2) {
+    fputs(cli::format_top_help().c_str(), stderr);
+    return 2;
+  }
   std::string cmd = argv[1];
-  Args a = parse_args(argc, argv, 2);
-  if (a.has("--engram")) setenv("MACSEEK_ENGRAM", a.get("--engram").c_str(), 1);
+  if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+    if (cmd == "help" && argc >= 3) {
+      if (const auto* sub = cli::find_command(argv[2])) {
+        fputs(cli::format_command_help(*sub).c_str(), stdout);
+        return 0;
+      }
+      fprintf(stderr, "unknown command '%s'\n", argv[2]);
+      fputs(cli::format_top_help().c_str(), stderr);
+      return 2;
+    }
+    fputs(cli::format_top_help().c_str(), stdout);
+    return 0;
+  }
+  const cli::CommandSpec* spec = cli::find_command(cmd);
+  if (!spec) {
+    fprintf(stderr, "unknown command '%s'\n", cmd.c_str());
+    fputs(cli::format_top_help().c_str(), stderr);
+    return 2;
+  }
+  cli::ParsedArgs a = cli::parse_args(*spec, argc, argv, 2);
+  if (a.help) {
+    fputs(cli::format_command_help(*spec).c_str(), stdout);
+    return 0;
+  }
+  if (!a.ok) {
+    fprintf(stderr, "error: %s\n", a.error.c_str());
+    fputs(cli::format_command_help(*spec).c_str(), stderr);
+    return 2;
+  }
+  cli::apply_global_env(a);
   if (cmd == "tokenize") return cmd_tokenize(a);
   if (cmd == "detok") return cmd_detok(a);
   if (cmd == "chat-format") return cmd_chat_format(a);
   if (cmd == "serve") return cmd_serve(a);
-  // ===== INTEGRATION HOOK (gen): load model, format/tokenize prompt (chat::format_request + Tokenizer::encode),
-  //       prefill + decode, stream with tok::StreamDecoder.
-  if (cmd == "gen") return cmd_gen(argc, argv);
-  // ===== INTEGRATION HOOK (bench): prefill/decode speed loop (SPEC §7).
-  if (cmd == "bench") return cmd_bench(argc, argv);
-  // ===== INTEGRATION HOOK (logits): dump full logits per position for tools/quality.py (SPEC §6 gate C).
-  if (cmd == "logits") return cmd_logits(argc, argv);
-  // ===== INTEGRATION HOOK (snapshot): save/load model state snapshots (SPEC §4.3).
-  if (cmd == "snapshot") return cmd_snapshot(argc, argv);
-  if (cmd == "profile") return cmd_profile(argc, argv);
-  if (cmd == "-h" || cmd == "--help" || cmd == "help") { usage(); return 0; }
-  fprintf(stderr, "unknown command '%s'\n", cmd.c_str());
-  usage();
+  if (cmd == "gen") return cmd_gen(a);
+  if (cmd == "bench") return cmd_bench(a);
+  if (cmd == "logits") return cmd_logits(a);
+  if (cmd == "snapshot") return cmd_snapshot(a);
+  if (cmd == "profile") return cmd_profile(a);
   return 2;
 }

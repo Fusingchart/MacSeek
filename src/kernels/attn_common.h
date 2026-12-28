@@ -36,11 +36,8 @@ inline float attn_round_e2m1(float x) {
   float r = rint(a * attn_pow2(1 - e)) * attn_pow2(e - 1);
   return copysign(r, x);
 }
-// block scale for fp8 act_quant with ue8m0 rounding: 2^ceil(log2(max(amax,1e-4)/448))
-inline float attn_fp8_scale(float amax) { return attn_pow2(attn_log2_ceil(max(amax, 1e-4f) * (1.0f / 448.0f))); }
 inline float attn_fp8_q(float x, float s, float inv_s) { return attn_round_e4m3(clamp(x * inv_s, -448.0f, 448.0f)) * s; }
 // fp4 with ue8m0 scale (indexer q / keys, block 32)
-inline float attn_fp4e8_scale(float amax) { return attn_pow2(attn_log2_ceil(max(amax, 6.0f * 0x1p-126f) * (1.0f / 6.0f))); }
 inline float attn_fp4e8_q(float x, float s, float inv_s) { return attn_round_e2m1(clamp(x * inv_s, -6.0f, 6.0f)) * s; }
 // fp4 with e4m3 scale (compressed KV, block 16)
 inline float attn_fp4e4_scale(float amax) { return attn_round_e4m3(min(precise::divide(max(amax, 6.0f * 0x1p-9f), 6.0f), 448.0f)); }
@@ -51,10 +48,6 @@ inline uint attn_fkey(float f) {
   uint u = as_type<uint>(f);
   uint k = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
   return (f == -INFINITY || isnan(f)) ? 0u : k;
-}
-inline float attn_unkey(uint k) {
-  uint u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
-  return as_type<float>(u);
 }
 
 // rope on one interleaved pair with table entry cs = (cos, sin)
