@@ -68,6 +68,17 @@ struct GenStats {
 
 enum class Finish { Stop, Length, Cancelled, Error };
 
+// Read-only capability snapshot reported by a Backend for GET /props and GET /v1/props.
+struct BackendCapabilities {
+  bool vision_loaded = false;
+  int spec_k = 0;
+  int max_images_per_request = 0;
+  int max_image_edge = 0;
+  uint64_t max_image_pixels = 0;
+  uint64_t max_request_pixels = 0;
+  size_t max_image_bytes = 0;
+};
+
 // Generation backend interface (integration hook).
 class Backend {
  public:
@@ -94,6 +105,7 @@ class Backend {
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
   virtual int max_context() const { return 0; }
+  virtual BackendCapabilities capabilities() const { return {}; }
 };
 
 // Dummy backend: replies with the text of the last user turn (the tokens between the last <｜User｜> and the next
@@ -127,6 +139,9 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   std::string ui_path;     // GET / serves this HTML file (read per request); "" = no UI
   size_t max_body_bytes = 64u << 20;
+  size_t max_header_bytes = 64u << 10;
+  size_t max_header_count = 128;
+  size_t max_request_line_bytes = 8u << 10;
   int send_timeout_ms = 5000;              // SO_SNDTIMEO on accepted client sockets (<= 0 disables)
   size_t sse_max_queued_chunks = 1024;     // per-request async SSE queue chunk limit (0 = unbounded)
   size_t sse_max_queued_bytes = 2u << 20;  // per-request async SSE queue byte limit (0 = unbounded)
@@ -162,7 +177,11 @@ class Server {
 };
 
 // Low-level helpers (exposed for tests).
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err);
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  int* http_status = nullptr,
+                  size_t max_header_bytes = 64u << 10,
+                  size_t max_header_count = 128,
+                  size_t max_request_line_bytes = 8u << 10);
 bool send_all(int fd, const void* p, size_t n);
 
 // Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
