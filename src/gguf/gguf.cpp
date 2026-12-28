@@ -321,8 +321,7 @@ bool read_gguf_metadata(const std::string& path,
   uint64_t nt = 0, nkv = 0;
   if (!r.get(nt) || !r.get(nkv)) return set_err(r.err);
   (void)nt;
-  uint64_t rem = r.pos <= r.fsize ? r.fsize - r.pos : 0;
-  if (nkv > rem / 12) { r.fail("unexpected EOF"); return set_err(r.err); }
+  if (nkv > r.remaining() / 12) { r.fail("unexpected EOF"); return set_err(r.err); }
 
   for (uint64_t k = 0; k < nkv; k++) {
     std::string key;
@@ -422,8 +421,8 @@ void Gguf::parse_file(int split) {
     KvValue v;
     if (!read_value(r, t, v)) throw_parse(r.err);
     if (key == "general.alignment") {
-      if (v.type == KvType::ARR || !v.is_int() || v.u == 0 || v.u > std::numeric_limits<uint32_t>::max() ||
-          (v.u & (v.u - 1)) != 0) {
+      if (v.type == KvType::ARR || v.type == KvType::BOOL || !v.is_int() || v.u == 0 ||
+          v.u > std::numeric_limits<uint32_t>::max() || (v.u & (v.u - 1)) != 0) {
         r.fail("invalid general.alignment");
         throw_parse(r.err);
       }
@@ -432,6 +431,7 @@ void Gguf::parse_file(int split) {
     if (!kv_.count(key)) { kv_order_.push_back(key); kv_.emplace(key, std::move(v)); }
   }
   if (split == 0) align_ = align;
+  if (nt > r.remaining() / 32) { r.fail("unexpected EOF"); throw_parse(r.err); }
   size_t first = tensors_.size();
   for (uint64_t k = 0; k < nt; k++) {
     TensorInfo ti;

@@ -66,8 +66,39 @@ int main() {
     t.wait();
     CHECK(t.ready() && t.latency_ms() >= 0 && check_rows(big, bo), "mode %s batch", ms::engram_mode_name(o.mode));
     auto s3 = f.stats();
+    CHECK(s3.errors == 0, "mode %s zero io errors (got %llu)", ms::engram_mode_name(o.mode), (unsigned long long)s3.errors);
     printf("mode %-5s: decode %zu rows -> %llu unique, %llu reads; batch 20000 rows -> %llu reads, %.1f MB read, %.2f ms\n",
            ms::engram_mode_name(o.mode), rows.size(), s1.unique, s1.reads, s3.reads - s2.reads, (s3.bytes_read - s2.bytes_read) / 1e6, t.latency_ms());
+  }
+  // final-row EOF clamp: aligned 4K/16K reads at file tail must clamp hi to file_size with zero IoPool errors
+  {
+    const uint64_t fsize = BASE + NR * RB;
+    const uint64_t last_off = BASE + (NR - 1) * RB;
+    const uint64_t aligns[3] = {1, 4096, 16384};
+    for (int mode = 0; mode < 3; mode++) {
+      ms::EngramOptions o; o.threads = 2; o.mode = (ms::EngramReadMode)mode; o.cache_bytes = 0;
+      ms::EngramFetcher f(fd, BASE, RB, NR, o);
+      std::vector<uint64_t> tail_rows = {NR - 1};
+      std::vector<uint8_t> out(RB, 0);
+      f.fetch_sync(tail_rows.data(), tail_rows.size(), out.data());
+      CHECK(check_rows(tail_rows, out), "eof clamp mode %s data", ms::engram_mode_name(o.mode));
+      auto s = f.stats();
+      const uint64_t lo = last_off / aligns[mode] * aligns[mode];
+      const uint64_t expect_len = fsize - lo;
+      CHECK(s.errors == 0, "eof clamp mode %s errors %llu", ms::engram_mode_name(o.mode), (unsigned long long)s.errors);
+      CHECK(s.bytes_read == expect_len, "eof clamp mode %s bytes_read %llu != %llu",
+            ms::engram_mode_name(o.mode), (unsigned long long)s.bytes_read, (unsigned long long)expect_len);
+      if (aligns[mode] > 1) CHECK(expect_len < aligns[mode], "eof clamp mode %s actually clamped", ms::engram_mode_name(o.mode));
+
+      // Merged last two rows at EOF also clamp cleanly with zero errors
+      f.reset_stats();
+      std::vector<uint64_t> pair_rows = {NR - 2, NR - 1};
+      std::vector<uint8_t> pair_out(2 * RB, 0);
+      f.fetch_sync(pair_rows.data(), pair_rows.size(), pair_out.data());
+      CHECK(check_rows(pair_rows, pair_out), "eof clamp pair mode %s data", ms::engram_mode_name(o.mode));
+      auto sp = f.stats();
+      CHECK(sp.errors == 0, "eof clamp pair mode %s errors %llu", ms::engram_mode_name(o.mode), (unsigned long long)sp.errors);
+    }
   }
   // no cache
   {

@@ -3,6 +3,8 @@
 #include "core/env.hpp"
 #include "store/io_pool.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -45,7 +47,7 @@ EngramFetcher::EngramFetcher(const Gguf& g, const EngramOptions& o) : o_(o) {
   if (rb == 0 || rb > std::numeric_limits<uint32_t>::max())
     throw std::runtime_error("engram: invalid row_bytes");
   fd_ = o.nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-  base_ = t.offset; row_bytes_ = (uint32_t)rb; n_rows_ = (uint64_t)t.ne[1]; type_ = t.type;
+  base_ = t.offset; row_bytes_ = (uint32_t)rb; n_rows_ = (uint64_t)t.ne[1]; file_size_ = g.file_size(t.split); type_ = t.type;
   init();
 }
 
@@ -54,6 +56,10 @@ EngramFetcher::EngramFetcher(int fd, uint64_t base, uint32_t rb, uint64_t nr, co
 
 void EngramFetcher::init() {
   if (row_bytes_ == 0) throw std::runtime_error("engram: row_bytes must be > 0");
+  if (file_size_ == 0 && fd_ >= 0) {
+    struct stat st;
+    if (fstat(fd_, &st) == 0 && st.st_size > 0) file_size_ = (uint64_t)st.st_size;
+  }
   pool_ = std::make_unique<IoPool>(o_.threads, std::max<uint32_t>(o_.max_merge, 32768) + 16384);
   if (o_.cache_bytes >= (size_t)kWays * row_bytes_) {
     uint64_t sets = o_.cache_bytes / ((uint64_t)kWays * row_bytes_);
@@ -133,14 +139,18 @@ EngramFetcher::Ticket EngramFetcher::fetch(const uint64_t* rows, size_t n, void*
   }
   auto req = std::make_shared<IoRequest>();
   const uint64_t A = o_.mode == EngramReadMode::Exact ? 1 : o_.mode == EngramReadMode::Page4K ? 4096 : 16384;
+  auto clamp_hi = [this](uint64_t aligned_hi, uint64_t row_end) -> uint64_t {
+    if (file_size_ > 0 && aligned_hi > file_size_) return std::max(file_size_, row_end);
+    return aligned_hi;
+  };
   for (size_t m = 0; m < st->miss.size();) {
     uint64_t off = base_ + st->miss[m].row * RB;
-    uint64_t lo = off / A * A, hi = (off + RB + A - 1) / A * A;
+    uint64_t lo = off / A * A, hi = clamp_hi((off + RB + A - 1) / A * A, off + RB);
     size_t me = m + 1;
     if (A > 1) {
       while (me < st->miss.size()) {
         uint64_t o2 = base_ + st->miss[me].row * RB;
-        uint64_t lo2 = o2 / A * A, hi2 = (o2 + RB + A - 1) / A * A;
+        uint64_t lo2 = o2 / A * A, hi2 = clamp_hi((o2 + RB + A - 1) / A * A, o2 + RB);
         if (lo2 > hi || hi2 - lo > o_.max_merge) break;
         hi = std::max(hi, hi2); me++;
       }
@@ -175,6 +185,7 @@ EngramFetcher::Ticket EngramFetcher::fetch(const uint64_t* rows, size_t n, void*
     {
       std::lock_guard<std::mutex> g(smu_);
       st_.bytes_read += r.bytes.load();
+      st_.errors += (uint64_t)r.errors.load();
       st_.fetch_ms += std::chrono::duration<double, std::milli>(t1 - st->t0).count();
     }
     std::lock_guard<std::mutex> g(st->mu);

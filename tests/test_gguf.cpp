@@ -380,6 +380,61 @@ void test_read_gguf_metadata() {
     CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "unknown kv type should fail");
     CHECK(!err.empty(), "unknown kv type should set err");
   }
+
+  // 8) Empty file -> false + non-empty err
+  {
+    TempFile tf(base + "_empty.gguf");
+    GgufBuf g;
+    CHECK(g.write(tf.path), "write empty");
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "empty file should fail");
+    CHECK(!err.empty(), "empty file should set err");
+  }
+
+  // 9) Deeply nested arrays (> 16 levels) -> rejected both when skipped (filtered) and decoded (unfiltered)
+  {
+    TempFile tf(base + "_deep_arr.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.kv_key("deep.arr", ms::KvType::ARR);
+    for (int d = 0; d < 17; d++) {
+      g.put<uint32_t>((uint32_t)ms::KvType::ARR);
+      g.put<uint64_t>(1);
+    }
+    g.put<uint32_t>((uint32_t)ms::KvType::U32);
+    g.put<uint64_t>(1);
+    g.put<uint32_t>(7);
+    CHECK(g.write(tf.path), "write deep_arr");
+    std::unordered_set<std::string> filter = {"other.key"};
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, &filter, kv, &err), "deep nested skip should fail");
+    CHECK(!err.empty(), "deep nested skip should set err");
+    err.clear();
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "deep nested read should fail");
+    CHECK(!err.empty(), "deep nested read should set err");
+  }
+
+  // 10) Huge array count (overflow/OOM guard) -> rejected cleanly
+  {
+    TempFile tf(base + "_huge_arr.gguf");
+    GgufBuf g;
+    g.header(3, 0, 1);
+    g.kv_key("huge.arr", ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::U32);
+    g.put<uint64_t>((1ull << 62) + 1);
+    g.put<uint32_t>(0);
+    CHECK(g.write(tf.path), "write huge_arr");
+    std::unordered_set<std::string> filter = {"other.key"};
+    std::unordered_map<std::string, ms::KvValue> kv;
+    std::string err;
+    CHECK(!ms::read_gguf_metadata(tf.path, &filter, kv, &err), "huge arr skip should fail");
+    CHECK(!err.empty(), "huge arr skip should set err");
+    err.clear();
+    CHECK(!ms::read_gguf_metadata(tf.path, nullptr, kv, &err), "huge arr read should fail");
+    CHECK(!err.empty(), "huge arr read should set err");
+  }
 }
 }  // namespace
 
