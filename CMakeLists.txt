@@ -96,6 +96,7 @@ file(GLOB REF_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/ref/*.cpp)
 if(REF_SRCS)
   add_library(macseek_ref STATIC ${REF_SRCS})
   target_include_directories(macseek_ref PUBLIC ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(macseek_ref PUBLIC macseek_lib)
 endif()
 
 file(GLOB CPU_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
