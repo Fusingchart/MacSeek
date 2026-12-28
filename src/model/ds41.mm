@@ -1191,6 +1191,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   bool head_done = false;
   std::unique_ptr<Enc> e_cb1;
   std::unique_ptr<Enc> prev_moe_tail;
+  ExpertLease dec_active_lease;
+  std::vector<ExpertLease> dec_leases;
   static id<MTLEvent> pchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
   static uint64_t pval = 0;
   // Each layer's expert-address table gets its own 1 KB (MACSEEK_TBL_STRIDE): with a packed table the GPU's read of
@@ -1354,12 +1356,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       eng_ev.signaledValue = ev_eng;
       engram_ms += tw_e.ms();
     }
-    std::vector<ExpertLease> leases;
-    leases.reserve(cfg_.n_layers);
+    static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+    if (!lease_release_early) dec_leases.reserve(cfg_.n_layers);
   for (int l = 0; l < cfg_.n_layers; l++) {
       Timer tw;
       while (rdy.signaledValue < b0 + 1 + l) { }
       wait_ms += tw.ms();
+      if (lease_release_early && l > 0) dec_active_lease.release();
       Timer tx;
       int rids_cur[6];
       const int* rsrc = tforce ? tforced : (const int*)P.rids.cpu();
@@ -1411,7 +1414,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
         }
       }
-      leases.push_back(std::move(lease));
+      if (lease_release_early) dec_active_lease = std::move(lease);
+      else dec_leases.push_back(std::move(lease));
       exp_ms += tx.ms();
       if (do_dec_2cb && l == 0) {
         // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
@@ -1737,6 +1741,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   wait_ms += tw.ms();
   gpu_ms += e->gpu_ms();
   if (e_cb1) { e_cb1->wait(); gpu_ms += e_cb1->gpu_ms(); e_cb1.reset(); }
+  dec_active_lease.release();
+  dec_leases.clear();
   if (prev_moe_tail) { prev_moe_tail->wait(); moe_gpu_ms += prev_moe_tail->gpu_ms(); prev_moe_tail.reset(); }
   if (!P.cache_flushed) { Device::get().flush_shader_cache(); P.cache_flushed = true; }
   if (topk_out) {
@@ -2330,8 +2336,10 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
 
   // 4) CPU handshake loop across all 40 layers: deduplicate experts, single batch ensure(), fill tables, prefetch l+1
   double wait_ms = 0, exp_ms = 0;
+  static const bool lease_release_early = env_int("MACSEEK_LEASE_RELEASE_EARLY", 1) != 0;
+  ExpertLease active_lease;
   std::vector<ExpertLease> leases;
-  leases.reserve(cfg_.n_layers);
+  if (!lease_release_early) leases.reserve(cfg_.n_layers);
   int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
   auto v_pf_policy_for = [&](int layer) {
     const uint64_t slot_bytes = cache_->classes()[cache_->layer_class(layer)].slot_bytes;
@@ -2419,6 +2427,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     Timer tw;
     while (vrdy.signaledValue < b0 + 1 + (uint64_t)l) {}
     wait_ms += tw.ms();
+    if (lease_release_early && l > 0) active_lease.release();
     Timer tx;
     const int* rids = (const int*)V.rids.cpu();
     memcpy(layer_rids[l], rids, (size_t)n * 6 * sizeof(int));
@@ -2506,7 +2515,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       lease.wait();
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
     }
-    leases.push_back(std::move(lease));
+    if (lease_release_early) active_lease = std::move(lease);
+    else leases.push_back(std::move(lease));
     exp_ms += tx.ms();
     if (do_2cb && l == 0) {
       // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
@@ -2521,6 +2531,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   Timer tw_tail;
   if (e1) e1->wait();
   e0.wait();
+  active_lease.release();
+  leases.clear();
   wait_ms += tw_tail.ms();
   const double gpu_ms = e0.gpu_ms() + (e1 ? e1->gpu_ms() : 0.0);
 
