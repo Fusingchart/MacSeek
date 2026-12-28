@@ -440,36 +440,222 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
-function msgHtml(m, idx, live) {
-  const who = m.role === "user" ? "USER" : "MODEL";
-  let body = "";
-  if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
-    body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
-  } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
-  }
-  const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
+function toolsHtml(role, idx) {
+  return `<div class="tools">` +
+    (role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
     `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+}
+function makeSlot(cls) { const d = document.createElement("div"); d.className = cls; return d; }
+function ensureThinkSlot(slots, state, openByDefault) {
+  if (slots.thinkDetails) return;
+  const details = document.createElement("details");
+  details.className = "think";
+  details.open = openByDefault;
+  state.expectedOpen = openByDefault;
+  const summary = document.createElement("summary");
+  const span = document.createElement("span");
+  span.textContent = "THINKING · 0 CH";
+  summary.appendChild(span);
+  const tbody = document.createElement("div");
+  tbody.className = "tbody";
+  const textNode = document.createTextNode("");
+  tbody.appendChild(textNode);
+  details.appendChild(summary);
+  details.appendChild(tbody);
+  summary.addEventListener("click", () => { state.userToggledThink = true; });
+  details.addEventListener("toggle", () => {
+    if (details.open !== state.expectedOpen) {
+      state.userToggledThink = true;
+      state.expectedOpen = details.open;
+    }
+  });
+  slots.think.appendChild(details);
+  slots.thinkDetails = details;
+  slots.thinkSummarySpan = span;
+  slots.thinkTextNode = textNode;
+}
+function patchProgressSlot(slots, state, m) {
+  if (m.progress != null) {
+    if (!slots.progressLabel) {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const span = document.createElement("span");
+      span.appendChild(document.createTextNode("PREFILL "));
+      const b = document.createElement("b");
+      span.appendChild(b);
+      meta.appendChild(span);
+      const prog = document.createElement("div");
+      prog.className = "progress";
+      const bar = document.createElement("i");
+      prog.appendChild(bar);
+      slots.progress.appendChild(meta);
+      slots.progress.appendChild(prog);
+      slots.progressLabel = b;
+      slots.progressBar = bar;
+    }
+    if (state.progress !== m.progress) {
+      slots.progressLabel.textContent = m.progress;
+      state.progress = m.progress;
+    }
+    const pct = m.progressPct || 0;
+    if (state.progressPct !== pct) {
+      slots.progressBar.style.width = pct + "%";
+      state.progressPct = pct;
+    }
+  } else if (slots.progressLabel) {
+    slots.progress.textContent = "";
+    slots.progressLabel = null;
+    slots.progressBar = null;
+    state.progress = null;
+    state.progressPct = null;
+  }
+}
+function createMsgNode(m, idx, live) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}`;
+  el.dataset.i = String(idx);
+  const who = document.createElement("div");
+  who.className = "who";
+  who.innerHTML = `<span class="n">${pad(idx + 1)}</span><span>${m.role === "user" ? "USER" : "MODEL"}</span>`;
+  const body = document.createElement("div");
+  body.className = "body";
+  el.appendChild(who);
+  el.appendChild(body);
+  if (m.role === "user") {
+    body.innerHTML = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>${live ? "" : toolsHtml("user", idx)}`;
+    return { el, state: null };
+  }
+  const slots = {
+    think: makeSlot("slot-think"),
+    progress: makeSlot("slot-progress"),
+    content: makeSlot("slot-content"),
+    err: makeSlot("slot-err"),
+    cursor: makeSlot("slot-cursor"),
+    meta: makeSlot("slot-meta"),
+    tools: makeSlot("slot-tools"),
+    thinkDetails: null, thinkSummarySpan: null, thinkTextNode: null,
+    progressLabel: null, progressBar: null,
+  };
+  const state = {
+    msg: m, idx, slots,
+    reasoningLen: 0, renderedContent: "",
+    progress: null, progressPct: null,
+    expectedOpen: false, userToggledThink: false, autoCollapsed: false,
+  };
+  body.append(slots.think, slots.progress, slots.content, slots.err, slots.cursor, slots.meta, slots.tools);
+  if (m.reasoning) {
+    ensureThinkSlot(slots, state, Boolean(live && !m.content));
+    slots.thinkTextNode.appendData(m.reasoning);
+    slots.thinkSummarySpan.textContent = `THINKING · ${m.reasoning.length} CH`;
+    state.reasoningLen = m.reasoning.length;
+  }
+  patchProgressSlot(slots, state, m);
+  if (m.content) {
+    slots.content.innerHTML = md(m.content);
+    state.renderedContent = m.content;
+  }
+  if (m.error) slots.err.innerHTML = `<div class="err">ERROR · ${esc(m.error)}</div>`;
+  if (live) {
+    slots.cursor.innerHTML = `<span class="cursor"></span>`;
+  } else {
+    slots.meta.innerHTML = metaHtml(m.meta);
+    slots.tools.innerHTML = toolsHtml("assistant", idx);
+  }
+  return { el, state };
+}
+let activeState = null, renderQueued = false, renderRafId = null;
+const isAtBottom = (log) => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+function cancelRenderSoon() {
+  if (renderRafId != null) { cancelAnimationFrame(renderRafId); renderRafId = null; }
+  renderQueued = false;
+}
+function patchActiveFields(state) {
+  const m = state.msg, slots = state.slots;
+  if (m.reasoning && m.reasoning.length > state.reasoningLen) {
+    ensureThinkSlot(slots, state, !m.content);
+    slots.thinkTextNode.appendData(m.reasoning.slice(state.reasoningLen));
+    state.reasoningLen = m.reasoning.length;
+    slots.thinkSummarySpan.textContent = `THINKING · ${state.reasoningLen} CH`;
+  }
+  patchProgressSlot(slots, state, m);
+  const content = m.content || "";
+  if (content !== state.renderedContent) {
+    if (content && slots.thinkDetails && !state.userToggledThink && !state.autoCollapsed) {
+      state.autoCollapsed = true;
+      state.expectedOpen = false;
+      slots.thinkDetails.open = false;
+    }
+    slots.content.innerHTML = content ? md(content) : "";
+    state.renderedContent = content;
+  }
+}
+function appendMessage(m, idx, live) {
+  const log = $("#log");
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const atBottom = isAtBottom(log);
+  const { el, state } = createMsgNode(m, idx, live);
+  log.appendChild(el);
+  if (live) activeState = state;
+  if (atBottom || live || m.role === "user") log.scrollTop = log.scrollHeight;
+}
+function patchActiveMessage() {
+  if (!activeState) return;
+  const log = $("#log");
+  const atBottom = isAtBottom(log);
+  patchActiveFields(activeState);
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+function finalizeActiveMessage() {
+  cancelRenderSoon();
+  if (!activeState) { render(); return; }
+  const log = $("#log");
+  const atBottom = isAtBottom(log);
+  const state = activeState;
+  const m = state.msg, slots = state.slots;
+  patchActiveFields(state);
+  if (slots.thinkDetails && !state.userToggledThink && slots.thinkDetails.open) {
+    state.autoCollapsed = true;
+    state.expectedOpen = false;
+    slots.thinkDetails.open = false;
+  }
+  slots.err.innerHTML = m.error ? `<div class="err">ERROR · ${esc(m.error)}</div>` : "";
+  slots.cursor.textContent = "";
+  slots.meta.innerHTML = metaHtml(m.meta);
+  slots.tools.innerHTML = toolsHtml("assistant", state.idx);
+  activeState = null;
+  if (atBottom) log.scrollTop = log.scrollHeight;
 }
 function render() {
+  cancelRenderSoon();
+  activeState = null;
   const log = $("#log");
   if (!msgs.length) {
     log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
+  const atBottom = isAtBottom(log);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const live = busy && i === msgs.length - 1 && m.role === "assistant";
+    const { el, state } = createMsgNode(m, i, live);
+    frag.appendChild(el);
+    if (live) activeState = state;
+  }
+  log.replaceChildren(frag);
   if (atBottom || busy) log.scrollTop = log.scrollHeight;
 }
-let renderQueued = false;
-function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
+function renderSoon() {
+  if (!renderQueued) {
+    renderQueued = true;
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = null;
+      renderQueued = false;
+      patchActiveMessage();
+    });
+  }
+}
 function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
 
 $("#log").addEventListener("click", async (e) => {
@@ -504,7 +690,7 @@ function buildBody() {
 }
 async function generate() {
   const a = { role: "assistant", content: "", reasoning: "" };
-  msgs.push(a); setBusy(true); render();
+  msgs.push(a); setBusy(true); appendMessage(a, msgs.length - 1, true);
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
   poll = setInterval(async () => {
@@ -550,7 +736,7 @@ async function generate() {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
@@ -558,7 +744,8 @@ $("#composer").addEventListener("submit", (e) => {
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
   resetNewchatConfirm();
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  const u = { role: "user", content: text };
+  msgs.push(u); appendMessage(u, msgs.length - 1, false); $("#input").value = ""; autosize(); save(); generate();
 });
 const input = $("#input");
 const newchat = $("#newchat");
