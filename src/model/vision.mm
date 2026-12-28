@@ -14,11 +14,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
 #include <fstream>
 #include <string_view>
 
 #include "core/env.hpp"
+#include "core/model_path.hpp"
 #include "core/timer.hpp"
 #include "gguf/gguf.hpp"
 
@@ -394,28 +394,6 @@ bool read_bf16_into(const Gguf& g, const std::string& name, size_t expected_nel,
   return true;
 }
 
-std::string to_lower_ascii(std::string s) {
-  for (char& c : s) c = (char)std::tolower((unsigned char)c);
-  return s;
-}
-
-std::string find_mmproj_in_dir(const std::string& dir) {
-  if (dir.empty()) return "";
-  DIR* d = opendir(dir.c_str());
-  if (!d) return "";
-  std::vector<std::string> cands;
-  while (dirent* ent = readdir(d)) {
-    std::string n = ent->d_name;
-    std::string nl = to_lower_ascii(n);
-    if (nl.size() > 5 && nl.substr(nl.size() - 5) == ".gguf" && nl.find("mmproj") != std::string::npos) {
-      cands.push_back(n);
-    }
-  }
-  closedir(d);
-  std::sort(cands.begin(), cands.end());
-  return cands.empty() ? "" : (dir + "/" + cands[0]);
-}
-
 struct VisPso {
   void* gemm_f32 = nullptr;
   void* gemm_bf16 = nullptr;
@@ -514,23 +492,7 @@ VisionEncoder::~VisionEncoder() {
 }
 
 std::string find_mmproj_path(const std::string& model_path) {
-  std::string env = env_str("MACSEEK_MMPROJ", "");
-  if (!env.empty()) {
-    std::string low = to_lower_ascii(env);
-    if (low == "none" || low == "0" || low == "off" || low == "false") return "";
-    return Gguf::exists(env) ? env : "";
-  }
-  std::string mdir = env_str("MACSEEK_MODEL_DIR", "");
-  if (!mdir.empty()) {
-    std::string p = find_mmproj_in_dir(mdir);
-    if (!p.empty()) return p;
-  }
-  size_t sl = model_path.rfind('/');
-  if (sl != std::string::npos) {
-    std::string p = find_mmproj_in_dir(model_path.substr(0, sl));
-    if (!p.empty()) return p;
-  }
-  return "";
+  return ms::find_mmproj_path(model_path);
 }
 
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_path, std::string* err, bool verbose) {

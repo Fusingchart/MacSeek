@@ -35,11 +35,19 @@ def find_split1(directory):
     s1 = sorted(glob.glob(os.path.join(directory, "*-00001-of-*.gguf")))
     if s1:
         return s1[0]
-    any_g = sorted(
-        p for p in glob.glob(os.path.join(directory, "*.gguf"))
-        if not any(k in os.path.basename(p).lower() for k in ("mmproj", "dspark"))
-    )
-    return any_g[0] if any_g else ""
+    any_g = []
+    any_engram = []
+    for p in sorted(glob.glob(os.path.join(directory, "*.gguf"))):
+        lo = os.path.basename(p).lower()
+        if any(k in lo for k in ("mmproj", "dspark")):
+            continue
+        if "engram" in lo:
+            any_engram.append(p)
+        else:
+            any_g.append(p)
+    if any_g:
+        return any_g[0]
+    return any_engram[0] if any_engram else ""
 
 
 def default_model():
