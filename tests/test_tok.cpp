@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -68,6 +69,36 @@ static void test_json() {
   CHECK_EQ(v.dump(), std::string("{\"b\": 1, \"a\": [true, null, 2.5, \"xé😀\\n\\u0001\"], \"c\": {\"z\": 0, \"y\": 100.0}}"));
   CHECK(!json::parse("{\"a\": }", v, &err));
   CHECK(!json::parse("[1, 2", v, &err));
+
+  // Value::as_int() safety on boundaries, overflow, NaN, Infinity
+  CHECK_EQ(json::Value(LLONG_MAX).as_int(-7), LLONG_MAX);
+  CHECK_EQ(json::Value(LLONG_MIN).as_int(-7), LLONG_MIN);
+  CHECK_EQ(json::parse_or_null("9223372036854775807").as_int(-7), LLONG_MAX);
+  CHECK_EQ(json::parse_or_null("-9223372036854775808").as_int(-7), LLONG_MIN);
+  CHECK_EQ(json::parse_or_null("9223372036854775808").as_int(-7), -7LL);
+  CHECK_EQ(json::parse_or_null("-9223372036854775809").as_int(-7), -7LL);
+  CHECK_EQ(json::parse_or_null("999999999999999999999999999").as_int(-7), -7LL);
+  CHECK_EQ(json::Value(1e30).as_int(-7), -7LL);
+  CHECK_EQ(json::Value(-1e30).as_int(-7), -7LL);
+  CHECK_EQ(json::Value(9223372036854775808.0).as_int(-7), -7LL);
+  CHECK_EQ(json::Value(NAN).as_int(-7), -7LL);
+  CHECK_EQ(json::Value(INFINITY).as_int(-7), -7LL);
+  CHECK_EQ(json::Value(-INFINITY).as_int(-7), -7LL);
+  CHECK_EQ(json::Value("123").as_int(-7), -7LL);
+
+  // Value::try_as_int() strict integer extraction
+  int32_t i32 = 0;
+  CHECK(json::parse_or_null("42").try_as_int<int32_t>(i32, 0, 100) && i32 == 42);
+  CHECK(json::parse_or_null("100.0").try_as_int<int32_t>(i32, 0, 100) && i32 == 100);
+  CHECK(json::parse_or_null("1e2").try_as_int<int32_t>(i32, 0, 100) && i32 == 100);
+  CHECK(!json::parse_or_null("1.5").try_as_int<int32_t>(i32, 0, 100));
+  CHECK(!json::parse_or_null("-1").try_as_int<int32_t>(i32, 0, 100));
+  CHECK(!json::parse_or_null("101").try_as_int<int32_t>(i32, 0, 100));
+  CHECK(!json::parse_or_null("3000000000").try_as_int<int32_t>(i32));
+  CHECK(!json::Value(NAN).try_as_int<int32_t>(i32));
+  CHECK(!json::Value(INFINITY).try_as_int<int32_t>(i32));
+  CHECK(!json::Value("42").try_as_int<int32_t>(i32));
+  CHECK(!json::Value(true).try_as_int<int32_t>(i32));
 
   // Large object with duplicate keys: O(N) parsing, insertion order preserved, last-wins
   {
@@ -926,6 +957,212 @@ static std::unique_ptr<tok::Tokenizer> make_synthetic_tokenizer() {
   return tk;
 }
 
+class BoundedEchoBackend : public server::EchoBackend {
+ public:
+  BoundedEchoBackend(const tok::Tokenizer& t, int max_ctx) : EchoBackend(t), max_ctx_(max_ctx) {}
+  int max_context() const override { return max_ctx_; }
+  server::GenError last_error() const override { return err_; }
+  void force_error(int status, std::string type, std::string msg, std::string code = "") {
+    fail_ = true;
+    err_ = server::GenError{status, std::move(type), std::move(code), std::move(msg)};
+  }
+  void clear_error() {
+    fail_ = false;
+    err_ = server::GenError{};
+  }
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    calls++;
+    if (fail_) return server::Finish::Error;
+    return EchoBackend::generate(prompt, p, emit);
+  }
+  std::atomic<int> calls{0};
+
+ private:
+  int max_ctx_;
+  bool fail_ = false;
+  server::GenError err_;
+};
+
+static void test_server_validation() {
+  auto tk = make_synthetic_tokenizer();
+  CHECK(tk != nullptr);
+  if (!tk) return;
+  const int32_t n_vocab = tk->n_vocab();
+
+  BoundedEchoBackend be(*tk, /*max_ctx=*/32);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(*tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+  CHECK(port > 0);
+
+  auto check_400 = [&](const std::string& path, const std::string& body, const char* expected_code = nullptr) {
+    int before = be.calls.load();
+    Resp r = http(port, "POST", path, body);
+    CHECK_EQ(r.status, 400);
+    CHECK(r.headers.find("application/json") != std::string::npos);
+    CHECK(r.headers.find("text/event-stream") == std::string::npos);
+    json::Value parsed = json::parse_or_null(r.body);
+    CHECK(parsed["error"]["message"].is_string());
+    if (expected_code) CHECK_EQ(parsed["error"]["code"].as_string(), std::string(expected_code));
+    CHECK_EQ(be.calls.load(), before);
+  };
+
+  // Out-of-range and malformed /v1/completions token IDs
+  check_400("/v1/completions", R"({"prompt": [-1]})");
+  check_400("/v1/completions", "{\"prompt\": [" + std::to_string(n_vocab) + "]}");
+  check_400("/v1/completions", "{\"prompt\": [7, " + std::to_string(n_vocab + 50) + "]}");
+  check_400("/v1/completions", R"({"prompt": [7, 1.5]})");
+  check_400("/v1/completions", R"({"prompt": [7, 1e30]})");
+  check_400("/v1/completions", R"({"prompt": [7, NaN]})");
+  check_400("/v1/completions", R"({"prompt": [7, "bad"]})");
+  check_400("/v1/completions", R"({"prompt": []})");
+  check_400("/v1/completions", R"({"prompt": ""})");
+  check_400("/v1/completions", R"({"prompt": "", "stream": true})");
+
+  // Valid numeric token array succeeds
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": [7, 8, 9]})");
+    CHECK_EQ(r.status, 200);
+  }
+
+  // Invalid sampling parameters on /v1/completions and /v1/chat/completions
+  const std::string chat_base = R"("messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat")";
+  check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": 0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": -1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "max_completion_tokens": 0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "max_completion_tokens": -5})");
+  check_400("/v1/completions", R"({"prompt": "hi", "max_tokens": 1.5})");
+  check_400("/v1/completions", R"({"prompt": "hi", "temperature": -0.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "temperature": 2.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "temperature": NaN})");
+  check_400("/v1/completions", R"({"prompt": "hi", "temperature": Infinity})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": 1.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_k": -1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "min_p": -0.01})");
+  check_400("/v1/completions", R"({"prompt": "hi", "min_p": 1.01})");
+  check_400("/v1/completions", R"({"prompt": "hi", "repetition_penalty": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "repetition_penalty": -1.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "repeat_penalty": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "repeat_last_n": -2})");
+  check_400("/v1/completions", R"({"prompt": "hi", "presence_penalty": -2.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "presence_penalty": 2.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": -2.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": 2.1})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"temperature":3.0})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"max_tokens":0})");
+
+  // repeat_last_n == -1 (full-context penalty) is accepted
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "repeat_last_n": -1, "repetition_penalty": 1.1})");
+    CHECK_EQ(r.status, 200);
+  }
+
+  // logit_bias validation: key parsing, vocab bounds, bias bounds, max entries (256)
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"abc": 1.0}})");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"7x": 1.0}})");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"-1": 1.0}})");
+  check_400("/v1/completions", "{\"prompt\": \"hi\", \"logit_bias\": {\"" + std::to_string(n_vocab) + "\": 1.0}}");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"7": 100.1}})");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"7": -100.1}})");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": {"7": NaN}})");
+  check_400("/v1/completions", R"({"prompt": "hi", "logit_bias": []})");
+  {
+    json::Value lb = json::Value::object();
+    for (int i = 0; i < 257; i++) lb.set(std::to_string(i), json::Value(1.0));
+    json::Value rq = json::Value::object();
+    rq.set("prompt", json::Value("hi"));
+    rq.set("logit_bias", std::move(lb));
+    check_400("/v1/completions", rq.dump());
+  }
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "logit_bias": {"7": 10.0, "8": -100.0, "9": 100.0}})");
+    CHECK_EQ(r.status, 200);
+  }
+
+  // Oversized stop lists (> 16 strings or > 256 bytes)
+  {
+    json::Value stops = json::Value::array();
+    for (int i = 0; i < 17; i++) stops.push_back(json::Value("s" + std::to_string(i)));
+    json::Value rq = json::Value::object();
+    rq.set("prompt", json::Value("hi"));
+    rq.set("stop", std::move(stops));
+    check_400("/v1/completions", rq.dump());
+  }
+  {
+    json::Value stops = json::Value::array();
+    for (int i = 0; i < 16; i++) stops.push_back(json::Value("s" + std::to_string(i)));
+    json::Value rq = json::Value::object();
+    rq.set("prompt", json::Value("hi"));
+    rq.set("stop", std::move(stops));
+    CHECK_EQ(http(port, "POST", "/v1/completions", rq.dump()).status, 200);
+  }
+  {
+    json::Value rq = json::Value::object();
+    rq.set("prompt", json::Value("hi"));
+    rq.set("stop", json::Value(std::string(257, 'a')));
+    check_400("/v1/completions", rq.dump());
+    rq.set("stop", json::Value(std::string(256, 'a')));
+    CHECK_EQ(http(port, "POST", "/v1/completions", rq.dump()).status, 200);
+  }
+  check_400("/v1/completions", R"({"prompt": "hi", "stop": 123})");
+  check_400("/v1/completions", R"({"prompt": "hi", "stop": ["ok", 42]})");
+
+  // Oversized prompts rejected with HTTP 400 + context_length_exceeded before SSE or locking
+  const std::string long_text(40, 'x');  // >= 32 tokens with byte-level synthetic tokenizer
+  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": false}", "context_length_exceeded");
+  check_400("/v1/completions", "{\"prompt\": \"" + long_text + "\", \"stream\": true}", "context_length_exceeded");
+  check_400("/v1/chat/completions",
+            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":false})",
+            "context_length_exceeded");
+  check_400("/v1/chat/completions",
+            R"({"messages":[{"role":"user","content":")" + long_text + R"("}],"thinking_mode":"chat","stream":true})",
+            "context_length_exceeded");
+
+  // Backend Finish::Error mapping: HTTP 400/500 JSON for non-streaming and SSE error event for streaming
+  {
+    be.force_error(500, "server_error", "prefill boom");
+    Resp rc = http(port, "POST", "/v1/chat/completions", "{" + chat_base + "}");
+    CHECK_EQ(rc.status, 500);
+    json::Value jc = json::parse_or_null(rc.body);
+    CHECK_EQ(jc["error"]["type"].as_string(), std::string("server_error"));
+    CHECK_EQ(jc["error"]["message"].as_string(), std::string("prefill boom"));
+
+    Resp rcs = http(port, "POST", "/v1/chat/completions", "{" + chat_base + R"(,"stream":true})");
+    CHECK_EQ(rcs.status, 200);
+    bool done = false;
+    auto ev = sse_events(rcs.body, &done);
+    CHECK(done && !ev.empty());
+    CHECK_EQ(ev.back()["error"]["message"].as_string(), std::string("prefill boom"));
+
+    be.force_error(400, "invalid_request_error", "ctx overflow", "context_length_exceeded");
+    Resp rcm = http(port, "POST", "/v1/completions", R"({"prompt": "hi"})");
+    CHECK_EQ(rcm.status, 400);
+    json::Value jcm = json::parse_or_null(rcm.body);
+    CHECK_EQ(jcm["error"]["code"].as_string(), std::string("context_length_exceeded"));
+
+    Resp rcms = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "stream": true})");
+    CHECK_EQ(rcms.status, 200);
+    bool done2 = false;
+    auto ev2 = sse_events(rcms.body, &done2);
+    CHECK(done2 && !ev2.empty());
+    CHECK_EQ(ev2.back()["error"]["code"].as_string(), std::string("context_length_exceeded"));
+    be.clear_error();
+  }
+
+  // Short valid chat request succeeds on bounded backend
+  {
+    Resp r = http(port, "POST", "/v1/chat/completions", "{" + chat_base + "}");
+    CHECK_EQ(r.status, 200);
+  }
+
+  srv.stop();
+}
+
 static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
   // Long ASCII run (> 4096 bytes): split inside encode_raw while pretokenize stays intact.
   std::string long_ascii(100000, 'a');
@@ -1265,6 +1502,7 @@ int main() {
   test_chat_vectors();
   test_chat_misc();
   test_gguf_vocab_hardening();
+  test_server_validation();
   test_read_gguf_vocab_synth();
   if (auto syn = make_synthetic_tokenizer()) {
     test_synthetic_bpe_and_cache(*syn);

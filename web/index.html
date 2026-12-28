@@ -218,6 +218,9 @@ form#composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; borde
 #send.stop:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em;
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
+.composer-err { grid-column: 1 / -1; border-bottom: var(--hair); background: var(--ink); color: var(--paper);
+  padding: 6px 18px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; }
+.composer-err[hidden] { display: none; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; min-width: 0; }
@@ -226,14 +229,18 @@ aside h2 { margin: 0; font-size: var(--fs-xs); text-transform: uppercase; letter
 aside h2 span { background: var(--ink); color: var(--paper); padding: 4px 10px; }
 aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field { display: grid; grid-template-columns: minmax(0, 1fr) 88px; border-top: var(--hair); align-items: stretch; }
+.field.wide { grid-template-columns: auto minmax(0, 1fr); }
 .field label { padding: 6px 10px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
   display: flex; flex-direction: column; justify-content: center; min-width: 0; overflow-wrap: anywhere; }
 .field label small { text-transform: none; letter-spacing: 0; color: var(--mute); font-size: var(--fs-2xs); }
 .field input { border: none; padding: 6px 10px; width: 100%; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; background: var(--paper); }
+.field input::placeholder { color: var(--mute); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
+.field input:focus::placeholder, textarea.box:focus::placeholder { color: var(--paper); opacity: .7; }
 .field input:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; background: var(--paper); }
 textarea.box:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+textarea.box.compact { min-height: 76px; font-size: var(--fs-sm); line-height: 1.45; }
 textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height: 1.4; }
 .tools-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: var(--hair);
   padding: 6px 10px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; background: var(--paper); }
@@ -257,6 +264,18 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .seg button:hover, .seg button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
 .seg button[aria-pressed="true"]:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.toggle-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px; border-top: var(--hair); align-items: stretch; }
+.toggle-row .tlabel { padding: 6px 10px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
+  display: flex; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.toggle-row .seg { border-top: none; }
+.schema-box[hidden] { display: none; }
+.schema-bar { display: flex; align-items: stretch; justify-content: space-between; border-top: var(--hair); }
+.schema-status { padding: 5px 10px; font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em; font-weight: 700; display: flex; align-items: center; }
+.schema-status.invalid { background: var(--ink); color: var(--paper); }
+.schema-bar button { border: none; border-left: var(--hair); background: var(--paper); padding: 5px 14px; cursor: pointer;
+  font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: .1em; }
+.schema-bar button:hover { background: var(--ink); color: var(--paper); }
+.schema-bar button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .row-btns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: var(--hair); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs); min-width: 0; overflow-wrap: anywhere; }
 .row-btns button + button { border-left: var(--hair); }
@@ -279,6 +298,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   details.think summary,
   .seg button,
   .row-btns button,
+  .schema-bar button,
   .tools-bar button,
   .tc-btn,
   button.api,
@@ -357,6 +377,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   header .acts button:focus-visible,
   .seg button:focus-visible,
   .row-btns button:focus-visible,
+  .schema-bar button:focus-visible,
   button.api:focus-visible,
   #send:focus-visible,
   .msg .tools button:focus-visible,
@@ -394,6 +415,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     <h2 id="chat-heading" class="sr-only">Conversation</h2>
     <div id="log"></div>
     <form id="composer" autocomplete="off">
+      <div id="composer-err" class="composer-err" role="alert" hidden></div>
       <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
@@ -405,19 +427,51 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <div class="seg" id="seg-mode" role="group" aria-label="Thinking mode">
         <button type="button" data-v="thinking">THINK</button><button type="button" data-v="chat">CHAT</button>
       </div>
-      <div class="seg" id="seg-effort" role="group" aria-label="Reasoning effort">
-        <button type="button" data-v="low">LOW</button><button type="button" data-v="high">HIGH</button><button type="button" data-v="max">MAX</button>
+      <div id="seg-effort" role="group" aria-label="Reasoning effort">
+        <div class="seg">
+          <button type="button" data-v="none">NONE</button><button type="button" data-v="minimal">MIN</button><button type="button" data-v="low">LOW</button><button type="button" data-v="medium">MED</button>
+        </div>
+        <div class="seg">
+          <button type="button" data-v="high">HIGH</button><button type="button" data-v="xhigh">XHIGH</button><button type="button" data-v="max">MAX</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-budget">BUDGET<small>1-100</small></label>
+        <input id="f-budget" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="75">
+      </div>
+      <div class="toggle-row">
+        <div class="tlabel">DROP THINKING</div>
+        <div class="seg" id="seg-drop-thinking" role="group" aria-label="Drop thinking">
+          <button type="button" data-v="false">OFF</button><button type="button" data-v="true">ON</button>
+        </div>
       </div>
       <div class="seg" id="seg-theme" role="group" aria-label="Theme">
         <button type="button" data-v="auto">AUTO</button><button type="button" data-v="light">LIGHT</button><button type="button" data-v="dark">DARK</button>
       </div>
     </section>
     <section>
-      <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
+      <h2><span>02</span><em>OUTPUT FORMAT</em></h2>
+      <div class="seg" id="seg-format" role="group" aria-label="Output format">
+        <button type="button" data-v="text">TEXT</button><button type="button" data-v="json_object">JSON</button><button type="button" data-v="json_schema">SCHEMA</button>
+      </div>
+      <div id="schema-box" class="schema-box" hidden>
+        <div class="field wide">
+          <label for="schema-name">SCHEMA NAME</label>
+          <input id="schema-name" type="text" placeholder="response">
+        </div>
+        <textarea class="box compact" id="schema-body" rows="4" aria-label="JSON schema" spellcheck="false" placeholder='{"type":"object","properties":{}}'></textarea>
+        <div class="schema-bar">
+          <span id="schema-status" class="schema-status">VALID</span>
+          <button type="button" id="schema-format">FORMAT</button>
+        </div>
+      </div>
+    </section>
+    <section>
+      <h2><span>03</span><em>SYSTEM PROMPT</em></h2>
       <textarea class="box" id="system" aria-label="System prompt" placeholder="Optional system prompt"></textarea>
     </section>
     <section>
-      <h2><span>03</span><em>TOOLS</em></h2>
+      <h2><span>04</span><em>TOOLS</em></h2>
       <textarea class="box tools-box" id="tools-json" aria-label="Tools JSON schema" spellcheck="false" placeholder='[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]'></textarea>
       <div class="tools-bar" id="tools-bar">
         <span class="tstatus" id="tools-status">EMPTY · 0 TOOLS</span>
@@ -429,13 +483,19 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <div class="tools-err" id="tools-err" hidden></div>
     </section>
     <section>
-      <h2><span>04</span><em>SAMPLING</em></h2>
+      <h2><span>05</span><em>SAMPLING</em></h2>
       <div id="fields"></div>
       <div class="field"><label for="f-stop">STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
+      <div class="toggle-row">
+        <div class="tlabel">IGNORE EOS</div>
+        <div class="seg" id="seg-ignore-eos" role="group" aria-label="Ignore EOS">
+          <button type="button" data-v="false">OFF</button><button type="button" data-v="true">ON</button>
+        </div>
+      </div>
       <div class="row-btns"><button type="button" id="resetdefaults">RESET DEFAULTS</button><button type="button" id="greedy">GREEDY</button></div>
     </section>
     <section>
-      <h2><span>05</span><em>ENGINE</em></h2>
+      <h2><span>06</span><em>ENGINE</em></h2>
       <div class="kv"><span>Phase</span><span id="e-phase">—</span></div>
       <div class="kv"><span>Prefill</span><span id="e-prefill">—</span></div>
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
@@ -445,7 +505,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <div class="kv"><span>Spec</span><span id="e-spec">—</span></div>
     </section>
     <section>
-      <h2><span>06</span><em>API · CLICK TO COPY</em></h2>
+      <h2><span>07</span><em>API · CLICK TO COPY</em></h2>
       <button type="button" class="api" id="api-base" aria-label="Copy API base URL"><code></code></button>
       <button type="button" class="api" id="api-curl" aria-label="Copy sample curl command"><code></code></button>
     </section>
@@ -469,7 +529,24 @@ const FIELDS = [
   ["max_tokens", "Max tokens", "per reply", 4096, 1],
   ["seed", "Seed", "blank = random", "", 1],
 ];
-const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
+const PRESET_BUDGETS = { none: "—", minimal: "50", low: "50", medium: "75", high: "75", xhigh: "75", max: "100" };
+const DEFAULT_SCHEMA = '{"type":"object","properties":{}}';
+const SAMPLING_DEFAULTS = Object.assign(Object.fromEntries(FIELDS.map((f) => [f[0], f[3]])), {
+  stop: "",
+  ignore_eos: false,
+});
+const DEFAULTS = SAMPLING_DEFAULTS;
+const INITIAL_PREFS = Object.assign({
+  mode: "thinking",
+  effort: "high",
+  drop_thinking: true,
+  theme: "auto",
+  output_format: "text",
+  schema_name: "response",
+  schema_body: DEFAULT_SCHEMA,
+  system: "",
+  tools: "",
+}, SAMPLING_DEFAULTS);
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
@@ -478,8 +555,11 @@ const savedPrefs = store.get("prefs", null);
 const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
 let userEditedMaxTokens = false;
 let serverProps = null;
-let prefs = Object.assign({ mode: "thinking", effort: "high", theme: "auto", system: "", stop: "", tools: "" }, DEFAULTS, savedPrefs || {});
+let prefs = Object.assign({}, INITIAL_PREFS, savedPrefs || {});
 if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
+if (prefs.effort === "none") prefs.mode = "chat";
+else if (prefs.mode === "chat") prefs.effort = "none";
+let lastThinkEffort = prefs.effort !== "none" ? prefs.effort : "high";
 function applyTheme(t) {
   const v = t === "light" || t === "dark" ? t : "auto";
   if (v === "auto") document.documentElement.removeAttribute("data-theme");
@@ -544,34 +624,202 @@ function currentModel() {
   return (serverProps && typeof serverProps.model === "string" && serverProps.model) ? serverProps.model : "macseek";
 }
 
+function parseSchema() {
+  try {
+    const v = JSON.parse(prefs.schema_body);
+    if (v && typeof v === "object" && !Array.isArray(v)) return { ok: true, value: v };
+    return { ok: false, error: "Schema must be a JSON object" };
+  } catch {
+    return { ok: false, error: "Invalid JSON schema" };
+  }
+}
+
+function setComposerError(msg) {
+  const el = $("#composer-err");
+  if (!el) return;
+  if (msg) { el.textContent = msg; el.hidden = false; }
+  else { el.textContent = ""; el.hidden = true; }
+}
+
+function updateSchemaUI() {
+  const isSchema = prefs.output_format === "json_schema";
+  $("#schema-box").hidden = !isSchema;
+  const st = $("#schema-status");
+  if (!isSchema) { setComposerError(""); return; }
+  const res = parseSchema();
+  st.textContent = res.ok ? "VALID" : "INVALID JSON";
+  st.classList.toggle("invalid", !res.ok);
+  if (res.ok) setComposerError("");
+}
+
+function syncModeEffortUI() {
+  document.querySelectorAll("#seg-mode button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === prefs.mode)));
+  document.querySelectorAll("#seg-effort button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(typeof prefs.effort === "string" && b.dataset.v === prefs.effort)));
+  const budgetEl = $("#f-budget");
+  if (typeof prefs.effort === "number") {
+    if (document.activeElement !== budgetEl) budgetEl.value = String(prefs.effort);
+    budgetEl.placeholder = "1-100";
+  } else {
+    if (document.activeElement !== budgetEl) budgetEl.value = "";
+    budgetEl.placeholder = PRESET_BUDGETS[prefs.effort] || "75";
+  }
+  document.querySelectorAll("#seg-drop-thinking button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === String(Boolean(prefs.drop_thinking)))));
+  applyTheme(prefs.theme);
+  document.querySelectorAll("#seg-theme button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === prefs.theme)));
+  document.querySelectorAll("#seg-format button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === prefs.output_format)));
+  document.querySelectorAll("#seg-ignore-eos button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === String(Boolean(prefs.ignore_eos)))));
+  updateSchemaUI();
+}
+
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
     `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
-  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => {
-    if (k === "max_tokens") userEditedMaxTokens = true;
-    prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
-    savePrefs();
-  });
+  for (const [k] of FIELDS) {
+    const fEl = $("#f-" + k);
+    fEl.addEventListener("input", (e) => {
+      if (k === "max_tokens") userEditedMaxTokens = true;
+      prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
+      savePrefs(true);
+    });
+    fEl.addEventListener("blur", () => updateCurl());
+  }
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
   $("#tools-json").value = prefs.tools || "";
+  $("#schema-name").value = prefs.schema_name;
+  $("#schema-body").value = prefs.schema_body;
   renderToolsStatus();
-  applyTheme(prefs.theme);
-  for (const seg of ["mode", "effort", "theme"])
-    document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === prefs[seg])));
+  syncModeEffortUI();
+  updateCurl();
 }
-function savePrefs() { store.set("prefs", prefs); }
-for (const seg of ["mode", "effort", "theme"])
-  document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
-$("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
-$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
+function savePrefs(debounceCurl = false) {
+  store.set("prefs", prefs);
+  if (debounceCurl === "skip") return;
+  if (debounceCurl) scheduleCurlUpdate();
+  else updateCurl();
+}
+
+document.querySelectorAll("#seg-mode button").forEach((b) => b.addEventListener("click", () => {
+  const v = b.dataset.v;
+  prefs.mode = v;
+  if (v === "chat") {
+    if (prefs.effort !== "none") lastThinkEffort = prefs.effort;
+    prefs.effort = "none";
+  } else if (prefs.effort === "none") {
+    prefs.effort = lastThinkEffort || "high";
+  }
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+document.querySelectorAll("#seg-effort button").forEach((b) => b.addEventListener("click", () => {
+  const v = b.dataset.v;
+  prefs.effort = v;
+  if (v === "none") {
+    prefs.mode = "chat";
+  } else {
+    lastThinkEffort = v;
+    prefs.mode = "thinking";
+  }
+  $("#f-budget").value = "";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+$("#f-budget").addEventListener("input", (e) => {
+  const raw = e.target.value.trim();
+  if (raw === "") return;
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (n >= 1 && n <= 100) {
+      prefs.effort = n;
+      lastThinkEffort = n;
+      prefs.mode = "thinking";
+      syncModeEffortUI();
+      savePrefs(true);
+    }
+  }
+});
+
+$("#f-budget").addEventListener("blur", (e) => {
+  const raw = e.target.value.trim();
+  if (raw === "") {
+    if (typeof prefs.effort === "number") {
+      prefs.effort = "high";
+      lastThinkEffort = "high";
+      prefs.mode = "thinking";
+    }
+  } else {
+    const n = Number(raw);
+    if (Number.isFinite(n)) {
+      const clamped = Math.min(100, Math.max(1, Math.round(n)));
+      prefs.effort = clamped;
+      lastThinkEffort = clamped;
+      prefs.mode = "thinking";
+      e.target.value = String(clamped);
+    } else {
+      e.target.value = typeof prefs.effort === "number" ? String(prefs.effort) : "";
+    }
+  }
+  syncModeEffortUI();
+  savePrefs();
+});
+
+document.querySelectorAll("#seg-drop-thinking button").forEach((b) => b.addEventListener("click", () => {
+  prefs.drop_thinking = b.dataset.v === "true";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+document.querySelectorAll("#seg-theme button").forEach((b) => b.addEventListener("click", () => {
+  prefs.theme = b.dataset.v;
+  syncModeEffortUI();
+  savePrefs("skip");
+}));
+
+document.querySelectorAll("#seg-format button").forEach((b) => b.addEventListener("click", () => {
+  prefs.output_format = b.dataset.v;
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+$("#schema-name").addEventListener("input", (e) => { prefs.schema_name = e.target.value; savePrefs(true); });
+$("#schema-name").addEventListener("blur", () => updateCurl());
+$("#schema-body").addEventListener("input", (e) => { prefs.schema_body = e.target.value; updateSchemaUI(); savePrefs(true); });
+$("#schema-body").addEventListener("blur", () => updateCurl());
+$("#schema-format").addEventListener("click", () => {
+  const res = parseSchema();
+  if (!res.ok) { updateSchemaUI(); return; }
+  prefs.schema_body = JSON.stringify(res.value, null, 2);
+  $("#schema-body").value = prefs.schema_body;
+  updateSchemaUI();
+  savePrefs();
+});
+
+document.querySelectorAll("#seg-ignore-eos button").forEach((b) => b.addEventListener("click", () => {
+  prefs.ignore_eos = b.dataset.v === "true";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+$("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(true); });
+$("#f-stop").addEventListener("blur", () => updateCurl());
+$("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(true); });
+$("#system").addEventListener("blur", () => updateCurl());
 $("#tools-json").addEventListener("input", (e) => {
   prefs.tools = e.target.value;
-  savePrefs();
+  savePrefs(true);
   const res = renderToolsStatus();
   if (res.valid && !busy) $("#hint-left").textContent = "READY";
 });
+$("#tools-json").addEventListener("blur", () => updateCurl());
 $("#tools-format").addEventListener("click", () => {
   const res = parseTools();
   if (!res.valid) { renderToolsStatus(); $("#tools-json").focus(); return; }
@@ -588,7 +836,12 @@ $("#tools-clear").addEventListener("click", () => {
   renderToolsStatus();
   if (!busy) $("#hint-left").textContent = "READY";
 });
-$("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
+$("#resetdefaults").addEventListener("click", () => {
+  Object.assign(prefs, SAMPLING_DEFAULTS);
+  userEditedMaxTokens = false;
+  savePrefs();
+  renderFields();
+});
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
 const mobileMQ = matchMedia("(max-width: 860px)");
 let settingsOpen = !mobileMQ.matches;
@@ -1236,16 +1489,16 @@ $("#log").addEventListener("click", async (e) => {
   }
   if (busy) return;
   if (act === "del") {
-    msgs.splice(i, 1); save(); render();
+    msgs.splice(i, 1); save(); render(); updateCurl();
     if (!msgs.length) { $("#input").focus(); return; }
     const targetIdx = Math.min(i, msgs.length - 1);
     ($(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) || $("#input")).focus();
     return;
   }
-  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
+  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); autosize(); updateCurl(); $("#input").focus(); return; }
   if (act === "regen") {
-    if (!ensureValidTools()) return;
-    msgs.splice(i); save(); render(); generate(); $("#send").focus(); return;
+    if (!ensureValidTools() || !validateBeforeSend()) return;
+    msgs.splice(i); save(); render(); updateCurl(); generate(); $("#send").focus(); return;
   }
   if (act === "tool-save" || act === "tool-submit") {
     const callId = b.dataset.callId;
@@ -1253,16 +1506,16 @@ $("#log").addEventListener("click", async (e) => {
     const card = b.closest(".tc-card");
     const ta = card && card.querySelector("textarea.tc-input");
     const val = ta ? ta.value : (toolDrafts[key] || "");
-    if (act === "tool-submit" && !ensureValidTools()) return;
+    if (act === "tool-submit" && (!ensureValidTools() || !validateBeforeSend())) return;
     const pos = toolInsertIndex(i);
     msgs.splice(pos, 0, { role: "tool", tool_call_id: callId, content: val });
     delete toolDrafts[key];
-    save(); render();
+    save(); render(); updateCurl();
     if (act === "tool-submit") generate();
     return;
   }
   if (act === "tool-continue-all") {
-    if (!ensureValidTools()) return;
+    if (!ensureValidTools() || !validateBeforeSend()) return;
     const m = msgs[i];
     if (!m || !Array.isArray(m.tool_calls)) return;
     const resolved = getResolvedCallIds(i);
@@ -1274,11 +1527,11 @@ $("#log").addEventListener("click", async (e) => {
       msgs.splice(pos++, 0, { role: "tool", tool_call_id: tc.id, content: val });
       delete toolDrafts[key];
     }
-    save(); render(); generate();
+    save(); render(); updateCurl(); generate();
     return;
   }
   if (act === "tool-continue") {
-    if (!ensureValidTools()) return;
+    if (!ensureValidTools() || !validateBeforeSend()) return;
     generate();
   }
 });
@@ -1293,9 +1546,24 @@ function setBusy(b) {
   $("#newchat").disabled = b;
   document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => { btn.disabled = b; });
 }
-function buildBody() {
+function validateBeforeSend() {
+  if (prefs.output_format === "json_schema") {
+    const res = parseSchema();
+    if (!res.ok) {
+      updateSchemaUI();
+      setComposerError("OUTPUT FORMAT ERROR · INVALID JSON SCHEMA — FIX SCHEMA OR SWITCH FORMAT");
+      return false;
+    }
+  }
+  setComposerError("");
+  return true;
+}
+function buildBody(forCurl = false) {
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
+  const parsedTools = parseTools();
+  const hasActiveTools = Boolean(parsedTools.valid && parsedTools.tools && parsedTools.tools.length);
+  const keepReasoning = !prefs.drop_thinking || hasActiveTools;
   for (const m of msgs) {
     if (m.role === "user") {
       out.push({ role: "user", content: m.content });
@@ -1303,9 +1571,9 @@ function buildBody() {
       out.push({ role: "tool", tool_call_id: m.tool_call_id || "", content: String(m.content ?? "") });
     } else if (m.role === "assistant") {
       const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
-      if (!m.content && !hasToolCalls) continue;
+      if (!m.content && !hasToolCalls && !(keepReasoning && m.reasoning)) continue;
       const msg = { role: "assistant", content: m.content || "" };
-      if (m.reasoning) msg.reasoning_content = m.reasoning;
+      if (m.reasoning && (keepReasoning || hasToolCalls)) msg.reasoning_content = m.reasoning;
       if (hasToolCalls) {
         msg.tool_calls = m.tool_calls.map((tc) => ({
           id: tc.id || "",
@@ -1321,19 +1589,39 @@ function buildBody() {
       out.push(msg);
     }
   }
+  if (forCurl) {
+    const draft = $("#input") ? $("#input").value : "";
+    if (draft.trim()) out.push({ role: "user", content: draft });
+    else if (!out.some((m) => m.role === "user")) out.push({ role: "user", content: "hi" });
+  }
   const body = {
-    model: currentModel(), messages: out, stream: true, stream_options: { include_usage: true },
-    chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
+    model: currentModel(),
+    messages: out,
+    stream: true,
+    stream_options: { include_usage: true },
+    chat_template_kwargs: { thinking_mode: prefs.mode, drop_thinking: Boolean(prefs.drop_thinking) },
+    reasoning_effort: prefs.effort,
   };
-  const parsedTools = parseTools();
-  if (parsedTools.valid && parsedTools.tools && parsedTools.tools.length) body.tools = parsedTools.tools;
+  if (prefs.output_format === "json_object") {
+    body.response_format = { type: "json_object" };
+  } else if (prefs.output_format === "json_schema") {
+    const res = parseSchema();
+    if (res.ok) {
+      body.response_format = {
+        type: "json_schema",
+        json_schema: { name: prefs.schema_name.trim() || "response", schema: res.value },
+      };
+    }
+  }
+  if (hasActiveTools) body.tools = parsedTools.tools;
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
   const stop = prefs.stop.split(",").map((s) => s.trim()).filter(Boolean);
   if (stop.length) body.stop = stop;
+  if (prefs.ignore_eos) body.ignore_eos = true;
   return body;
 }
 async function generate() {
-  if (!ensureValidTools()) return;
+  if (!ensureValidTools() || !validateBeforeSend()) return;
   if (shortViewport.matches) {
     const s = document.scrollingElement || document.documentElement;
     followBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
@@ -1419,7 +1707,7 @@ async function generate() {
       }));
       if (!a.tool_calls.length) delete a.tool_calls;
     }
-    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); refreshStats();
+    setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
@@ -1427,9 +1715,10 @@ $("#composer").addEventListener("submit", (e) => {
   if (busy) { ctrl && ctrl.abort(); return; }
   if (!ensureValidTools()) return;
   const text = $("#input").value; if (!text.trim()) return;
+  if (!validateBeforeSend()) return;
   resetNewchatConfirm();
   const u = { role: "user", content: text };
-  msgs.push(u); appendMessage(u, msgs.length - 1, false); $("#input").value = ""; autosize(); save(); generate();
+  msgs.push(u); appendMessage(u, msgs.length - 1, false); $("#input").value = ""; autosize(); save(); updateCurl(); generate();
 });
 const input = $("#input");
 const newchat = $("#newchat");
@@ -1448,7 +1737,8 @@ function autosize() {
   const cap = shortViewport.matches ? Math.min(innerHeight * 0.25, 88) : innerHeight * 0.4;
   input.style.height = Math.min(input.scrollHeight, cap) + "px";
 }
-input.addEventListener("input", autosize);
+input.addEventListener("input", () => { autosize(); scheduleCurlUpdate(); });
+input.addEventListener("blur", () => updateCurl());
 if (typeof window !== "undefined") window.addEventListener("resize", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
@@ -1474,7 +1764,7 @@ newchat.addEventListener("click", () => {
   }
   resetNewchatConfirm();
   for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
-  msgs = []; save(); render(); input.focus();
+  msgs = []; save(); render(); updateCurl(); input.focus();
 });
 
 // ---------- engine status ----------
@@ -1501,10 +1791,32 @@ async function refreshStats() {
 setInterval(refreshStats, 1500);
 
 // ---------- server props & capabilities ----------
+let curlTimer = null;
+function updateCurl() {
+  if (curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; }
+  const el = $("#api-curl");
+  if (!el) return;
+  const codeEl = el.querySelector("code") || el;
+  const payload = JSON.stringify(buildBody(true)).replace(/'/g, "'\\''");
+  const cmd = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  el.dataset.copy = cmd;
+  if (!el.classList.contains("copied")) codeEl.textContent = cmd;
+}
+function scheduleCurlUpdate(delayMs = 200) {
+  if (curlTimer !== null) clearTimeout(curlTimer);
+  curlTimer = setTimeout(() => {
+    curlTimer = null;
+    updateCurl();
+  }, delayMs);
+}
 function renderApiBox() {
-  const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
-  $("#api-base code").textContent = BASE + "/v1";
-  $("#api-curl code").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  const baseEl = $("#api-base");
+  if (baseEl) {
+    const codeEl = baseEl.querySelector("code") || baseEl;
+    baseEl.dataset.copy = BASE + "/v1";
+    if (!baseEl.classList.contains("copied")) codeEl.textContent = BASE + "/v1";
+  }
+  updateCurl();
 }
 function renderCapabilities() {
   if (!serverProps) return;
@@ -1548,7 +1860,10 @@ async function loadProps() {
 // ---------- API box ----------
 renderApiBox();
 document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", async () => {
-  const ok = await copyText(b.querySelector("code").textContent);
+  if (b.id === "api-curl" && curlTimer !== null) updateCurl();
+  const codeEl = b.querySelector("code") || b;
+  const val = b.dataset.copy || codeEl.textContent;
+  const ok = await copyText(val);
   clearTimeout(b._copyTimer);
   b.dataset.copyState = ok ? "COPIED" : "COPY FAILED";
   b._copyTimer = setTimeout(() => { delete b.dataset.copyState; }, 900);

@@ -224,8 +224,10 @@ function createHarness(initialMsgs = []) {
     return el;
   };
   for (const id of [
-    "log", "fields", "f-stop", "system", "tools-json", "tools-bar", "tools-status",
-    "tools-format", "tools-clear", "tools-err", "resetdefaults", "greedy",
+    "log", "fields", "f-stop", "f-budget", "system", "tools-json", "tools-bar", "tools-status",
+    "tools-format", "tools-clear", "tools-err", "composer-err",
+    "schema-box", "schema-name", "schema-body", "schema-status", "schema-format",
+    "resetdefaults", "greedy",
     "togglesettings", "main", "composer", "input", "send", "hint-left",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-req", "e-vision", "e-spec", "api-base", "api-curl",
@@ -233,7 +235,7 @@ function createHarness(initialMsgs = []) {
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" ? "textarea" : id === "composer" ? "form" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : "div");
   }
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -246,6 +248,8 @@ function createHarness(initialMsgs = []) {
 
   const rafQueue = [];
   let nextRafId = 1;
+  const timers = new Map();
+  let nextTimerId = 1;
   const docListeners = new Map();
 
   const document = {
@@ -306,8 +310,14 @@ function createHarness(initialMsgs = []) {
     },
     setInterval: () => 1,
     clearInterval: () => {},
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
     performance,
     AbortController,
     TextDecoder,
@@ -318,7 +328,7 @@ function createHarness(initialMsgs = []) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, toolDrafts, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => msgs, setMsgs: (m) => { msgs = m; }, getBusy: () => busy, prefs, toolDrafts, buildBody, updateCurl, md, esc, metaHtml, render, renderSoon, patchActiveMessage, finalizeActiveMessage, appendMessage, generate };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -336,6 +346,12 @@ function createHarness(initialMsgs = []) {
         if (!item.cancelled) item.cb();
       }
     },
+    flushTimers: () => {
+      const entries = [...timers.entries()];
+      timers.clear();
+      for (const [, t] of entries) t.fn();
+    },
+    pendingTimerCount: () => timers.size,
     pendingRafCount: () => rafQueue.filter((r) => !r.cancelled).length,
   };
 }
@@ -693,6 +709,88 @@ test("streamed tool_calls patch .slot-tool-calls and #newchat clears toolDrafts"
   assert.equal(h.api.toolDrafts["0:call_1"], '{"temp":72}');
   h.byId.get("newchat").click();
   assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+});
+
+test("drop_thinking defaults to true and includes past reasoning_content when explicitly false", () => {
+  const h = createHarness([
+    { role: "user", content: "First question" },
+    { role: "assistant", reasoning: "Deep thought 1", content: "Answer 1" },
+    { role: "user", content: "Follow-up" },
+  ]);
+
+  assert.equal(h.api.prefs.drop_thinking, true);
+  const bodyDefault = h.api.buildBody();
+  assert.equal(bodyDefault.chat_template_kwargs.drop_thinking, true);
+  assert.equal(bodyDefault.messages[1].reasoning_content, undefined);
+
+  h.api.prefs.drop_thinking = false;
+  const bodyKeep = h.api.buildBody();
+  assert.equal(bodyKeep.chat_template_kwargs.drop_thinking, false);
+  assert.equal(bodyKeep.messages[1].reasoning_content, "Deep thought 1");
+});
+
+test("RESET DEFAULTS only resets sampling parameters and preserves system, mode, theme, schema, and tools", () => {
+  const h = createHarness();
+  h.api.prefs.temperature = 1.3;
+  h.api.prefs.top_p = 0.5;
+  h.api.prefs.stop = "END";
+  h.api.prefs.ignore_eos = true;
+  h.api.prefs.system = "Be concise.";
+  h.api.prefs.mode = "chat";
+  h.api.prefs.effort = "none";
+  h.api.prefs.theme = "dark";
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_name = "answer";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"ping"}}]';
+
+  h.byId.get("resetdefaults").click();
+
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.95);
+  assert.equal(h.api.prefs.stop, "");
+  assert.equal(h.api.prefs.ignore_eos, false);
+  assert.equal(h.api.prefs.system, "Be concise.");
+  assert.equal(h.api.prefs.mode, "chat");
+  assert.equal(h.api.prefs.effort, "none");
+  assert.equal(h.api.prefs.theme, "dark");
+  assert.equal(h.api.prefs.output_format, "json_schema");
+  assert.equal(h.api.prefs.schema_name, "answer");
+  assert.equal(h.api.prefs.schema_body, '{"type":"object","properties":{"a":{"type":"string"}}}');
+  assert.equal(h.api.prefs.tools, '[{"type":"function","function":{"name":"ping"}}]');
+});
+
+test("updateCurl is debounced on #input typing and flushes on timer or blur", () => {
+  const h = createHarness();
+  const initialCurl = h.byId.get("api-curl").querySelector("code").textContent;
+  assert.ok(initialCurl.includes('"content":"hi"'));
+
+  const input = h.byId.get("input");
+  input.value = "Draft typing";
+  input.dispatchEvent({ type: "input" });
+  // Not synchronously re-serialized on every keystroke.
+  assert.equal(h.byId.get("api-curl").querySelector("code").textContent, initialCurl);
+  assert.equal(h.pendingTimerCount(), 1);
+
+  h.flushTimers();
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Draft typing"));
+
+  input.value = "Blur update";
+  input.dispatchEvent({ type: "input" });
+  assert.ok(!h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+  input.dispatchEvent({ type: "blur" });
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes("Blur update"));
+});
+
+test("web/index.html uses CSS theme variables rather than hardcoded hex colors outside :root", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  // Strip :root theme variable blocks and check for leftover hex literals.
+  const withoutThemeVars = styleMatch[1]
+    .replace(/:root(?:\[data-theme="[^"]+"\])?\s*\{[^}]*\}/g, "")
+    .replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?\}\s*\}/g, "");
+  assert.equal(withoutThemeVars.match(/#[0-9a-fA-F]{3,8}\b/g), null);
 });
 
 test("copy and copy-code work while busy and fall back to execCommand when clipboard rejects", async () => {
