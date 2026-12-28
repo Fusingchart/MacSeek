@@ -394,7 +394,7 @@ kernel void q_moe_rgu(device const half* Xg [[buffer(0)]], device half* H [[buff
   }
 }
 
-// ---- dense shared expert: weights pre-dequantized to half (W16: gate rows, then up rows; or down), tensor-API GEMM
+// ---- dense shared expert: weights pre-dequantized to half (W16: gate rows, up rows, down rows), tensor-API GEMM
 // straight from device memory (the q_mm_f16 shape, 92-98% of peak). gate/up with the SwiGLU epilogue into H rows
 // [total, total + n); down via q_mm_f16_64x128 into Z rows [total, total + n).
 kernel void q_moe_dgu(device const half* Xg [[buffer(0)]], device half* H [[buffer(1)]], constant QMoePArgs& a [[buffer(2)]],
