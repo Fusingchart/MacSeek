@@ -10,10 +10,12 @@
 #include "core/metal.hpp"
 #include "kernels/quant_types.hpp"
 #include "model/config.hpp"
+#include "model/engram_hash.hpp"
 #include "model/vision.hpp"
 
 namespace ms {
-class Gguf; class Weights; class TokenEmbd; class ExpertCache; class EngramFetcher; struct EngramHashParams; class EngramHasher;
+class Gguf; class Weights; class TokenEmbd; class ExpertCache; class EngramFetcher;
+namespace attn { struct State; }
 }
 
 namespace ms::ds41 {
@@ -156,5 +158,24 @@ class Model {
 
 // Convert a [128, 512] indexer.attn_k tensor from Q8_0 / F16 / F32 / BF16 into raw BF16 [128][512] for attn_kv.metal.
 void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* dst_bf16);
+
+// Versioned state file and in-memory snapshot I/O helpers (used by Model and unit tests).
+constexpr uint64_t kStateMagic = 0x3134534b5345534dull;  // "MSESKS41"
+constexpr uint64_t kStateVersion = 2;
+constexpr size_t kHasherStateBytes = 20;  // packed int32_t hist[3] + int64_t pos (no struct padding)
+
+uint64_t state_config_fingerprint(const Config& cfg);
+void pack_hasher_state(const EngramHasher::State& hs, uint8_t out[kHasherStateBytes]);
+EngramHasher::State unpack_hasher_state(const uint8_t in[kHasherStateBytes]);
+
+bool save_state_file(const std::string& path, const Config& cfg, const attn::State& ast,
+                     const EngramHasher::State& hs, int pos);
+bool load_state_file(const std::string& path, const Config& cfg, attn::State& ast,
+                     EngramHasher::State& hs, int& pos,
+                     const std::function<void()>& before_mutate = {},
+                     const std::function<void()>& on_mid_load_error = {});
+std::shared_ptr<MemState> snapshot_state(const attn::State& ast, const EngramHasher::State& hs, int pos);
+bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs, int& pos,
+                   const std::function<void()>& before_mutate = {});
 
 }  // namespace ms::ds41

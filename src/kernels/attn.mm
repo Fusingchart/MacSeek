@@ -165,14 +165,26 @@ void init(State& s, const Options& o) {
 }
 
 std::vector<StateSpan> persistent_state(const State& s, int pos) {
+  if (pos < 0 || pos > s.opt.max_pos) return {};
   std::vector<StateSpan> v;
-  for (int L = 0; L < kLayers; L++) v.push_back({s.win[L], s.win[L].size});
+  v.reserve(kLayers + 12);
+  auto push = [&](const Buffer& buf, size_t bytes) -> bool {
+    if (bytes > buf.size) return false;
+    if (bytes > 0 && !buf.buf) return false;
+    v.push_back({buf, bytes});
+    return true;
+  };
+  for (int L = 0; L < kLayers; L++) {
+    if (!push(s.win[L], s.win[L].size)) return {};
+  }
   const int srcs[4] = {2, 8, 14, 20};
   for (int i = 0; i < 4; i++) {
-    size_t rows = (size_t)pos / ratio_of(srcs[i]);
-    v.push_back({s.ckv[i], rows * kD * 2});
-    v.push_back({s.ikey[i], rows * kID * 2});
-    v.push_back({s.cst[i], s.cst[i].size});
+    const int r = ratio_of(srcs[i]);
+    if (r <= 0) return {};
+    const size_t rows = (size_t)pos / (size_t)r;
+    if (!push(s.ckv[i], rows * kD * 2)) return {};
+    if (!push(s.ikey[i], rows * kID * 2)) return {};
+    if (!push(s.cst[i], s.cst[i].size)) return {};
   }
   return v;
 }
