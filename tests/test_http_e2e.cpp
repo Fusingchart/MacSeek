@@ -1,7 +1,7 @@
 // Standalone hermetic HTTP server E2E tests (pure CPU, no GGUF weights, mmproj, or Metal GPU required).
 // Covers read_request(), HTTP/1.0 & HTTP/1.1 keep-alive, routes/CORS/405/UI/stats/props, parse_params()/parse_stop(),
 // SSE & non-streaming chat completions (reasoning, DSML tool calls, malformed DSML fallback, include_usage,
-// Finish::Error, client disconnect cancellation, UTF-8 hold-back, timings_json), /v1/completions prompt validation,
+// Finish::Error, client disconnect cancellation, UTF-8 hold-back, timings_json, SSE keepalive), /v1/completions prompt validation,
 // EchoBackend parity, and non-GPU multimodal guard paths.
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1130,9 +1130,45 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     be.custom_gen = nullptr;
   }
 
+  // 9. SSE keepalive comment while generation is silent (covers long prefill / buffered tool calls).
+  {
+    MockBackend kbe(tk);
+    kbe.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                         const std::function<bool(int32_t)>& emit) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(180));
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+    server::ServerConfig kcfg;
+    kcfg.host = "127.0.0.1";
+    kcfg.port = 0;
+    kcfg.sse_keepalive_ms = 50;
+    server::Server ksrv(tk, kbe, kcfg);
+    CHECK(ksrv.start());
+    Resp r = http_req(ksrv.port(), "POST", "/v1/chat/completions", make_chat_req("slow", "chat", true).dump());
+    CHECK_EQ(r.status, 200);
+    CHECK(r.body.find(": keepalive\n\n") != std::string::npos);
+    bool done = false;
+    parse_sse(r.body, &done);
+    CHECK(done);
+    ksrv.stop();
+
+    // Disabling keepalives (sse_keepalive_ms <= 0) suppresses heartbeat comments during silence.
+    kcfg.sse_keepalive_ms = 0;
+    server::Server ksrv_off(tk, kbe, kcfg);
+    CHECK(ksrv_off.start());
+    Resp r2 = http_req(ksrv_off.port(), "POST", "/v1/chat/completions", make_chat_req("slow", "chat", true).dump());
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.body.find(": keepalive\n\n") == std::string::npos);
+    done = false;
+    parse_sse(r2.body, &done);
+    CHECK(done);
+    ksrv_off.stop();
+  }
+
   srv.stop();
 
-  // 9. EchoBackend parity check (runs hermetically with synthetic tokenizer)
+  // 10. EchoBackend parity check (runs hermetically with synthetic tokenizer)
   {
     server::EchoBackend echo(tk);
     server::ServerConfig ecfg;

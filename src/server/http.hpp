@@ -169,6 +169,7 @@ struct ServerConfig {
   int keep_alive_timeout_ms = 30000;      // idle wait between keep-alive requests
   int write_timeout_ms = 30000;           // deadline for normal response writes
   int sse_write_timeout_ms = 5000;        // short deadline for SSE chunk writes
+  int sse_keepalive_ms = 10000;           // SSE comment heartbeat interval during silent stretches (<= 0 disables)
   int send_timeout_ms = 5000;             // SO_SNDTIMEO / SSE send deadline on accepted client sockets (<= 0 disables)
   size_t sse_max_queued_chunks = 1024;    // per-request async SSE queue chunk limit (0 = unbounded)
   size_t sse_max_queued_bytes = 2u << 20; // per-request async SSE queue byte limit (0 = unbounded)
