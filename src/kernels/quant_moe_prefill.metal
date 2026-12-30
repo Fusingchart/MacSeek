@@ -567,20 +567,24 @@ kernel void q_moe_layout_check(device half* Xbuf [[buffer(0)]], device float* Zb
 }
 
 
+// flags: bit 0 = has_shared, bit 1 = overwrite (write *y = s instead of *y += s, zeroing empty tokens)
 kernel void q_moe_reduce(device const float* Z [[buffer(0)]], device float* Y [[buffer(1)]],
                          constant QMoePArgs& a [[buffer(2)]], device const int* slot_of [[buffer(3)]],
-                         constant uint& has_shared [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+                         constant uint& flags [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
   const uint t = gid.y, c4 = gid.x;
   if (t >= a.n || c4 >= a.dim / 4) return;
+  const bool has_shared = (flags & 1u) != 0;
+  const bool overwrite = (flags & 2u) != 0;
   float4 s = has_shared ? ((device const float4*)(Z + (ulong)(a.total + t) * a.dim))[c4] : float4(0);
-  bool any = has_shared != 0;
+  bool any = has_shared;
   for (uint k = 0; k < a.k_per_token; k++) {
     const int i = slot_of[t * a.k_per_token + k];
     if (i >= 0) { s += ((device const float4*)(Z + (ulong)i * a.dim))[c4]; any = true; }
   }
-  if (!any) return;  // token has no expert in this call: Y unchanged (saves the Y read + write)
+  if (!any && !overwrite) return;  // accumulate mode with no expert for this token: Y unchanged (saves Y read + write)
   device float4* y = (device float4*)(Y + (ulong)t * a.dim) + c4;
-  *y += s;
+  if (overwrite) *y = s;
+  else *y += s;
 }
 
 #define Q_MOEP_INST1(Q, name, TM)                                                                                 \

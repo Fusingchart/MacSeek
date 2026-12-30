@@ -20,6 +20,7 @@ struct ArchHcParams {
   uint has_pre;     // 0: skip hc_pre + RMSNorm (x_out untouched), e.g. the post-only step before engram
   uint inplace;       // decode step: h_out aliases h_in; write h_out only after every simdgroup has read h_in
   uint row_splits;    // decode step: threadgroups per dim chunk, each computing 24/row_splits mix rows (h_out != h_in)
+  uint has_pre16;     // prefill: 1 = write FP16 normalized x_out16 (buffer(8))
 };
 
 // ---- tail shared by the fused step and the finalize kernel (one threadgroup) ----
@@ -250,6 +251,7 @@ kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
                                device float* x_out [[buffer(5)]],
                                device float* rstd_h [[buffer(6)]],
                                constant ArchHcParams& p [[buffer(7)]],
+                               device half* x_out16 [[buffer(8)]],
                                uint t [[threadgroup_position_in_grid]],
                                ushort tid [[thread_position_in_threadgroup]],
                                ushort T [[threads_per_threadgroup]],
@@ -261,11 +263,14 @@ kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
   device float* ho = h_out + (ulong)t * ARCH_HCD;
   device const float* mp = mix_prev + (ulong)t * ARCH_MIX;
   device float* xo = x_out + (ulong)t * ARCH_DIM;
+  device half* xo16 = x_out16 + (ulong)t * ARCH_DIM;
   float pre[4], post[4], comb[16];
   for (uint i = 0; i < 4; i++) { pre[i] = mp[i]; post[i] = mp[4 + i]; }
   for (uint i = 0; i < 16; i++) comb[i] = mp[8 + i];
+  float xp_reg[16];  // ARCH_DIM (5120) / T (512) == 10 <= 16
   float ssh = 0.0f, ssx = 0.0f;
-  for (uint d = tid; d < ARCH_DIM; d += T) {
+  uint k = 0;
+  for (uint d = tid; d < ARCH_DIM; d += T, k++) {
     float hn[4];
     for (uint j = 0; j < 4; j++) hn[j] = hi[j * ARCH_DIM + d];
     if (p.has_post) {
@@ -279,7 +284,8 @@ kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
       for (uint i = 0; i < 4; i++) { hn[i] = r[i]; ho[i * ARCH_DIM + d] = r[i]; }
     }
     float xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
-    if (p.has_pre) xo[d] = xp;
+    if (k < 16) xp_reg[k] = xp;
+    else if (p.has_pre) xo[d] = xp;
     ssh += hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2] + hn[3] * hn[3];
     ssx += xp * xp;
   }
@@ -287,8 +293,14 @@ kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
   ssx = arch_tg_sum(ssx, scratch, sg, lane, nsg);
   float rx = rsqrt(ssx / float(ARCH_DIM) + p.norm_eps);
   if (tid == 0) rstd_h[t] = rsqrt(ssh / float(ARCH_HCD) + p.norm_eps);
-  if (p.has_pre)
-    for (uint d = tid; d < ARCH_DIM; d += T) xo[d] = xo[d] * rx * norm_w[d];
+  if (p.has_pre || p.has_pre16) {
+    k = 0;
+    for (uint d = tid; d < ARCH_DIM; d += T, k++) {
+      float v = (k < 16 ? xp_reg[k] : xo[d]) * rx * norm_w[d];
+      if (p.has_pre) xo[d] = v;
+      if (p.has_pre16) xo16[d] = half(v);
+    }
+  }
 }
 
 // Prefill mixes, simdgroup-matrix GEMM [n x 20480] . fn^T [20480 x 24] with the Sinkhorn epilogue.

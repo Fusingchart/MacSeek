@@ -245,7 +245,7 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
 void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                    bool accumulate);
 namespace {
-struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate; };
+struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
 struct MmTile { int tm, tn, nsg, nbuf; };
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
@@ -308,19 +308,21 @@ void encode_deq_f16(Enc& e, QType t, const Buffer& W, int rows, int cols, const 
   e.dispatch_threads(cols / epl, rows, 1, 64, 1);
 }
 void encode_mm_f16(Enc& e, const Buffer& w16, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
-                   bool accumulate, int x_stride) {
+                   bool accumulate, int x_stride, int y_stride, bool y_f16) {
   QMmArgs args{(uint32_t)n, (uint32_t)rows, (uint32_t)cols, (uint32_t)(cols * 2),
-               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)rows, accumulate ? 1u : 0u};
+               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)(y_stride ? y_stride : rows),
+               accumulate ? 1u : 0u, y_f16 ? 1u : 0u};
   e.set_pipeline("q_mm_f16_64x128");
   e.set_buffer(0, w16); e.set_buffer(1, X16); e.set_buffer(2, Y);
   e.set_value(3, args);
   e.dispatch_groups((rows + 127) / 128, (n + 63) / 64, 1, 128);
 }
 void encode_matmul_h_direct(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y,
-                            int n, bool accumulate, int x_stride) {
+                            int n, bool accumulate, int x_stride, int y_stride, bool y_f16) {
   const char* kn = kname(t);
   QMmArgs args{(uint32_t)n, (uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols),
-               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)rows, accumulate ? 1u : 0u};
+               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)(y_stride ? y_stride : rows),
+               accumulate ? 1u : 0u, y_f16 ? 1u : 0u};
   std::string fn;
   int tm, tn, nsg;
   if (block_elems(t) == 1) {  // dense: right operand straight from device memory
@@ -349,17 +351,17 @@ void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count)
 }
 
 void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
-                     bool accumulate, int x_stride) {
+                     bool accumulate, int x_stride, int y_stride, bool y_f16) {
   check_matmul_args(t, rows, cols, n);
   if (should_predeq(t, rows, cols, n)) {  // dequantize W once to half (shared module scratch; barriers around it), then the dense GEMM
     Buffer& w16 = deq_scratch(e, (size_t)rows * cols * 2);
     e.barrier();
     encode_deq_f16(e, t, W, rows, cols, w16);
     e.barrier();
-    encode_mm_f16(e, w16, rows, cols, X16, Y, n, accumulate, x_stride);
+    encode_mm_f16(e, w16, rows, cols, X16, Y, n, accumulate, x_stride, y_stride, y_f16);
     return;
   }
-  encode_matmul_h_direct(e, t, W, rows, cols, X16, Y, n, accumulate, x_stride);
+  encode_matmul_h_direct(e, t, W, rows, cols, X16, Y, n, accumulate, x_stride, y_stride, y_f16);
 }
 
 void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
@@ -405,14 +407,16 @@ void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
       e.barrier();
       for (int k = sb.begin; k < sb.end; k++) {
         const MatmulHItem& it = items[predeq_idx[k]];
-        encode_mm_f16(e, scratch.sub(offs[k], bytes[k]), it.rows, it.cols, it.X16, it.Y, n, it.accumulate, it.x_stride);
+        encode_mm_f16(e, scratch.sub(offs[k], bytes[k]), it.rows, it.cols, it.X16, it.Y, n, it.accumulate,
+                      it.x_stride, it.y_stride, it.y_f16);
       }
     }
   }
   // Dispatch non-predeq items without barriers (they do not touch deq_scratch and overlap concurrently with the last wave).
   for (int idx : direct_idx) {
     const MatmulHItem& it = items[idx];
-    encode_matmul_h_direct(e, it.t, it.W, it.rows, it.cols, it.X16, it.Y, n, it.accumulate, it.x_stride);
+    encode_matmul_h_direct(e, it.t, it.W, it.rows, it.cols, it.X16, it.Y, n, it.accumulate,
+                           it.x_stride, it.y_stride, it.y_f16);
   }
 }
 
@@ -1089,7 +1093,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   if (sh_dense) {  // shared down was dequantized into W16 slot 2 during phase 2; run concurrently with routed down
     if (!(skip & 16)) {
       QMmArgs mm{(uint32_t)n, (uint32_t)kExpertDim, (uint32_t)kExpertInter, (uint32_t)(kExpertInter * 2),
-                 (uint32_t)kExpertInter, (uint32_t)kExpertDim, 0u};
+                 (uint32_t)kExpertInter, (uint32_t)kExpertDim, 0u, 0u};
       e.set_pipeline("q_mm_f16_64x128");
       e.set_buffer(0, s_w16.sub((size_t)2 * kExpertInter * kExpertDim * 2, (size_t)kExpertDim * kExpertInter * 2));
       e.set_buffer(1, s_h.sub((size_t)total * kExpertInter * 2, (size_t)n * kExpertInter * 2));
@@ -1103,10 +1107,10 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   e.barrier();
   // 4) deterministic reduction into Y
   if (skip & 32) return;
-  uint32_t hs = a.has_shared ? 1u : 0u;
+  uint32_t rflags = (a.has_shared ? 1u : 0u) | (a.overwrite ? 2u : 0u);
   e.set_pipeline("q_moe_reduce");
   e.set_buffer(0, s_z); e.set_buffer(1, a.Y); e.set_value(2, args);
-  e.set_buffer(3, a.slot_of.buf ? a.slot_of : a.scratch); e.set_value(4, hs);
+  e.set_buffer(3, a.slot_of.buf ? a.slot_of : a.scratch); e.set_value(4, rflags);
   e.dispatch_threads(kExpertDim / 4, n, 1, 64, 1);
 }
 
