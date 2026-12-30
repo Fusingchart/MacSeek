@@ -215,6 +215,8 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   // using virtual-ks (all splits inside one simdgroup, zero barriers, tiny per-sg TG tot[], full nsg occupancy).
   MvCfg a = matvec_cfg(t, rows, cols);
   static const long env_nr = env_int("MACSEEK_MVB_NR", 0), env_nsg = env_int("MACSEEK_MVB_NSG", 0);
+  static const bool kquant_exact = env_int("MACSEEK_MVB_KQUANT_EXACT", 1) != 0;
+  const bool use_dot_fallback = !kquant_exact && (t == QType::Q2_K || t == QType::Q3_K || t == QType::Q4_K);
   const int nt = n <= 2 ? 2 : n <= 4 ? 4 : n <= 6 ? 6 : 8;
   const int def_nr = (nt <= 4 && t != QType::Q5_K && t != QType::Q4_K && rows > 1024) ? 2 : 1;
   int nr = env_nr ? std::min<int>((int)env_nr, nt <= 6 ? 2 : 1) : def_nr;
@@ -224,13 +226,14 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   if (groups > 1) while (nsg > 1 && (rows / groups) % (nr * nsg) != 0) nsg /= 2;
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)(rows / groups), (uint32_t)cols,
                accumulate ? 1u : 0u, (uint32_t)a.ks, (uint32_t)n, (uint32_t)(cols * groups), (uint32_t)rows};
-  static void* pso_mvb[48][3][4] = {};
-  const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt / 2 - 1;
-  void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mvb[ti][ni][nti] : nullptr;
+  static void* pso_mvb[48][3][4][2] = {};
+  const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt / 2 - 1, fi = use_dot_fallback ? 1 : 0;
+  void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mvb[ti][ni][nti][fi] : nullptr;
   if (!pso) {
-    std::string fn = std::string("q_mv_b_") + kn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt);
+    std::string fn = std::string("q_mv_b_") + kn + (use_dot_fallback ? "_dot_r" : "_r") + std::to_string(nr) + "_n" +
+                     std::to_string(nt);
     pso = Device::get().pipeline(fn);
-    if (ti >= 0 && ti < 48 && ni > 0) pso_mvb[ti][ni][nti] = pso;
+    if (ti >= 0 && ti < 48 && ni > 0) pso_mvb[ti][ni][nti][fi] = pso;
   }
   e.set_pipeline(pso);
   e.set_buffer(0, W); e.set_buffer(1, X); e.set_buffer(2, Y);
