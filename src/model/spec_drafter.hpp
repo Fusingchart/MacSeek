@@ -38,6 +38,7 @@ class SpecDrafter {
     int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
+    bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
   };
 
   enum class SyncMode { Incremental, RolledBack, FullReset };
@@ -183,6 +184,9 @@ class SpecDrafter {
       if (n > cur) observe(toks + cur, (int)(n - cur), false);
     }
     reset_cursor();
+    if (o_.reset_tier_on_sync && mode != SyncMode::FullReset) {
+      reset_tier_calibration();
+    }
     mark_prompt_end();
     return mode;
   }
@@ -213,9 +217,7 @@ class SpecDrafter {
     reset_stats();
   }
 
-  void reset_stats() {
-    norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
-    for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
+  void reset_tier_calibration() {
     // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Indent
     const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
     const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 4.0f, 3.8f};
@@ -224,6 +226,12 @@ class SpecDrafter {
       tier_pred_sum_[i] = p_sum[i];
       tier_hit_sum_[i] = h_sum[i];
     }
+  }
+
+  void reset_stats() {
+    norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
+    for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
+    reset_tier_calibration();
     c2_cand_ = -1; c2_checks_ = 0; c2_hits_ = 0;
   }
 
