@@ -465,6 +465,56 @@ void test_defensive_sampling_guards() {
   }
 }
 
+void test_top_p_zero_greedy_parity() {
+  const int V = 256;
+  std::vector<float> lg(V, 1.0f);
+  lg[42] = 1.05f;  // narrow margin over runner-up so non-greedy sampling would diverge immediately
+  lg[17] = 1.04f;
+  std::vector<std::pair<float, int32_t>> cand;
+  std::vector<float> probs;
+  std::mt19937_64 rng(2026);
+
+  for (double temp : {0.0, 0.8, 1.5}) {
+    for (int top_k : {0, 16}) {
+      GenParams p;
+      p.temperature = temp;
+      p.top_p = 0.0;
+      p.top_k = top_k;
+
+      const SamplingPlan sp_gpu = sample::plan_sampling(p, true);
+      const SamplingPlan sp_cpu = sample::plan_sampling(p, false);
+      if (temp == 0.0) {
+        check(sp_gpu.mode == SamplingMode::GpuGreedy, "top_p=0 T=0 routes to GpuGreedy (gpu on)");
+        check(sp_cpu.mode == SamplingMode::GpuGreedy, "top_p=0 T=0 routes to GpuGreedy (gpu off)");
+      } else {
+        const int expected_k = top_k > 0 ? top_k : 64;
+        check(sp_gpu.mode == SamplingMode::GpuTopK && sp_gpu.gpu_k == expected_k,
+              "top_p=0 T>0 routes to GpuTopK when GPU sampling enabled");
+        check(sp_cpu.mode == SamplingMode::CpuLogits,
+              "top_p=0 T>0 routes to CpuLogits when GPU sampling disabled");
+      }
+
+      const int tk_k = top_k > 0 ? top_k : 64;
+      const ds41::TopKOut tk = make_topk(lg, tk_k, (float)(temp > 0.0 ? temp : 1.0));
+      check(sample::topk_is_exact(tk, V, p), "top_p=0 topk_is_exact is true");
+
+      bool topk_all_argmax = true;
+      bool cpu_all_argmax = true;
+      for (int it = 0; it < 64; it++) {
+        int32_t tok = -1;
+        if (!sample::try_sample_from_topk(tk, V, p, rng, &tok) || tok != 42) {
+          topk_all_argmax = false;
+        }
+        if (sample::sample_logits_cpu(lg.data(), V, p, rng, cand, probs) != 42) {
+          cpu_all_argmax = false;
+        }
+      }
+      check(topk_all_argmax, "top_p=0 try_sample_from_topk always returns argmax token");
+      check(cpu_all_argmax, "top_p=0 sample_logits_cpu always returns argmax token");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -473,6 +523,7 @@ int main() {
   test_overflow_flat_and_tail_heavy_rank4096();
   test_prefill_to_decode_gumbel_parity();
   test_defensive_sampling_guards();
+  test_top_p_zero_greedy_parity();
   printf("test_sampling: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

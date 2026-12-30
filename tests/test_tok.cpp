@@ -1890,8 +1890,10 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": 2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": NaN})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": Infinity})");
-  check_400("/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_p": 1.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": NaN})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": Infinity})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_k": -1})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": 1.01})");
@@ -1905,6 +1907,15 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": 2.1})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"temperature":3.0})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"max_tokens":0})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"top_p":-0.01})");
+
+  // top_p == 0.0 is accepted on both completion endpoints
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+    CHECK_EQ(r.status, 200);
+    Resp r2 = http(port, "POST", "/v1/chat/completions", "{" + chat_base + R"(,"top_p":0.0})");
+    CHECK_EQ(r2.status, 200);
+  }
 
   // repeat_last_n == -1 (full-context penalty) is accepted
   {

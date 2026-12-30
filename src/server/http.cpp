@@ -1183,7 +1183,7 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   };
 
   if (!parse_double_range("temperature", p.temperature, 0.0, 2.0, true)) return false;
-  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, false)) return false;
+  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, true)) return false;
 
   if (const Value* v = body.find("top_k"); v && !v->is_null()) {
     if (!v->try_as_int<int>(p.top_k, 0)) return fail("top_k must be a non-negative integer");
