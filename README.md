@@ -234,7 +234,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-- Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`, multimodal `image_url` / `image` blocks), `/v1/completions`, `/v1/models`, `/health`, `/props`, and live engine stats at `/v1/stats`
+- Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`, multimodal `image_url` / `image` blocks), `/v1/completions`, `/v1/tokenize`, `/v1/models`, `/health`, `/props`, and live engine stats at `/v1/stats` (see [docs/serve.md](docs/serve.md))
 - Vision: `--mmproj <path|none>` or `MACSEEK_MMPROJ` (auto-discovers `*mmproj*.gguf` unless disabled with `none`/`0`/`off`/`false`); see [docs/serve.md](docs/serve.md) for limits and error codes
 - Sampling: temperature, top_p, top_k, min_p, penalties, seed, stop, logit_bias
 - Thinking mode: `reasoning_effort` or `chat_template_kwargs.thinking_mode`
