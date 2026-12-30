@@ -191,7 +191,13 @@ static W wt(const Weights& w, const std::string& name) {
   const WTensor* t = w.find(name);
   if (!t) return W{};
   W r; r.b = t->buf; r.t = (QType)(int)t->type;
-  r.cols = (int)t->ne[0]; r.rows = t->n_dims > 1 ? (int)t->ne[1] : 1;
+  r.cols = (int)t->ne[0];
+  // GGUF stores tensors contiguously with ne[0] fastest. Block-diagonal weights (attn_output_a) are 3D
+  // [cols][rows_per_group][groups] and are consumed as one flat [groups*rows_per_group][cols] matrix with the
+  // group count passed by the caller; the logical row count is therefore the product of the outer dimensions.
+  int64_t rows = 1;
+  for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
+  r.rows = (int)rows;
   return r;
 }
 static std::string ln(int l, const char* s) { char b[128]; snprintf(b, sizeof b, "blk.%d.%s", l, s); return b; }
