@@ -218,6 +218,8 @@ ninja -C build
 (cd build && ctest)          # kernel and module tests (synthetic data, no model needed for most)
 ```
 
+For portable CPU-only development on Linux (or macOS without Metal), configure with `-DMACSEEK_BUILD_METAL=OFF` to build `macseek_core` and run `ctest -L cpu` (mirrored in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml); `metal_gpu` tests require local Apple Silicon verification). See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
 ## Chat server + API
 
 ```sh
@@ -282,9 +284,10 @@ Three gates: every kernel has a CPU reference and a ctest; algorithm invariants 
 src/core      Metal device, buffers, env flags        src/model    DS4.1 forward pass, decode/prefill, snapshots
 src/gguf      GGUF parser                             src/tok      tokenizer, chat template, JSON
 src/store     expert cache, SSD I/O, engram rows      src/server   OpenAI-compatible HTTP + SSE
-src/kernels   Metal kernels + host encoders           src/app      macseek CLI
-tests/        per-module tests + CPU references       bench/       microbenchmarks
-tools/        quality gate, oracle, serve scripts     web/         chat UI
+src/kernels   Metal kernels + host encoders           src/sample   sampling routing, GPU top-k check, CPU fallback
+src/app       macseek CLI                             tests/       per-module tests + CPU references
+bench/        microbenchmarks                         tools/       quality gate, oracle, serve scripts
+web/          chat UI
 ```
 
 ## Legacy: the llama.cpp recipe

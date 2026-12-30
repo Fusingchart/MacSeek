@@ -1,7 +1,8 @@
 # Module tok: tokenizer, chat format, detokenizer, CLI, HTTP server
 
-Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (generated), `src/server/http.{hpp,cpp}`,
-`src/core/cli.{hpp,cpp}`, `src/app/{main.cpp,model_cmds.mm,model_backend.mm}`, `tests/test_tok.cpp`, `tests/test_cli.cpp`
+Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (generated), `src/server/http.{hpp,cpp}`, `src/server/http_vision.mm`,
+`src/core/cli.{hpp,cpp}`, `src/app/{main.cpp,model_cmds.mm,model_backend.mm}`, `tests/test_tok.cpp`, `tests/test_cli.cpp`,
+`tests/test_server.cpp`, `tests/test_http_e2e.cpp`, `tests/test_http_parser.cpp`, `tests/test_http_server.cpp`
 (+ `tests/data/{tok,chat}`), `tools/{gen_unicode_table,tok_oracle_check,chat_check}.py`.
 
 ## Status (verified)
@@ -14,8 +15,8 @@ Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (g
 | chat format vs DeepSeek `encoding.py` test vectors 1-5 (HF `encoding/tests`) | **5/5 byte-exact** |
 | chat format vs `encoding.py`, 2000 random conversations | 2000/2000 identical |
 | chat format vs GGUF jinja template (jinja2 3.1.6), 2000 random conversations | 2000/2000 identical |
-| HTTP server + echo backend (ctest) | models, chat + completions, stream + non-stream, stop strings, max_tokens, keep-alive, 4xx |
-| `ctest` `test_tok` | 174 checks pass, ~0.2 s |
+| HTTP server + echo backend (`ctest -L cpu`: `test_server`, `test_http_e2e`, `test_http_parser`, `test_http_server`) | RFC 9112 framing, bounded worker pool & poll deadlines, concurrency/timings/tool-call isolation, models, chat + completions, stream + non-stream, stop strings, max_tokens, keep-alive, 4xx/503 |
+| `ctest` `test_tok` (`tests/test_tok.cpp`) | 303 `CHECK(` sites (758 passing assertions hermetically without model GGUF) |
 
 Speed (M5 Pro, single thread, Release): load from split 00001 **26 ms**; encode **81 MB/s** on the 8.4 MB stdlib file
 (22K tokens/ms: a 200K-token prompt takes ~10 ms), 29 MB/s on dense random Unicode, 100 MB/s on repeated code.

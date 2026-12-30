@@ -1,7 +1,8 @@
 # Module: store (GGUF parser, resident weights, expert cache, engram fetcher, memory guard)
 
-Files: `src/gguf/gguf.{hpp,cpp}`, `src/store/{io_pool,weights,experts(.mm),policy,engram,memguard}.*`,
-tests `tests/test_gguf.cpp`, `tests/test_store_{weights,experts,engram}.mm`, benches `bench/{experts_io,engram_io,weights_load}.mm`.
+Files: `src/gguf/gguf.{hpp,cpp}`, `src/store/{io_pool,weights,experts(.mm),policy,engram,memguard}.*`, `src/store/prefetch_policy.hpp`,
+CPU tests (`cpu` label) `tests/test_gguf.cpp`, `tests/test_store_engram.cpp`, `tests/test_store_engram_tickets.cpp`, `tests/test_store_io_pool.cpp`, `tests/test_store_memguard.cpp`, `tests/test_store_policy.cpp`, `tests/test_memguard_arena.cpp`, `tests/test_prefetch_policy.cpp`, `tests/test_lease_release.cpp`,
+Metal tests (`metal_gpu` label) `tests/test_store_{weights,experts}.mm`, benches `bench/{experts_io,engram_io,weights_load}.mm`.
 Everything is written from scratch (C++20 / ObjC++). No mmap of model data on any hot path: all model I/O is
 `pread` on `F_NOCACHE` fds through a thread pool, landing directly in page-aligned memory wrapped as no-copy shared
 MTLBuffers.
@@ -173,19 +174,29 @@ measured **`45.40 GiB`** actual arena (**6,440 slots = 41.9%** of Unsloth 1214 `
 across classes 0/1/2), ~56.4 GiB peak footprint, and `swap_grew=false`. Check `vm.swapusage` before and after runs when
 tuning higher caps.
 
-## 6. Tests (ctest; all pass)
+## 6. Tests (ctest; `cpu` tests verified on Linux/macOS, `metal_gpu` tests require Apple Silicon)
 
-- `test_gguf`: 1043/1043 tensors match `docs/tensors.txt`; typed metadata (bool, f32, string, int/float/string
+Portable CPU tests (`ctest -L cpu`):
+- `test_gguf` (`tests/test_gguf.cpp`): 1043/1043 tensors match `docs/tensors.txt`; typed metadata (bool, f32, string, int/float/string
   arrays, u64 multipliers, 43-item compress_ratios, chat template).
-- `test_store_experts`: synthetic 2-class expert file with byte-exact checks. Covers: miss/hit/data/stats, io_event
+- `test_store_engram` (`tests/test_store_engram.cpp`): synthetic table, all 3 modes. Covers: dedupe, cache hits (no reads on repeat), batch of
+  20000 rows, last row at EOF, no-cache mode. Plus 48 real rows per mode vs plain preads when the model is present.
+- `test_store_engram_tickets` (`tests/test_store_engram_tickets.cpp`): concurrent `EngramFetcher::Ticket` (`tk0` / `tk1`) completion ordering on disjoint buffer slices across all read modes, with/without row cache, and repeated buffer reuse.
+- `test_store_io_pool` (`tests/test_store_io_pool.cpp`): `IoPool` priority scheduling, mixed promote+submit shared `batch_id` two-phase `wait_gu()` ordering, `on_chunk` scratch path, error accounting, multi-threaded integrity, and parallel worker wake-up.
+- `test_store_memguard` (`tests/test_store_memguard.cpp`): device-aware startup arena budgeting (`compute_arena_budget()` + `ExpertLayout::coalesced_working_set_bytes()`).
+- `test_store_policy` (`tests/test_store_policy.cpp`): `policy_name()`, `make_policy()`, `LruPolicy`, and `LfuPolicy` (ranking, tie-breaking, aging, sampled probing + full-scan fallback, layer/bulk weights, cold inserts, and empty/non-evictable paths).
+- `test_memguard_arena` (`tests/test_memguard_arena.cpp`): guardrail tests for `memguard` arena sizing across 64, 96, 128, and 192 GiB profiles and `0.00 MB` swap-growth invariants.
+- `test_prefetch_policy` (`tests/test_prefetch_policy.cpp`): slot-aware decode/verify prefetch policy (`MACSEEK_PF_SLOT_AUTO`, `MACSEEK_PF_LARGE_SLOT_MB`, explicit env override precedence, `qdepth_cap` admission, and 2,560-slot MXFP4 LFU simulation).
+- `test_lease_release` (`tests/test_lease_release.cpp`): rolling prior-layer `ExpertLease` release (`MACSEEK_LEASE_RELEASE_EARLY`), peak pinned-slot bounds in `n=1` decode / `n=8` verify, final-layer retention, and LFU eviction recovery.
+
+Metal GPU tests (`ctest -L metal_gpu`, Apple Silicon only):
+- `test_store_experts` (`tests/test_store_experts.mm`): synthetic 2-class expert file with byte-exact checks. Covers: miss/hit/data/stats, io_event
   GPU wait, LRU order, in-use protection (held lease + a GPU command buffer blocked on an event), prefetch
   used/wasted, demand on a still-loading prefetch (promotion), LFU keeps a hot expert where LRU does not, static pinning from a stats file (+ stats write/read),
   alignment {1, 4K, 16K} x chunk {whole, 16K, 1M}, mlock-wired arena, stream with a CPU consumer (cached + ring, file order, ring reuse
   across layers), stream with a GPU consumer (Metal kernel, 3-slot ring, one command buffer). Plus 5 real experts from
   all 3 classes vs plain preads.
-- `test_store_engram`: synthetic table, all 3 modes. Covers: dedupe, cache hits (no reads on repeat), batch of
-  20000 rows, last row at EOF, no-cache mode. Plus 48 real rows per mode vs plain preads.
-- `test_store_weights`: subset load (layers 0-1 + globals, 0.96 GB, 2 MTLBuffers) byte-exact vs pread; repack hook;
+- `test_store_weights` (`tests/test_store_weights.mm`): subset load (layers 0-1 + globals, 0.96 GB, 2 MTLBuffers) byte-exact vs pread; repack hook;
   TokenEmbd rows; memguard.
 
 ## 7. Benchmarks (real SSD; page-cache hygiene: experts/rows resident in the page cache (mincore) are avoided and nothing is read twice)
