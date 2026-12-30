@@ -1790,3 +1790,33 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
+
+test("web/index.html enforces global --target-min CSS tokens for buttons across desktop and coarse-pointer viewports", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Default --target-min in :root and global button base rule
+  assert.match(css, /:root\s*\{[^}]*--target-min:\s*24px;/, "Expected --target-min: 24px in :root");
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/, "Expected base button rule using --target-min");
+
+  // .tile-rm uses --target-min instead of hardcoded 20px dimensions
+  const tileRmMatch = css.match(/\.tile-rm\s*\{[^}]*\}/);
+  assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
+  assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
+  assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
+  const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
+  const coarseBlock = coarseMatch[1];
+  assert.match(coarseBlock, /:root\s*\{\s*--target-min:\s*44px;\s*\}/, "Expected --target-min: 44px in coarse-pointer media query");
+  assert.ok(coarseBlock.includes(".msg .tools .branch-pos"));
+  assert.ok(coarseBlock.includes("details.think summary"));
+  assert.ok(coarseBlock.includes("details.diag summary"));
+  assert.ok(coarseBlock.includes(".field input"));
+  assert.ok(coarseBlock.includes("min-height: var(--target-min)"));
+  assert.ok(!coarseBlock.includes("header .acts button"), "Redundant button selectors should be removed from coarse-pointer allowlist");
+});
+
