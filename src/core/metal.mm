@@ -206,7 +206,9 @@ void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, i
     NSError* err = nil;
     id<MTLFunction> f;
     if (consts.empty()) {
-      f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
+      NSString* nsn = [NSString stringWithUTF8String:fn.c_str()];
+      f = [p->lib newFunctionWithName:nsn];
+      if (!f) f = [p->lib newFunctionWithName:nsn constantValues:[MTLFunctionConstantValues new] error:&err];
     } else {
       MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
       for (auto& c : consts) { int v = c.second; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:c.first]; }

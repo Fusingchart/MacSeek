@@ -9,6 +9,26 @@
 #pragma once
 #include "quant_common.h"
 
+// Runtime pipeline specialization switch (controlled by MACSEEK_QUANT_ALU_LUT; default 1 = branchless ALU,
+// 0 = fallback to q_q1_0_gridh / q_iq2_signh constant-memory LUTs).
+constant int q_quant_alu_lut [[function_constant(0)]];
+static inline bool q_use_alu_lut() {
+  return !is_function_constant_defined(q_quant_alu_lut) || (q_quant_alu_lut != 0);
+}
+static inline uint4 q_iq2_signh_alu(uint s7) {
+  const uint s8 = s7 | ((popcount(s7) & 1u) << 7);
+  return uint4(((s8 & 1u) << 15) | ((s8 & 2u) << 30),
+               ((s8 & 4u) << 13) | ((s8 & 8u) << 28),
+               ((s8 & 16u) << 11) | ((s8 & 32u) << 26),
+               ((s8 & 64u) << 9) | ((s8 & 128u) << 24));
+}
+static inline uint4 q_iq2_sign_mask(uint s7) {
+  return q_use_alu_lut() ? q_iq2_signh_alu(s7) : q_tbl4(q_iq2_signh, s7);
+}
+static inline float4 q_sign_xor4(float4 v, uint nq_lo4) {
+  return as_type<float4>(as_type<uint4>(v) ^ ((uint4(nq_lo4) << uint4(31, 30, 29, 28)) & uint4(0x80000000u)));
+}
+
 // ---------------- dense: F32 / F16 / BF16 (virtual block of 256, lanes read 2 coalesced float4/half4) ----------------
 struct QB_F32 {
   static constexpr constant int QK = 256, BB = 1024, LPB = 32, EPL = 8, X4 = 2;
@@ -708,7 +728,7 @@ struct QB_IQ2XXS_T {
     return G == 4 ? q_ld32(b + 2 + 8 * ib) : G == 2 ? uint(q_ld16(b + 2 + 8 * ib + l0)) : uint(b[2 + 8 * ib + l0]);
   }
   static inline uint4 sgrid(uint idx, uint a1, int l) {
-    return q_tbl4(q_iq2xxs_gridh, idx) ^ q_tbl4(q_iq2_signh, (a1 >> (7 * l)) & 127);
+    return q_tbl4(q_iq2xxs_gridh, idx) ^ q_iq2_sign_mask((a1 >> (7 * l)) & 127u);
   }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
@@ -904,8 +924,8 @@ struct QB_IQ2XS {
     const float db = q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     w[0] = db * float4(as_type<half4>(e0.xy)); w[1] = db * float4(as_type<half4>(e0.zw));
     w[2] = db * float4(as_type<half4>(e1.xy)); w[3] = db * float4(as_type<half4>(e1.zw));
   }
@@ -913,8 +933,8 @@ struct QB_IQ2XS {
     const uint ib = sub >> 1, hf = sub & 1;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     const float s = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]) + metal::dot(float4(as_type<half4>(e0.zw)), xr[1]) +
                     metal::dot(float4(as_type<half4>(e1.xy)), xr[2]) + metal::dot(float4(as_type<half4>(e1.zw)), xr[3]);
     return q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f * s;
@@ -934,8 +954,8 @@ struct QB_IQ2XS {
     const uint ib = sub >> 1, hf = sub & 1;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     return {{as_type<half4>(e0.xy), as_type<half4>(e0.zw), as_type<half4>(e1.xy), as_type<half4>(e1.zw)},
             q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f};
   }
@@ -1206,6 +1226,12 @@ struct QB_Q1_0 {
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const float d = q_ldh(b);
     const uint qs = q_ld32(b + 2 + 4 * sub);
+    if (q_use_alu_lut()) {
+      const float4 dv = float4(d);
+      const uint nq = ~qs;
+      for (int k = 0; k < 8; k++) w[k] = q_sign_xor4(dv, nq >> (4 * k));
+      return;
+    }
     const uint4 e0 = q_tbl4(q_q1_0_gridh, qs & 0xFFu);
     const uint4 e1 = q_tbl4(q_q1_0_gridh, (qs >> 8) & 0xFFu);
     const uint4 e2 = q_tbl4(q_q1_0_gridh, (qs >> 16) & 0xFFu);
@@ -1221,6 +1247,21 @@ struct QB_Q1_0 {
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
     (void)sub;
+    if (q_use_alu_lut()) {
+      const uint nq0 = ~uint(h.q0), nq1 = ~uint(h.q1);
+      {
+        #pragma clang fp reassociate(off)
+        float4 acc = q_sign_xor4(xr[0], nq0);
+        acc += q_sign_xor4(xr[1], nq0 >> 4);
+        acc += q_sign_xor4(xr[2], nq0 >> 8);
+        acc += q_sign_xor4(xr[3], nq0 >> 12);
+        acc += q_sign_xor4(xr[4], nq1);
+        acc += q_sign_xor4(xr[5], nq1 >> 4);
+        acc += q_sign_xor4(xr[6], nq1 >> 8);
+        acc += q_sign_xor4(xr[7], nq1 >> 12);
+        return float(h.d) * ((acc.x + acc.y) + (acc.z + acc.w));
+      }
+    }
     const uint4 e0 = q_tbl4(q_q1_0_gridh, uint(h.q0) & 0xFFu);
     const uint4 e1 = q_tbl4(q_q1_0_gridh, uint(h.q0) >> 8);
     const uint4 e2 = q_tbl4(q_q1_0_gridh, uint(h.q1) & 0xFFu);
