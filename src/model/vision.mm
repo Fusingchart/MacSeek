@@ -502,7 +502,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   }
   Timer t;
   Gguf g(mmproj_path);
-  auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
+  auto ve = std::make_unique<VisionEncoder>();
   ve->path_ = mmproj_path;
   const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
   const int64_t dim = g.get_i64("clip.vision.embedding_length", 1024);
