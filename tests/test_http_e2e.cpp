@@ -1130,21 +1130,40 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     be.custom_gen = nullptr;
   }
 
-  // 9. SSE keepalive comment while generation is silent (covers buffered tool calls).
+  // 9. SSE keepalive comment while generation is silent (covers long prefill / buffered tool calls).
   {
-    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
-                        const std::function<bool(int32_t)>& emit) {
-      std::this_thread::sleep_for(std::chrono::seconds(12));
+    MockBackend kbe(tk);
+    kbe.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                         const std::function<bool(int32_t)>& emit) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(180));
       emit(tk.eos());
       return server::Finish::Stop;
     };
-    Resp r = http_req(port, "POST", "/v1/chat/completions", make_chat_req("slow", "chat", true).dump());
+    server::ServerConfig kcfg;
+    kcfg.host = "127.0.0.1";
+    kcfg.port = 0;
+    kcfg.sse_keepalive_ms = 50;
+    server::Server ksrv(tk, kbe, kcfg);
+    CHECK(ksrv.start());
+    Resp r = http_req(ksrv.port(), "POST", "/v1/chat/completions", make_chat_req("slow", "chat", true).dump());
     CHECK_EQ(r.status, 200);
     CHECK(r.body.find(": keepalive\n\n") != std::string::npos);
     bool done = false;
     parse_sse(r.body, &done);
     CHECK(done);
-    be.custom_gen = nullptr;
+    ksrv.stop();
+
+    // Disabling keepalives (sse_keepalive_ms <= 0) suppresses heartbeat comments during silence.
+    kcfg.sse_keepalive_ms = 0;
+    server::Server ksrv_off(tk, kbe, kcfg);
+    CHECK(ksrv_off.start());
+    Resp r2 = http_req(ksrv_off.port(), "POST", "/v1/chat/completions", make_chat_req("slow", "chat", true).dump());
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.body.find(": keepalive\n\n") == std::string::npos);
+    done = false;
+    parse_sse(r2.body, &done);
+    CHECK(done);
+    ksrv_off.stop();
   }
 
   srv.stop();
