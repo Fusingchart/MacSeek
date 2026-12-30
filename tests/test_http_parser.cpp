@@ -451,6 +451,126 @@ static void test_server_status_mapping() {
   srv.stop();
 }
 
+static void test_read_headers_and_body_buffer_reclaim() {
+  // 1. Split read_headers + read_body preserves pipelined requests and clean idle EOF.
+  {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const std::string wire =
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+        "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    server::send_all(fds[1], wire.data(), wire.size());
+    ::close(fds[1]);
+
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)3);
+    CHECK_EQ(rq.method, std::string("POST"));
+    CHECK_EQ(rq.path, std::string("/a"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, 1024, &err, &status));
+    CHECK_EQ(rq.body, std::string("abc"));
+
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)0);
+    CHECK_EQ(rq.method, std::string("GET"));
+    CHECK_EQ(rq.path, std::string("/b"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, 1024, &err, &status));
+    CHECK(rq.body.empty());
+
+    CHECK(!server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(status, 0);
+    CHECK(err.empty());
+    ::close(fds[0]);
+  }
+
+  // 2. When buf holds the exact body with no pipelined bytes, read_body moves buf without copying
+  //    and resets buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;  // 128 KiB (> kMaxRetainedBuf)
+    std::string buf(body_len, 'M');
+    const char* prev_ptr = buf.data();
+    CHECK(buf.capacity() > server::kMaxRetainedBuf);
+
+    server::HttpRequest rq;
+    std::string err;
+    int status = -1;
+    CHECK(server::read_body(-1, buf, rq, body_len, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body.size(), body_len);
+    CHECK_EQ(rq.body.data(), prev_ptr);  // zero-copy move
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+  }
+
+  // 3. Socket-streamed >64 KiB body with no pipelined bytes drops buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;
+    const std::string payload(body_len, 'Z');
+    const std::string wire =
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+        std::to_string(body_len) + "\r\n\r\n" + payload;
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::thread writer([wfd = fds[1], wire]() {
+      server::send_all(wfd, wire.data(), wire.size());
+      ::close(wfd);
+    });
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, body_len);
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body, payload);
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+    ::close(fds[0]);
+    writer.join();
+  }
+
+  // 4. Socket-streamed >64 KiB body followed by pipelined bytes preserves the pipelined request
+  //    and compacts buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;
+    const std::string payload(body_len, 'P');
+    const std::string next_req = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+    const std::string wire =
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+        std::to_string(body_len) + "\r\n\r\n" + payload + next_req;
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::thread writer([wfd = fds[1], wire]() {
+      server::send_all(wfd, wire.data(), wire.size());
+      ::close(wfd);
+    });
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, body_len);
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body, payload);
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+
+    // Second pipelined request must parse cleanly from the compacted buffer.
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)0);
+    CHECK_EQ(rq.method, std::string("GET"));
+    CHECK_EQ(rq.path, std::string("/next"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK(rq.body.empty());
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+    ::close(fds[0]);
+    writer.join();
+  }
+}
+
 int main() {
   test_valid_requests();
   test_keepalive_pipelining_and_eof();
@@ -460,6 +580,7 @@ int main() {
   test_header_validation();
   test_header_caps();
   test_server_status_mapping();
+  test_read_headers_and_body_buffer_reclaim();
   fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

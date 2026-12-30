@@ -653,6 +653,140 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: Auth, bodyless routes, and method/path checks reject before reading body bytes and close connection
+// ---------------------------------------------------------------------------------------------------------------
+void test_header_validation_before_body_read(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.api_key = "test-secret-key";
+  cfg.header_timeout_ms = 2000;
+  cfg.body_timeout_ms = 2000;
+  cfg.keep_alive_timeout_ms = 2000;
+  cfg.write_timeout_ms = 2000;
+  cfg.max_body_bytes = 64u << 20;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+
+  auto send_headers_only_expect = [&](const std::string& raw_headers, int expected_status,
+                                      bool expect_www_auth = false) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    auto t0 = SteadyClock::now();
+    CHECK(server::send_all(fd, raw_headers.data(), raw_headers.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000));
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(r.status, expected_status);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    if (expect_www_auth) {
+      CHECK(r.headers.find("WWW-Authenticate: Bearer") != std::string::npos);
+    }
+    // Must reject immediately without waiting for body_timeout_ms (2000 ms).
+    CHECK(ms < 1000.0);
+    // Server must close the connection immediately after sending the rejection.
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, 1000);
+    CHECK(rc > 0);
+    char tmp[64];
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, 0);
+    CHECK_EQ(k, (ssize_t)0);
+    ::close(fd);
+  };
+
+  // 8a. Unauthenticated requests with large Content-Length receive 401 + Connection: close immediately.
+  send_headers_only_expect(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Content-Length: 67108864\r\n\r\n",
+      401, /*expect_www_auth=*/true);
+
+  send_headers_only_expect(
+      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Authorization: Bearer wrong-key\r\n"
+      "Content-Length: 100000000\r\n\r\n",
+      401, /*expect_www_auth=*/true);
+
+  // 8b. Bodyless public and protected routes with Content-Length > 0 receive 413 + Connection: close immediately.
+  const std::string auth_hdr = "Authorization: Bearer test-secret-key\r\n";
+  send_headers_only_expect(
+      "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /v1/props HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+
+  // 8c. Unknown paths (404) and disallowed methods (405) with Content-Length > 0 reject immediately with close.
+  send_headers_only_expect(
+      "POST /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      404);
+  send_headers_only_expect(
+      "PUT /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      405);
+
+  // 8d. Valid keep-alive requests (including Content-Length: 0 on GET and >64 KiB authenticated POST) stay fast.
+  {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+    auto t0 = SteadyClock::now();
+
+    const std::string get_cl0 =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, get_cl0.data(), get_cl0.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 2000));
+    CHECK_EQ(r1.status, 200);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    // >64 KiB body on authenticated POST /v1/tokenize exercises buffer move/reclamation on keep-alive.
+    std::string big_text(70u << 10, 'a');
+    std::string big_body = R"({"content":")" + big_text + R"("})";
+    std::string post_big =
+        "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr +
+        "Content-Type: application/json\r\nContent-Length: " +
+        std::to_string(big_body.size()) + "\r\n\r\n" + big_body;
+    CHECK(server::send_all(fd, post_big.data(), post_big.size(), 2000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 2000));
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.headers.find("Connection: keep-alive") != std::string::npos);
+
+    CHECK(server::send_all(fd, get_cl0.data(), get_cl0.size(), 1000));
+    Resp r3;
+    CHECK(read_resp_timeout(fd, buf, r3, 2000));
+    CHECK_EQ(r3.status, 200);
+    CHECK(r3.headers.find("Connection: keep-alive") != std::string::npos);
+
+    double ms = elapsed_ms(t0);
+    CHECK(ms < 1500.0);
+    ::close(fd);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +800,7 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_header_validation_before_body_read(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
