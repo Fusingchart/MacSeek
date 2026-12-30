@@ -209,6 +209,18 @@ void test_core_roofline_flags() {
     ScopedEnv o4("MACSEEK_ENGRAM_MODE", "16k");
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
+
+  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 1 = enabled, 0 = 64-key fallback)
+  {
+    ScopedEnv g("MACSEEK_IDX_DEC_LIST_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0, "MACSEEK_IDX_DEC_LIST_OPT default 1");
+
+    ScopedEnv o0("MACSEEK_IDX_DEC_LIST_OPT", "0");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 disables opt");
+
+    ScopedEnv o1("MACSEEK_IDX_DEC_LIST_OPT", "1");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
+  }
 }
 
 }  // namespace

@@ -204,6 +204,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_DEC_SPLIT` | `64` | `src/kernels/attn.mm` | Decode split-K rows per threadgroup (multiple of 16). |
 | `MACSEEK_ATTN_DEC_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in decode (`8` or `16`). |
 | `MACSEEK_ATTN_DEC_FAST` | `1` | `src/kernels/attn.mm` | Tensor-op decode indexer scorer + histogram/compaction top-k (`0` = simdgroup fallback). |
+| `MACSEEK_IDX_DEC_LIST_OPT` | `1` | `src/kernels/attn.mm` | 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, `0` = 64-key fallback). |
 | `MACSEEK_ATTN_DEC_MPP` | `0` | `src/kernels/attn.mm` | Route decode sparse attention through the two-pass tensor path (`1` = enabled). |
 | `MACSEEK_ATTN_PF_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in prefill (`8` or `16`). |
 | `MACSEEK_ATTN_PF_UNION` | `1` | `src/kernels/attn.mm` | Score only the per-tile union of candidate blocks on prefill layers 24..36. |
