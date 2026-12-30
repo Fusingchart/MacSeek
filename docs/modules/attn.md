@@ -74,8 +74,11 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `pf2_qblock` | `MACSEEK_ATTN_PF2_QBLOCK` | 64 | folded path: queries per pipelined block (2 scratch sets of ≈ 150 KB/query: 19 MB at 64) |
 | `pf_qblock` | `MACSEEK_ATTN_PF_QBLOCK` | 512 | 3-kernel path: queries per two-pass block (scratch ≈ 0.3 MB/query) |
 | `pf_score_reg` | `MACSEEK_ATTN_PF_SCORE_REG` | 1 | prefill indexer scorers (dense + candidate union) sum the heads in registers (0: threadgroup-memory epilogue) |
-| `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-512 merge compacts only chunk elements above the running minimum (exact) |
+| `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-k merge compacts only chunk elements above the running minimum (exact) |
 | `pf_idx_qblock` | `MACSEEK_ATTN_PF_IDX_QBLOCK` | 256 | candidate-union layers: score/merge chain per block of 256 queries, 2 blocks in flight (0: whole chunk) |
+| `pf_idx_opt` | `MACSEEK_ATTN_PF_IDX_OPT` | 1 | prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (0: baseline rollback; Apple Silicon M5 Pro GPU timing/bandwidth gains untested until local hardware verification) |
+| `pf_dense_qblock` | `MACSEEK_ATTN_PF_DENSE_QBLOCK` | 128 | dense index layers (L2/8/14/20): score/merge chain per block of 128 queries, 2 blocks in flight so `S + BS` stays within 24–32 MiB SLC (0: whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT`) |
+| `pf_merge_filter_2048` | `MACSEEK_ATTN_PF_MFILTER_2048` | 1 | Layer 20 `BS` running top-2048 merge uses threshold-filtered compaction in `attn_topk_merge_f` (exact; gated by `MACSEEK_ATTN_PF_IDX_OPT` and `MACSEEK_ATTN_PF_MFILTER`) |
 | `dec_rows_split` | `MACSEEK_ATTN_DEC_SPLIT` | 64 | decode split-K rows per threadgroup |
 | `dec_heads_tg`, `pf_heads_tg` | `MACSEEK_ATTN_DEC_HEADS`, `_PF_HEADS` | 8 | heads per flash threadgroup (16 = 256 threads, measured 2-3x slower) |
 | `dec_mpp` | `MACSEEK_ATTN_DEC_MPP` | 0 | decode through the two-pass path (measured slower: 55 vs 29 µs/layer) |

@@ -80,6 +80,7 @@ inline void attn_select(thread const Src& src, int N, int k, threadgroup uint* h
   }
   const uint T = prefix;
   const bool all_ties = int(hist[T & 1023u]) == rem;
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // allow out_key to alias hist safely
   for (int i = tid; i < N; i += NT) {
     uint kk = src.key(i);
     if (kk > T || (all_ties && kk == T)) {
@@ -296,6 +297,7 @@ struct AttnIdxPfArgs {
   int use_mask, mask_words;
   int cand_src;
   int krows, qrows;  // tensor extents (allocated rows) of ikey and Qi
+  int causal_skip;   // 1: early-exit tiles with zero causally visible keys for both queries
 };
 // grid (ceil(kc/128), ceil(n/2)), 128 threads. S[q][t-kc0] = sum_h relu(q_h.k_t) w_h (or -inf if invisible/masked).
 // Tile: QT queries (QT*32 rows of Qi) x NK keys, tensor-op matmul, relu*w epilogue through threadgroup memory.
@@ -368,6 +370,26 @@ kernel void attn_idx_score_pf2(device half* Qi [[buffer(0)]], device const float
                                constant AttnIdxPfArgs& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                                ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr int NK = 128;
+  const int q0 = int(tg.y) * 2;
+  if (a.causal_skip && a.kc0 + int(tg.x) * NK >= (a.start + q0 + 2) / a.ratio) {
+    const ushort tid = sg * 32 + l;
+    const int tl = int(tg.x) * NK + int(tid);
+    if (tl < a.kc) {
+      if (q0 < a.n) S[(size_t)q0 * a.ld_s + tl] = -INFINITY;
+      if (q0 + 1 < a.n) S[(size_t)(q0 + 1) * a.ld_s + tl] = -INFINITY;
+    }
+    if (a.cand_src && tid < 32) {
+      const int qq = int(tid >> 4), blk = int(tid & 15);
+      const int q = q0 + qq;
+      const int btl = int(tg.x) * NK + blk * 8;
+      if (q < a.n && btl < a.kc) {
+        const int len = (a.start + q + 1) / a.ratio;
+        const int tabs = a.kc0 + btl;
+        BS[(size_t)q * (a.ld_s / 8) + (btl >> 3)] = (len > 0 && (tabs >> 3) == (len - 1) / 8) ? INFINITY : -INFINITY;
+      }
+    }
+    return;
+  }
   threadgroup float4 red[64];
   auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
   auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(ikey, dextents<int32_t, 2>(ATTN_ID, a.krows));
@@ -379,7 +401,7 @@ kernel void attn_idx_score_pf2(device half* Qi [[buffer(0)]], device const float
   #pragma unroll
   for (uint16_t i = 0; i < 64; ++i) cT[i] = 0;
   op.run(mA, mB, cT);
-  const int r0 = attn_pf2_row(sg, l), q0 = int(tg.y) * 2;
+  const int r0 = attn_pf2_row(sg, l);
   float w[2][2];  // [query][row +0 / +8]
   for (int qq = 0; qq < 2; qq++)
     for (int hb = 0; hb < 2; hb++) w[qq][hb] = q0 + qq < a.n ? wq[(q0 + qq) * ATTN_IH + r0 + 8 * hb] : 0.0f;
@@ -516,11 +538,12 @@ kernel void attn_topk_merge(device const float* S [[buffer(0)]], device uint* Rk
   if (tid == 0) Rc[q] = m;
 }
 
-// ---- threshold-filtered running merge (k <= 512): when the running list is full (rc == k), a new element can only enter
+// ---- threshold-filtered running merge (k <= 2048): when the running list is full (rc == k), a new element can only enter
 // if its key is strictly greater than the list minimum T (ties at T lose: running entries precede the chunk in source
 // order, i.e. have lower indices). The chunk is compacted in index order to the survivors (> T), then the usual exact
 // select runs over running + survivors -> same result as the full merge. Survivor overflow -> full merge.
 constant constexpr int ATTN_MF_CAP = 2048;
+constant constexpr int ATTN_MF_CAP_F = 1920;  // fits hist/okey[2048] + oidx[2048] + ck/ci[1920] + tmp in 31,908 B (<= 32 KiB)
 struct AttnSrcMergeTG {
   device const uint* rk;
   device const int* ri;
@@ -530,9 +553,9 @@ struct AttnSrcMergeTG {
   uint key(int i) const { return i < rc ? rk[i] : ck[i - rc]; }
   int idx(int i) const { return i < rc ? ri[i] : ci[i - rc]; }
 };
-// Returns survivors count (> ATTN_MF_CAP: overflow). key_of(j) / idx_of(j) read chunk element j.
+// Returns survivors count (> cap: overflow). key_of(j) / idx_of(j) read chunk element j.
 template <typename KF, typename IF>
-inline int attn_mf_compact(int cnt, uint T, thread const KF& key_of, thread const IF& idx_of, threadgroup uint* ck,
+inline int attn_mf_compact(int cnt, uint T, int cap, thread const KF& key_of, thread const IF& idx_of, threadgroup uint* ck,
                            threadgroup int* ci, threadgroup uint* tmp, ushort tid, ushort sg, ushort ln) {
   int base = 0;
   for (int j0 = 0; j0 < cnt; j0 += 1024) {
@@ -541,9 +564,9 @@ inline int attn_mf_compact(int cnt, uint T, thread const KF& key_of, thread cons
     uint f = kk > T ? 1u : 0u;
     uint tot;
     uint ex = attn_scan_excl(f, tmp, sg, ln, 32, tot);
-    if (f && base + int(ex) < ATTN_MF_CAP) { ck[base + ex] = kk; ci[base + ex] = idx_of(j); }
+    if (f && base + int(ex) < cap) { ck[base + ex] = kk; ci[base + ex] = idx_of(j); }
     base += int(tot);
-    if (base > ATTN_MF_CAP) break;  // uniform
+    if (base > cap) break;  // uniform
   }
   return base;
 }
@@ -559,17 +582,17 @@ inline uint attn_mf_min(device const uint* rk, int rc, threadgroup uint* tmp, us
   threadgroup_barrier(mem_flags::mem_threadgroup);
   return T;
 }
-// Same contract as attn_topk_merge (k <= 512).
+// Same contract as attn_topk_merge (k <= 2048; okey aliases hist after the barrier in attn_select).
 kernel void attn_topk_merge_f(device const float* S [[buffer(0)]], device uint* Rk [[buffer(1)]], device int* Ri [[buffer(2)]],
                               device int* Rc [[buffer(3)]], constant AttnMergeArgs& a [[buffer(4)]],
                               uint q [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) {
   threadgroup uint hist[2048];
   threadgroup uint tmp[40];
-  threadgroup uint okey[512];
-  threadgroup int oidx[512];
-  threadgroup uint ck[ATTN_MF_CAP];
-  threadgroup int ci[ATTN_MF_CAP];
+  threadgroup uint* okey = hist;
+  threadgroup int oidx[2048];
+  threadgroup uint ck[ATTN_MF_CAP_F];
+  threadgroup int ci[ATTN_MF_CAP_F];
   threadgroup atomic_int ocnt;
   const int rc = a.first ? 0 : Rc[q];
   device const uint* rk = Rk + (size_t)q * a.k;
@@ -581,8 +604,9 @@ kernel void attn_topk_merge_f(device const float* S [[buffer(0)]], device uint* 
     const uint T = attn_mf_min(rk, rc, tmp, tid, ln);
     auto kf = [&](int j) { return attn_fkey(sq[j]); };
     auto jf = [&](int j) { return a.base + j; };
-    const int ns = attn_mf_compact(a.cnt, T, kf, jf, ck, ci, tmp, tid, sg, ln);
-    if (ns <= ATTN_MF_CAP) {
+    const int ns = attn_mf_compact(a.cnt, T, ATTN_MF_CAP_F, kf, jf, ck, ci, tmp, tid, sg, ln);
+    if (ns == 0) return;  // no chunk element strictly exceeds running minimum T; running top-k unchanged
+    if (ns <= ATTN_MF_CAP_F) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       AttnSrcMergeTG src{rk, ri, rc, ck, ci};
       attn_select(src, rc + ns, a.k, hist, tmp, okey, oidx, &ocnt, tid, sg, ln);
@@ -1026,8 +1050,9 @@ kernel void attn_idx_score_pf_list2(device half* Qi [[buffer(0)]], device const 
                                     device const int* ucount [[buffer(6)]], constant AttnIdxPfListArgs& a [[buffer(7)]],
                                     uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
-  threadgroup half Kg[64 * ATTN_ID];
-  threadgroup float2 red[64];
+  threadgroup uint4 Kg_raw[64 * ATTN_ID / 8];  // 16,384 B (16 KiB exact); red[64] (512 B) aliases Kg_raw after op.run
+  threadgroup half* Kg = (threadgroup half*)Kg_raw;
+  threadgroup float2* red = (threadgroup float2*)Kg_raw;
   const int nvirt = ucount[tg.y] * 8;
   const int v0 = a.kc0 + int(tg.x) * 64;
   if (v0 >= nvirt) return;
@@ -1066,6 +1091,7 @@ kernel void attn_idx_score_pf_list2(device half* Qi [[buffer(0)]], device const 
   float2 f;
   #pragma unroll
   for (int x = 0; x < 2; x++) { float sd = b4 ? t4[x] : t4[2 + x]; float kp = b4 ? t4[2 + x] : t4[x]; f[x] = kp + simd_shuffle_xor(sd, 16); }
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // ensure all simdgroups finish reading Kg in op.run before aliasing red
   if (sg >= 2) red[(sg & 1) * 32 + l] = f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg >= 2) return;
@@ -1149,7 +1175,7 @@ kernel void attn_topk_merge_list_f(device const float* S [[buffer(0)]], device u
     const uint T = attn_mf_min(rk, rc, tmp, tid, ln);
     auto kf = [&](int j) { return attn_fkey(sq[j]); };
     auto jf = [&](int j) { int v = a.base + j; return ul[v >> 3] * 8 + (v & 7); };
-    const int ns = attn_mf_compact(cnt, T, kf, jf, ck, ci, tmp, tid, sg, ln);
+    const int ns = attn_mf_compact(cnt, T, ATTN_MF_CAP, kf, jf, ck, ci, tmp, tid, sg, ln);
     if (ns <= ATTN_MF_CAP) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       AttnSrcMergeTG src{rk, ri, rc, ck, ci};
