@@ -3,6 +3,7 @@
 // batch_id two-phase wait_gu() ordering, on_chunk / scratch path, error accounting, multi-threaded integrity,
 // and parallel multi-chunk single-request worker wake-up.
 #include "store/io_pool.hpp"
+#include "store/prefetch_policy.hpp"
 
 #include <unistd.h>
 
@@ -1035,6 +1036,193 @@ bool test_multi_chunk_single_request_wakeup(const TempFile& tf) {
   return ok;
 }
 
+// Reproduces 2 active 4-chunk prefetch requests occupying 8 workers: queued_prefetch_requests() drops to 0
+// once all chunks are handed out, while inflight_prefetch_requests() stays 2 so prefetch_admit_limit(2, 2, 2) == 0.
+// Also verifies promote and cancel edge cases (queued, partially in-flight, active all-chunks-dispatched, duplicate calls).
+bool test_inflight_prefetch_tracking(const TempFile& tf) {
+  bool ok = true;
+  constexpr int kWorkers = 8;
+  constexpr int kChunksPerReq = 4;
+  constexpr uint32_t kChunkLen = 256;
+  IoPool pool(kWorkers);
+
+  // 1. 2 active 4-chunk prefetch requests occupying all 8 workers
+  {
+    std::vector<char> buf0((size_t)kChunksPerReq * kChunkLen, 0);
+    std::vector<char> buf1((size_t)kChunksPerReq * kChunkLen, 0);
+    Latch arrived(kWorkers);
+    Gate release_gate;
+    Latch done_latch(2);
+
+    auto make_pf = [&](std::vector<char>& buf, uint64_t base_off) {
+      auto r = std::make_shared<IoRequest>();
+      r->priority = 1;
+      for (int i = 0; i < kChunksPerReq; i++) {
+        r->chunks.push_back({tf.fd, base_off + (uint64_t)i * kChunkLen, kChunkLen,
+                             buf.data() + (size_t)i * kChunkLen, (uint32_t)(i < 2 ? 0 : 1)});
+      }
+      r->on_chunk = [&](IoRequest&, size_t, const char*, long long) {
+        arrived.count_down();
+        release_gate.wait_released_for_ms(5000);
+      };
+      r->on_done = [&](IoRequest&) { done_latch.count_down(); };
+      return r;
+    };
+
+    auto pf0 = make_pf(buf0, 0);
+    auto pf1 = make_pf(buf1, 4096);
+    std::vector<IoRequestPtr> batch = {pf0, pf1};
+    pool.submit(batch);
+
+    ok &= arrived.wait_for_ms(5000);
+    // All 8 chunks are actively running on the 8 workers -> q_[1] is empty, but 2 prefetches are in-flight!
+    ok &= pool.queued_prefetch_requests() == 0;
+    ok &= pool.inflight_prefetch_requests() == 2;
+    ok &= prefetch_admit_limit(2, (int)pool.inflight_prefetch_requests(), 2) == 0;
+
+    release_gate.release();
+    ok &= done_latch.wait_for_ms(5000);
+    ok &= pool.queued_prefetch_requests() == 0;
+    ok &= pool.inflight_prefetch_requests() == 0;
+    ok &= memcmp(buf0.data(), tf.data.data(), buf0.size()) == 0;
+    ok &= memcmp(buf1.data(), tf.data.data() + 4096, buf1.size()) == 0;
+  }
+
+  // 2. Promote & cancel on active (all-chunks-dispatched) prefetch requests: exact decrement, no underflow
+  {
+    std::vector<char> buf0((size_t)kChunksPerReq * kChunkLen, 0);
+    std::vector<char> buf1((size_t)kChunksPerReq * kChunkLen, 0);
+    Latch arrived(kWorkers);
+    Gate release_gate;
+    Latch done_latch(2);
+
+    auto make_pf = [&](std::vector<char>& buf, uint64_t base_off) {
+      auto r = std::make_shared<IoRequest>();
+      r->priority = 1;
+      for (int i = 0; i < kChunksPerReq; i++) {
+        r->chunks.push_back({tf.fd, base_off + (uint64_t)i * kChunkLen, kChunkLen,
+                             buf.data() + (size_t)i * kChunkLen, 0});
+      }
+      r->on_chunk = [&](IoRequest&, size_t, const char*, long long) {
+        arrived.count_down();
+        release_gate.wait_released_for_ms(5000);
+      };
+      r->on_done = [&](IoRequest&) { done_latch.count_down(); };
+      return r;
+    };
+
+    auto pf0 = make_pf(buf0, 0);
+    auto pf1 = make_pf(buf1, 4096);
+    std::vector<IoRequestPtr> batch = {pf0, pf1};
+    pool.submit(batch);
+
+    ok &= arrived.wait_for_ms(5000);
+    ok &= pool.queued_prefetch_requests() == 0;
+    ok &= pool.inflight_prefetch_requests() == 2;
+
+    // Promote active pf0 (no longer in q_[1]) -> decrements inflight_pf_ once; repeat promote is a no-op.
+    pool.promote(pf0.get());
+    ok &= pf0->priority == 0;
+    ok &= pool.inflight_prefetch_requests() == 1;
+    pool.promote(pf0.get());
+    ok &= pool.inflight_prefetch_requests() == 1;
+
+    // Cancel active pf1 while its chunks are still running -> stays 1 until workers finish, then 0 (no underflow).
+    pool.cancel(pf1.get());
+    ok &= pf1->cancelled.load();
+    ok &= pool.inflight_prefetch_requests() == 1;
+    pool.cancel(pf1.get());  // duplicate cancel must not underflow
+    ok &= pool.inflight_prefetch_requests() == 1;
+
+    // Promoting a cancelled prefetch must be a no-op.
+    pool.promote(pf1.get());
+    ok &= pool.inflight_prefetch_requests() == 1;
+
+    release_gate.release();
+    ok &= done_latch.wait_for_ms(5000);
+    ok &= pool.inflight_prefetch_requests() == 0;
+    // Post-completion promote/cancel must never underflow.
+    pool.promote(pf0.get());
+    pool.cancel(pf1.get());
+    ok &= pool.inflight_prefetch_requests() == 0;
+  }
+
+  // 3. Queued cancel + partially in-flight cancel + queued promote on 1-worker pool
+  {
+    IoPool pool1(1);
+    Gate gate;
+    Latch done_latch(3);
+    std::vector<char> b_buf(256), p1_buf(512), p2_buf(512), p3_buf(256);
+
+    auto blocker = std::make_shared<IoRequest>();
+    blocker->priority = 0;
+    blocker->chunks.push_back({tf.fd, 0, 256, b_buf.data(), 0});
+    blocker->on_chunk = [&](IoRequest&, size_t, const char*, long long) { gate.arrive_and_wait(); };
+    blocker->on_done = [&](IoRequest&) { done_latch.count_down(); };
+    pool1.submit(blocker);
+    gate.wait_arrived();
+
+    auto pf_cancel = std::make_shared<IoRequest>();
+    pf_cancel->priority = 1;
+    pf_cancel->chunks.push_back({tf.fd, 256, 256, p1_buf.data(), 0});
+    pf_cancel->chunks.push_back({tf.fd, 512, 256, p1_buf.data() + 256, 1});
+    std::atomic<int> cancel_done{0};
+    pf_cancel->on_done = [&](IoRequest&) { cancel_done++; };
+
+    auto pf_promo = std::make_shared<IoRequest>();
+    pf_promo->priority = 1;
+    pf_promo->chunks.push_back({tf.fd, 768, 256, p2_buf.data(), 0});
+    pf_promo->on_done = [&](IoRequest&) { done_latch.count_down(); };
+
+    auto pf_partial = std::make_shared<IoRequest>();
+    pf_partial->priority = 1;
+    pf_partial->chunks.push_back({tf.fd, 1024, 128, p3_buf.data(), 0});
+    pf_partial->chunks.push_back({tf.fd, 1152, 128, p3_buf.data() + 128, 1});
+    Gate partial_gate;
+    pf_partial->on_chunk = [&](IoRequest&, size_t idx, const char*, long long) {
+      if (idx == 0) partial_gate.arrive_and_wait();
+    };
+    pf_partial->on_done = [&](IoRequest&) { done_latch.count_down(); };
+
+    std::vector<IoRequestPtr> batch = {pf_cancel, pf_promo, pf_partial};
+    pool1.submit(batch);
+    ok &= pool1.queued_prefetch_requests() == 3;
+    ok &= pool1.inflight_prefetch_requests() == 3;
+
+    // Cancel queued pf_cancel -> immediately drops both queued and inflight counts.
+    pool1.cancel(pf_cancel.get());
+    ok &= cancel_done.load() == 1;
+    ok &= pool1.queued_prefetch_requests() == 2;
+    ok &= pool1.inflight_prefetch_requests() == 2;
+
+    // Promote queued pf_promo via promote_and_submit -> drops both queued and inflight counts.
+    std::vector<IoRequestPtr> to_pro = {pf_promo, pf_promo};
+    std::vector<IoRequestPtr> to_sub;
+    pool1.promote_and_submit(to_pro, to_sub);
+    ok &= pool1.queued_prefetch_requests() == 1;
+    ok &= pool1.inflight_prefetch_requests() == 1;
+
+    // Release blocker so pf_promo finishes and pf_partial starts chunk 0.
+    gate.release();
+    partial_gate.wait_arrived();
+    ok &= pool1.queued_prefetch_requests() == 1;    // chunk 1 still queued
+    ok &= pool1.inflight_prefetch_requests() == 1;
+
+    // Cancel partially in-flight pf_partial -> queued drops to 0, inflight stays 1 until chunk 0 finishes.
+    pool1.cancel(pf_partial.get());
+    ok &= pool1.queued_prefetch_requests() == 0;
+    ok &= pool1.inflight_prefetch_requests() == 1;
+
+    partial_gate.release();
+    ok &= done_latch.wait_for_ms(5000);
+    ok &= pool1.queued_prefetch_requests() == 0;
+    ok &= pool1.inflight_prefetch_requests() == 0;
+  }
+
+  printf("inflight_prefetch_tracking: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1053,6 +1241,7 @@ int main() {
   ok &= test_legacy_global_scan(tf, true);
   ok &= test_multithreaded_batch_scoped_integrity(tf);
   ok &= test_multi_chunk_single_request_wakeup(tf);
+  ok &= test_inflight_prefetch_tracking(tf);
   printf(ok ? "test_store_io_pool: ALL OK\n" : "test_store_io_pool: FAILED\n");
   return ok ? 0 : 1;
 }

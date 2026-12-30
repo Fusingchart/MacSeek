@@ -58,10 +58,12 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_GPU_BUDGET_GB` | `60.0` | `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by auto arena sizing. |
-| `MACSEEK_ARENA_CAP_GB` | `45.5` | `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation. |
-| `MACSEEK_HEADROOM_GB` | `3.0` | `src/model/ds41.mm` | Host/OS memory headroom in GiB reserved by `recommend_arena_bytes`. |
-| `MACSEEK_PLANNED_GB` | `2.0` | `src/model/ds41.mm` | Planned transient/scratch memory allowance in GiB for arena sizing. |
+| `MACSEEK_AUTO_ARENA` | `1` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Size expert arena dynamically from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy 45.5 GiB cap / 60.0 GiB GPU budget). |
+| `MACSEEK_GPU_BUDGET_GB` | `0.0` (auto; `60.0` when `MACSEEK_AUTO_ARENA=0`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by auto arena sizing. |
+| `MACSEEK_ARENA_CAP_GB` | `0.0` (auto; `45.5` when `MACSEEK_AUTO_ARENA=0`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation. |
+| `MACSEEK_HEADROOM_GB` | `3.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Host/OS memory headroom in GiB reserved by `recommend_arena_bytes`. |
+| `MACSEEK_PLANNED_GB` | `2.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Planned transient/scratch memory allowance in GiB for arena sizing. |
+| `MACSEEK_ARENA_REMAINDER` | `1` | `src/store/experts.mm`, `src/store/experts.hpp` | Distribute `arena_bytes % per_layer_bytes` remainder slots across size classes when routing stats are absent (`0` = legacy floor division). |
 | `MACSEEK_ARENA_PREFAULT` | `1` | `src/store/experts.mm` | Prefault anonymous expert arena pages at allocation time. |
 | `MACSEEK_ARENA_MLOCK` | `0` | `src/store/experts.mm` | Wire (`mlock`) the expert arena pages (`1` = on). |
 | `MACSEEK_CLASS_SLACK_PCT` | `9.0` | `src/store/experts.mm` | Per-size-class slot allocation slack percentage. |
@@ -79,7 +81,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
-| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Enable slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults). |
+| `MACSEEK_PF_SLOT_AUTO` | `1` | `src/store/prefetch_policy.hpp` | Enable slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults). |
+| `MACSEEK_PF_COUNT_INFLIGHT` | `1` | `src/store/prefetch_policy.hpp`, `src/store/experts.mm` | Count both queued and active worker-executing prefetch requests against `qdepth_cap` (`0` = queued-only legacy count). |
 | `MACSEEK_PF_LARGE_SLOT_MB` | `12.0` | `src/store/prefetch_policy.hpp` | Expert slot size threshold in MiB above which `MACSEEK_PF_SLOT_AUTO=1` enables large-slot prefetch caps. |
 | `MACSEEK_EMBD_RESIDENT` | `0` | `src/store/weights.cpp` | Keep `token_embd.weight` resident on GPU (`0` = `pread` on demand). |
 | `MACSEEK_WEIGHTS_THREADS` | `8` | `src/store/weights.cpp` | Parallel `pread` threads for loading resident dense weights. |

@@ -102,4 +102,9 @@ struct ArenaBudgetResult {
 // Pure C++ startup arena sizing from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set.
 ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req);
 
+// Populate an ArenaBudgetRequest from MACSEEK_* environment variables (MACSEEK_AUTO_ARENA defaults to 1;
+// set MACSEEK_AUTO_ARENA=0 to roll back to legacy 45.5 GiB cap / 60.0 GiB GPU budget).
+ArenaBudgetRequest arena_budget_request_from_env(const MemStatus& mem, uint64_t recommended_working_set,
+                                                 uint64_t model_working_set, double cli_arena_gb = 0.0);
+
 }  // namespace ms

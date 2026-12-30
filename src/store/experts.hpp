@@ -116,6 +116,57 @@ struct ExpertLayout {
   }
 };
 
+// Equal-split arena partitioning across size classes when routing stats are absent.
+// When allocate_remainder is true, distributes (arena_bytes % per_layer_bytes) across classes with
+// remaining capacity (< n_experts * layers.size()) without exceeding arena_bytes or per-class caps.
+inline void partition_arena_equal_split(std::vector<ExpertClassInfo>& classes, int n_experts,
+                                        uint64_t arena_bytes, bool allocate_remainder = true) {
+  if (classes.empty() || n_experts <= 0) {
+    for (auto& c : classes) c.n_slots = 0;
+    return;
+  }
+  uint64_t per_layer_bytes = 0;
+  for (const auto& c : classes) per_layer_bytes += c.slot_bytes * (uint64_t)c.layers.size();
+  if (per_layer_bytes == 0) {
+    for (auto& c : classes) c.n_slots = 0;
+    return;
+  }
+  const uint64_t spl = arena_bytes / per_layer_bytes;
+  uint64_t used_bytes = 0;
+  for (auto& c : classes) {
+    const uint64_t cap = (uint64_t)n_experts * (uint64_t)c.layers.size();
+    const uint64_t n = std::min<uint64_t>(spl * (uint64_t)c.layers.size(), cap);
+    c.n_slots = (int)n;
+    used_bytes += n * c.slot_bytes;
+  }
+  if (!allocate_remainder || used_bytes >= arena_bytes) return;
+  uint64_t rem = arena_bytes - used_bytes;
+  while (rem > 0) {
+    int best = -1;
+    int eligible = 0;
+    for (int i = 0; i < (int)classes.size(); i++) {
+      const auto& c = classes[i];
+      const uint64_t cap = (uint64_t)n_experts * (uint64_t)c.layers.size();
+      if (c.layers.empty() || c.slot_bytes == 0 || c.slot_bytes > rem || (uint64_t)c.n_slots >= cap) continue;
+      eligible++;
+      if (best < 0) {
+        best = i;
+      } else {
+        const auto& b = classes[best];
+        const uint64_t lhs = (uint64_t)c.n_slots * (uint64_t)b.layers.size();
+        const uint64_t rhs = (uint64_t)b.n_slots * (uint64_t)c.layers.size();
+        if (lhs < rhs || (lhs == rhs && c.layers.size() > b.layers.size())) best = i;
+      }
+    }
+    if (best < 0) break;
+    auto& c = classes[best];
+    const uint64_t cap = (uint64_t)n_experts * (uint64_t)c.layers.size();
+    const uint64_t add = (eligible == 1) ? std::min<uint64_t>(rem / c.slot_bytes, cap - (uint64_t)c.n_slots) : 1ull;
+    c.n_slots += (int)add;
+    rem -= add * c.slot_bytes;
+  }
+}
+
 enum class PolicyKind { LRU, LFU, Static };
 const char* policy_name(PolicyKind k);
 
@@ -161,6 +212,7 @@ struct ExpertCacheOptions {
   double class_slack_pct = 0.0;     // coalesce size classes within this % of slot bytes (0 = exact per-type classes;
                                     // from_env default 9.0 collapses 1214's 8 fragmented classes into 3 balanced pools)
   bool pf_cold = false;             // prefetches enter at the eviction end (from_env default true: MACSEEK_PF_COLD)
+  bool arena_remainder = true;      // distribute arena_bytes % per_layer_bytes across size classes (MACSEEK_ARENA_REMAINDER)
   std::shared_ptr<EvictionPolicy> custom_policy;   // overrides `policy` (Static pinning still uses stats_path)
   static ExpertCacheOptions from_env();   // MACSEEK_ARENA_GB, MACSEEK_IO_THREADS, MACSEEK_READ_CHUNK_KB,
                                           // MACSEEK_IO_ALIGN, MACSEEK_POLICY=lfu|lru|static, MACSEEK_ROUTING_STATS,

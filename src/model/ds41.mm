@@ -638,39 +638,20 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
-  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
-  const uint64_t planned = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));  // lazy prefill scratch + transients
-  const uint64_t headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
-  const uint64_t gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));
-  const uint64_t explicit_cap = gb_to_bytes(env_f("MACSEEK_ARENA_CAP_GB", auto_arena ? 0.0 : 45.5));
-  const uint64_t explicit_gpu_budget = gb_to_bytes(env_f("MACSEEK_GPU_BUDGET_GB", auto_arena ? 0.0 : 60.0));
-  const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
-  const uint64_t explicit_arena = o.arena_gb > 0.0 ? gb_to_bytes(o.arena_gb) : gb_to_bytes(env_arena_gb);
   const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
   const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
 
-  ArenaBudgetRequest breq;
-  breq.recommended_working_set = rec_ws;
-  breq.planned_other = planned;
-  breq.headroom = headroom;
-  breq.gpu_margin = gpu_margin;
-  breq.explicit_cap = explicit_cap;
-  breq.explicit_gpu_budget = explicit_gpu_budget;
-  breq.explicit_arena = explicit_arena;
-  breq.model_working_set = model_ws;
-  breq.auto_arena = auto_arena;
-
   // memory freed by a process that just exited takes a moment to show up: settle only if host RAM is the bottleneck
   MemStatus ms0 = mem_status();
-  breq.mem = ms0;
+  ArenaBudgetRequest breq = arena_budget_request_from_env(ms0, rec_ws, model_ws, o.arena_gb);
   ArenaBudgetResult budget = compute_arena_budget(breq);
   if (budget.host_clamped) {
     SettleConfig sc;
-    sc.planned = planned;
-    sc.headroom = headroom;
-    uint64_t settle_cap = auto_arena ? explicit_cap : (explicit_cap > 0 ? explicit_cap : kLegacyArenaCapBytes);
-    if (auto_arena && model_ws > 0) {
+    sc.planned = breq.planned_other;
+    sc.headroom = breq.headroom;
+    uint64_t settle_cap =
+        breq.auto_arena ? breq.explicit_cap : (breq.explicit_cap > 0 ? breq.explicit_cap : kLegacyArenaCapBytes);
+    if (breq.auto_arena && model_ws > 0) {
       settle_cap = settle_cap > 0 ? std::min(settle_cap, model_ws) : model_ws;
     }
     if (settle_cap == 0) {
@@ -687,7 +668,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
+            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
             model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;

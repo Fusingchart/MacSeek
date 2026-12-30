@@ -41,6 +41,8 @@ struct IoRequest {
   std::atomic<bool> cancelled{false};
   size_t next = 0;          // next chunk to hand out (pool mutex)
   bool queued = false;      // still in a pool queue (pool mutex)
+  bool pf_tracked = false;  // currently counted in IoPool::inflight_pf_ (pool mutex)
+  bool was_prefetch = false; // submitted as priority==1 (immutable after submit)
   uint64_t batch_id = 0;    // submission/promotion batch (pool mutex)
 };
 using IoRequestPtr = std::shared_ptr<IoRequest>;
@@ -59,6 +61,7 @@ class IoPool {
                           uint64_t batch_id = 0);
   void cancel(IoRequest* r);         // cancel unstarted chunks of a low-priority prefetch request
   size_t queued_prefetch_requests() const;
+  size_t inflight_prefetch_requests() const;
   int threads() const { return (int)workers_.size(); }
   uint64_t reads() const { return reads_.load(); }
   uint64_t bytes() const { return bytes_.load(); }
@@ -68,6 +71,7 @@ class IoPool {
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::deque<IoRequestPtr> q_[2];
+  size_t inflight_pf_ = 0;  // queued + active worker prefetch requests (pool mutex)
   bool stop_ = false;
   int idle_ = 0;
   std::atomic<uint64_t> next_batch_{0};

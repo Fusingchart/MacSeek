@@ -1,11 +1,13 @@
 // CPU guardrail tests for memguard arena sizing across 64, 96, 128, and 192 GiB profiles
 // and 0.00 MB swap-growth invariants.
+#include "store/experts.hpp"
 #include "store/memguard.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 static int g_fails = 0;
 #define CHECK(cond, ...)                                                                        \
@@ -157,10 +159,107 @@ static void test_live_mem_status() {
   printf("test_memguard_arena: live host: %s\n", s.c_str());
 }
 
+static void test_arena_remainder_partitioning() {
+  // 40-layer, 384-expert MXFP4-T4 single-class layout: 18 MiB/slot, per_layer_bytes = 720 MiB.
+  constexpr int kLayers = 40;
+  constexpr int kExperts = 384;
+  constexpr uint64_t kSlotBytes = MiB(18);
+  constexpr uint64_t kPerLayerBytes = kSlotBytes * kLayers;  // 720 MiB
+  constexpr int kMaxSlots = kLayers * kExperts;              // 15,360 slots
+
+  auto make_mxfp4_classes = []() {
+    ms::ExpertClassInfo ci;
+    ci.slot_bytes = kSlotBytes;
+    ci.region[0] = ci.region[1] = ci.region[2] = MiB(6);
+    ci.n_slots = 0;
+    for (int l = 0; l < kLayers; l++) ci.layers.push_back(l);
+    return std::vector<ms::ExpertClassInfo>{ci};
+  };
+
+  struct Case {
+    const char* name;
+    uint64_t arena_bytes;
+    int expected_floor_slots;
+    int expected_extra_slots;
+  };
+  const Case cases[] = {
+      {"64 GB stock (36 GiB)", GiB(36.0), 51 * 40, 8},     // 36,864 MiB -> 51*720 + 144 MiB (+8 slots = 144 MiB)
+      {"64 GB tuned (45.5 GiB)", GiB(45.5), 64 * 40, 28},  // 46,592 MiB -> 64*720 + 512 MiB (+28 slots = 504 MiB)
+      {"96 GB stock (60 GiB)", GiB(60.0), 85 * 40, 13},    // 61,440 MiB -> 85*720 + 240 MiB (+13 slots = 234 MiB)
+      {"128 GB stock (84 GiB)", GiB(84.0), 119 * 40, 18},  // 86,016 MiB -> 119*720 + 336 MiB (+18 slots = 324 MiB)
+      {"192 GB stock (132 GiB)", GiB(132.0), 187 * 40, 29}, // 135,168 MiB -> 187*720 + 528 MiB (+29 slots = 522 MiB)
+      {"divisor boundary (65*720 MiB - 1 B)", 65ull * kPerLayerBytes - 1ull, 64 * 40, 39},  // +39 slots = 702 MiB
+  };
+
+  for (const auto& c : cases) {
+    // 1) Remainder enabled (default MACSEEK_ARENA_REMAINDER=1)
+    auto cls_rem = make_mxfp4_classes();
+    ms::partition_arena_equal_split(cls_rem, kExperts, c.arena_bytes, true);
+    const int want_total = c.expected_floor_slots + c.expected_extra_slots;
+    CHECK(cls_rem[0].n_slots == want_total, "%s: got %d slots, expected %d (+%d remainder)",
+          c.name, cls_rem[0].n_slots, want_total, c.expected_extra_slots);
+    const uint64_t used = (uint64_t)cls_rem[0].n_slots * kSlotBytes;
+    CHECK(used <= c.arena_bytes, "%s: used %llu > arena %llu", c.name, (unsigned long long)used,
+          (unsigned long long)c.arena_bytes);
+    CHECK(c.arena_bytes - used < kSlotBytes, "%s: leftover %llu >= 1 slot", c.name,
+          (unsigned long long)(c.arena_bytes - used));
+    CHECK(cls_rem[0].n_slots <= kMaxSlots, "%s: n_slots %d > max %d", c.name, cls_rem[0].n_slots, kMaxSlots);
+
+    // 2) Rollback (MACSEEK_ARENA_REMAINDER=0)
+    auto cls_floor = make_mxfp4_classes();
+    ms::partition_arena_equal_split(cls_floor, kExperts, c.arena_bytes, false);
+    CHECK(cls_floor[0].n_slots == c.expected_floor_slots, "%s rollback: got %d slots, expected %d",
+          c.name, cls_floor[0].n_slots, c.expected_floor_slots);
+  }
+
+  // Never exceed NE * layers even when arena_bytes > 100% model working set.
+  {
+    auto cls = make_mxfp4_classes();
+    const uint64_t huge_arena = (uint64_t)kMaxSlots * kSlotBytes + GiB(10.0);
+    ms::partition_arena_equal_split(cls, kExperts, huge_arena, true);
+    CHECK(cls[0].n_slots == kMaxSlots, "full-residency cap: got %d, expected %d", cls[0].n_slots, kMaxSlots);
+  }
+
+  // Multi-class equal split (3 classes like UD-IQ1_S: 20/14/6 layers): distributes remainder cleanly
+  // without exceeding arena_bytes or per-class NE * layers caps.
+  {
+    std::vector<ms::ExpertClassInfo> cls(3);
+    cls[0].slot_bytes = 7274496ull;  // ~6.94 MiB
+    cls[1].slot_bytes = 8044544ull;  // ~7.67 MiB
+    cls[2].slot_bytes = 9601024ull;  // ~9.16 MiB
+    for (int l = 0; l < 20; l++) cls[0].layers.push_back(l);
+    for (int l = 20; l < 34; l++) cls[1].layers.push_back(l);
+    for (int l = 34; l < 40; l++) cls[2].layers.push_back(l);
+
+    auto cls_floor = cls;
+    const uint64_t arena = GiB(45.5);
+    ms::partition_arena_equal_split(cls_floor, kExperts, arena, false);
+    ms::partition_arena_equal_split(cls, kExperts, arena, true);
+
+    uint64_t used_floor = 0, used_rem = 0;
+    int slots_floor = 0, slots_rem = 0;
+    for (int i = 0; i < 3; i++) {
+      const int cap = kExperts * (int)cls[i].layers.size();
+      CHECK(cls[i].n_slots >= cls_floor[i].n_slots, "multi-class %d shrank", i);
+      CHECK(cls[i].n_slots <= cap, "multi-class %d exceeded cap %d", i, cap);
+      used_floor += (uint64_t)cls_floor[i].n_slots * cls[i].slot_bytes;
+      used_rem += (uint64_t)cls[i].n_slots * cls[i].slot_bytes;
+      slots_floor += cls_floor[i].n_slots;
+      slots_rem += cls[i].n_slots;
+    }
+    CHECK(used_rem <= arena, "multi-class used_rem %llu > arena %llu", (unsigned long long)used_rem,
+          (unsigned long long)arena);
+    CHECK(slots_rem > slots_floor, "multi-class remainder should recover slots (%d vs %d)", slots_rem, slots_floor);
+    CHECK(arena - used_rem < cls[0].slot_bytes, "multi-class leftover %llu >= smallest slot %llu",
+          (unsigned long long)(arena - used_rem), (unsigned long long)cls[0].slot_bytes);
+  }
+}
+
 int main() {
   test_memory_profiles();
   test_swap_grew_invariants();
   test_live_mem_status();
+  test_arena_remainder_partitioning();
   printf("test_memguard_arena: %s\n", g_fails ? "FAILED" : "all checks OK");
   return g_fails ? 1 : 0;
 }
