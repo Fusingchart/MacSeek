@@ -20,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -520,11 +521,27 @@ class SseWriter {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
         cors_hdrs + "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    if (!send_str(fd_, h, timeout_ms_)) {
+    try {
+      writer_thr_ = std::thread([this] { writer_loop(); });
+    } catch (const std::system_error& e) {
+      fprintf(stderr, "macseek: failed to start SSE writer thread: %s\n", e.what());
       failed_.store(true, std::memory_order_release);
       return false;
     }
-    writer_thr_ = std::thread([this] { writer_loop(); });
+    if (!send_str(fd_, h, timeout_ms_)) {
+      failed_.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        abort_ = true;
+      }
+      cv_.notify_one();
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      started_ = true;
+    }
+    cv_.notify_one();
     return true;
   }
 
@@ -593,6 +610,11 @@ class SseWriter {
   }
 
   void writer_loop() {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return abort_ || started_; });
+      if (abort_) return;
+    }
     const auto ka_interval = std::chrono::milliseconds(keepalive_ms_);
     auto last_send = std::chrono::steady_clock::now();
     while (true) {
@@ -654,6 +676,7 @@ class SseWriter {
   std::condition_variable cv_;
   std::deque<std::string> q_;
   size_t queued_bytes_ = 0;
+  bool started_ = false;
   bool eof_ = false;
   bool abort_ = false;
   std::atomic<bool> failed_{false};
@@ -933,7 +956,13 @@ void Server::worker_loop() {
       fd = pending_fds_.front();
       pending_fds_.pop_front();
     }
-    serve_conn(fd);
+    try {
+      serve_conn(fd);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "macseek: unhandled exception in worker thread: %s\n", e.what());
+    } catch (...) {
+      fprintf(stderr, "macseek: unhandled unknown exception in worker thread\n");
+    }
     close_client_fd(fd);
   }
 }
@@ -987,9 +1016,16 @@ void Server::accept_loop() {
         pool_cv_.notify_one();
       } else {
         if (!stopping_.load(std::memory_order_relaxed)) {
-          int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
-          send_response(fd, 503, error_json("server busy: max connections reached", "server_error"),
-                        false, "", reject_to);
+          const std::string body = error_json("server busy: max connections reached", "server_error");
+          std::string resp = "HTTP/1.1 503 Service Unavailable\r\n"
+                             "Content-Type: application/json\r\n"
+                             "Content-Length: " +
+                             std::to_string(body.size()) +
+                             "\r\n"
+                             "Connection: close\r\n\r\n" +
+                             body;
+          ssize_t ignored = ::send(fd, resp.data(), resp.size(), send_flags(true));
+          (void)ignored;
         }
         ::close(fd);
       }
@@ -1526,32 +1562,38 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     if (!sse.event(chunk_json(d, Value()))) return sse.end();
   }
 
-  Finish fin;
+  bool skipped = false;
+  Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    fin = be_.generate(ids, gp, [&](int32_t tok) {
-      if (stopping_.load(std::memory_order_relaxed)) return false;
-      if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
-      n_gen++;
-      if (thinking && phase == 0 && tok == think_end_id) {
-        // close the reasoning part: everything before </think> is reasoning
-        ts.text += ts.dec.flush();
-        if (stream) pump(true);      // release the rest of the reasoning
-        ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-        ts.emitted = content_start = ts.text.size();
-        phase = 1;
-        return !stream || sse.ok();
-      }
-      bool go = ts.push(tok);
-      if (stream) pump(false);
-      if (stream && !sse.ok()) return false;
-      return go;
-    });
-    stats = be_.last_stats();
-    if (fin == Finish::Error) gen_err = be_.last_error();
+    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+      skipped = true;
+    } else {
+      fin = be_.generate(ids, gp, [&](int32_t tok) {
+        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
+        n_gen++;
+        if (thinking && phase == 0 && tok == think_end_id) {
+          // close the reasoning part: everything before </think> is reasoning
+          ts.text += ts.dec.flush();
+          if (stream) pump(true);      // release the rest of the reasoning
+          ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
+          ts.emitted = content_start = ts.text.size();
+          phase = 1;
+          return !stream || sse.ok();
+        }
+        bool go = ts.push(tok);
+        if (stream) pump(false);
+        if (stream && !sse.ok()) return false;
+        return go;
+      });
+      stats = be_.last_stats();
+      if (fin == Finish::Error) gen_err = be_.last_error();
+    }
   }
+  if (skipped) return stream ? sse.end() : false;
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
@@ -1746,25 +1788,31 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
     }
   };
   if (stream && !sse.begin(keep_alive, cors_hdrs)) return false;
-  Finish fin;
+  bool skipped = false;
+  Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    fin = be_.generate(ids, gp, [&](int32_t tok) {
-      if (stopping_.load(std::memory_order_relaxed)) return false;
-      if (tok_.is_eog(tok)) return true;
-      n_gen++;
-      bool go = ts.push(tok);
-      if (stream) {
-        pump(false);
-        if (!sse.ok()) return false;
-      }
-      return go;
-    });
-    stats = be_.last_stats();
-    if (fin == Finish::Error) gen_err = be_.last_error();
+    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+      skipped = true;
+    } else {
+      fin = be_.generate(ids, gp, [&](int32_t tok) {
+        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (tok_.is_eog(tok)) return true;
+        n_gen++;
+        bool go = ts.push(tok);
+        if (stream) {
+          pump(false);
+          if (!sse.ok()) return false;
+        }
+        return go;
+      });
+      stats = be_.last_stats();
+      if (fin == Finish::Error) gen_err = be_.last_error();
+    }
   }
+  if (skipped) return stream ? sse.end() : false;
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
