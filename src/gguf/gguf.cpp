@@ -352,6 +352,9 @@ std::vector<std::string> Gguf::expand_splits(const std::string& path) {
   std::smatch m;
   if (!std::regex_match(path, m, re)) return {path};
   int n = std::stoi(m[3].str());
+  if (n <= 0 || n > 1024) {
+    throw std::runtime_error("gguf: invalid split count " + std::to_string(n) + " in " + path);
+  }
   std::vector<std::string> out;
   char tail[64];
   for (int i = 1; i <= n; i++) {

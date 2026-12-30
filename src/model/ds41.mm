@@ -263,6 +263,19 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) +
                   " (supported: F32, BF16)");
     }
+    if (t->n_dims != 2 || t->ne[0] != 5120 || t->ne[1] != 384) {
+      return fail("invalid router tensor shape for '" + t->name + "': expected [5120, 384], got " +
+                  std::to_string(t->n_dims) + "D [" + std::to_string(t->ne[0]) + ", " +
+                  std::to_string(t->ne[1]) + "]");
+    }
+    return true;
+  };
+  auto check_bias = [&](const TensorInfo* t) -> bool {
+    if (!check_f32(t)) return false;
+    if (t->nelements() < 384) {
+      return fail("invalid router bias shape for '" + t->name + "': got " + std::to_string(t->nelements()) +
+                  " elements (expected >= 384)");
+    }
     return true;
   };
   auto check_idx_k = [&](const TensorInfo* t) -> bool {
@@ -305,8 +318,8 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
   };
   static constexpr const char* kReqF32[] = {
       "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-      "attn_sinks.weight",     "exp_probs_b.bias",     "hc_attn_fn.weight",    "hc_attn_scale.weight",
-      "hc_attn_base.weight",   "hc_ffn_fn.weight",     "hc_ffn_scale.weight",  "hc_ffn_base.weight",
+      "attn_sinks.weight",     "hc_attn_fn.weight",    "hc_attn_scale.weight", "hc_attn_base.weight",
+      "hc_ffn_fn.weight",      "hc_ffn_scale.weight",  "hc_ffn_base.weight",
   };
 
   const Config cfg;
@@ -318,7 +331,8 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       if (!check_role(ln(l, s), true, check_f32)) return false;
     }
     if (!check_role(ln(l, "ffn_gate_inp.weight"), true, check_router)) return false;
-    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
+    if (!check_role(ln(l, "exp_probs_b.bias"), true, check_bias)) return false;
+    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_bias)) return false;
 
     const bool kvsrc = cfg.is_kv_source(l);
     const bool idxsrc = cfg.is_index_source(l);
@@ -518,8 +532,14 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     std::vector<const void*> layer_srcs((size_t)cfg_.n_layers, nullptr);
     std::vector<uint8_t> layer_bf16((size_t)cfg_.n_layers, 0);
     for (int l = 0; l < cfg_.n_layers; l++) {
-      layer_srcs[l] = P.L[l].gate_inp.b.cpu();
-      layer_bf16[l] = P.L[l].gate_inp.t == QType::BF16 ? 1 : 0;
+      const W& gi = P.L[l].gate_inp;
+      if (gi.rows != R || gi.cols != C || (gi.t != QType::F32 && gi.t != QType::BF16)) {
+        fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d] or type %s on layer %d\n",
+                gi.rows, gi.cols, q::type_name(gi.t), l);
+        abort();
+      }
+      layer_srcs[l] = gi.b.cpu();
+      layer_bf16[l] = gi.t == QType::BF16 ? 1 : 0;
     }
     router_quantize_pred_mixed(layer_srcs.data(), layer_bf16.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4,
                                parallel_router_init);
@@ -530,10 +550,11 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   }
 
   // engram hashing
+  const TensorInfo& pe = (engram_g_ ? *engram_g_ : *g_).at("per_layer_token_embd.weight");
   ehp_ = std::make_unique<EngramHashParams>();
   if (!ehp_->init(g_->get_arr_i64("deepseek41.engram.token_map"), g_->get_i64("deepseek41.engram.pad_token_id", 2),
                   g_->get_arr_i64("deepseek41.ple.layer_multipliers"), g_->get_arr_i64("deepseek41.ple.head_vocab_sizes"),
-                  g_->get_arr_i64("deepseek41.ple.head_offsets"))) {
+                  g_->get_arr_i64("deepseek41.ple.head_offsets"), (uint64_t)pe.ne[1], (uint64_t)cfg_.vocab)) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());

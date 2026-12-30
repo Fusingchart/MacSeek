@@ -27,6 +27,7 @@ namespace {
 struct TensorSpec {
   std::string name;
   GType type;
+  std::vector<uint64_t> dims = {256};
 };
 
 struct TempFile {
@@ -48,20 +49,31 @@ void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& sp
   put_u32(3);
   put_u64((uint64_t)specs.size());
   put_u64(0);  // nkv
+  uint64_t max_bytes = 2048;  // >= type_bytes(t, 256) for every GType
   for (const auto& s : specs) {
     put_u64((uint64_t)s.name.size());
     put_raw(s.name.data(), s.name.size());
-    put_u32(1);     // n_dims
-    put_u64(256);   // ne[0]: 1 super-block / >= 1 block for every GType
+    put_u32((uint32_t)s.dims.size());
+    uint64_t nelem = 1;
+    for (uint64_t d : s.dims) {
+      put_u64(d);
+      nelem *= d;
+    }
     put_u32((uint32_t)s.type);
     put_u64(0);     // relative offset
+    const uint64_t nb = type_bytes(s.type, nelem);
+    if (nb > max_bytes) max_bytes = nb;
   }
   while (buf.size() % 32 != 0) buf.push_back(0);
-  buf.resize(buf.size() + 2048, 0);  // >= type_bytes(t, 256) for every GType
 
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   CHECK(out.good());
   out.write((const char*)buf.data(), (std::streamsize)buf.size());
+  if (max_bytes > 0) {
+    out.seekp((std::streamoff)(buf.size() + max_bytes - 1));
+    const char zero = 0;
+    out.write(&zero, 1);
+  }
   CHECK(out.good());
 }
 
@@ -75,12 +87,13 @@ void add_layer_specs(std::vector<TensorSpec>& s, const ds41::Config& cfg, int l,
   s.push_back({n("attn_output_b.weight"), lin});
 
   for (const char* f32 : {"attn_norm.weight", "ffn_norm.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-                          "attn_sinks.weight", "ffn_gate_inp.weight", "exp_probs_b.bias", "hc_attn_fn.weight",
-                          "hc_attn_scale.weight", "hc_attn_base.weight", "hc_ffn_fn.weight", "hc_ffn_scale.weight",
-                          "hc_ffn_base.weight"}) {
+                          "attn_sinks.weight", "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight",
+                          "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight"}) {
     s.push_back({n(f32), GType::F32});
   }
-  if (with_vl_bias) s.push_back({n("exp_probs_b_vl.bias"), GType::F32});
+  s.push_back({n("ffn_gate_inp.weight"), GType::F32, {5120, 384}});
+  s.push_back({n("exp_probs_b.bias"), GType::F32, {384}});
+  if (with_vl_bias) s.push_back({n("exp_probs_b_vl.bias"), GType::F32, {384}});
 
   s.push_back({n("ffn_gate_shexp.weight"), sh});
   s.push_back({n("ffn_up_shexp.weight"), sh});
@@ -144,6 +157,13 @@ std::vector<TensorSpec> make_valid_full_specs() {
 void set_type(std::vector<TensorSpec>& specs, const std::string& name, GType t) {
   for (auto& s : specs) {
     if (s.name == name) { s.type = t; return; }
+  }
+  CHECK(false && "tensor name not found in specs");
+}
+
+void set_dims(std::vector<TensorSpec>& specs, const std::string& name, std::vector<uint64_t> dims) {
+  for (auto& s : specs) {
+    if (s.name == name) { s.dims = std::move(dims); return; }
   }
   CHECK(false && "tensor name not found in specs");
 }
@@ -527,6 +547,29 @@ void test_validate_gguf_types() {
     CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_gate_inp.weight"));
     CHECK(contains(err, type_name(bad)));
+  }
+
+  // 18c. Router and bias shape checks reject wrong dimensions / short biases.
+  for (const auto& bad_dims : std::vector<std::vector<uint64_t>>{{256}, {5120, 383}, {2560, 384}, {5120, 384, 1}}) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "blk.0.ffn_gate_inp.weight", bad_dims);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.ffn_gate_inp.weight"));
+  }
+  for (uint64_t bad_len : {256ull, 383ull}) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "blk.0.exp_probs_b.bias", {bad_len});
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.exp_probs_b.bias"));
+  }
+  for (uint64_t bad_len : {256ull, 383ull}) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "blk.0.exp_probs_b_vl.bias", {bad_len});
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.exp_probs_b_vl.bias"));
   }
 
   // 19. Missing required tensors (MoE, raw F32, and source-layer projections/norms).

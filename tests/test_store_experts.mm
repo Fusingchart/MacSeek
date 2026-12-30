@@ -383,7 +383,7 @@ int main() {
       return out.good();
     };
     std::string gp = std::string(tmp ? tmp : "/tmp") + "/ms_test_bad_experts_" + std::to_string((long long)getpid()) + ".gguf";
-    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {-1, 8}, {1, -4}}) {
+    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{0, 8}, {1, 0}, {-1, 8}, {1, -4}}) {
       CHECK(make_layout_gguf(gp, nl, ne), "write bad expert layout gguf");
       ms::Gguf g(std::vector<std::string>{gp});
       bool threw = false;
