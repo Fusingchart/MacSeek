@@ -397,6 +397,35 @@ void test_router_transforms() {
 
     CHECK(ser == ref);
     CHECK(par == ref);
+
+    // BF16 -> F32 round-trip and mixed/all-BF16 router pred_w quantization must be byte-exact with F32.
+    std::vector<uint32_t> widened(kEl, 0xDEADBEEFu);
+    bf16_to_f32_layer(bf16_par.data(), widened.data(), kEl);
+    CHECK(widened == raw_u32[0]);
+
+    std::vector<const void*> bf16_ptrs(kLayers);
+    std::vector<uint8_t> all_bf16_flags(kLayers, 1);
+    std::vector<const void*> mix_ptrs(kLayers);
+    std::vector<uint8_t> mix_flags(kLayers, 0);
+    for (int l = 0; l < kLayers; l++) {
+      bf16_ptrs[l] = bf16_par.data() + (size_t)l * kEl;
+      if (l % 2 == 0) {
+        mix_ptrs[l] = bf16_ptrs[l];
+        mix_flags[l] = 1;
+      } else {
+        mix_ptrs[l] = raw_f32[l].data();
+        mix_flags[l] = 0;
+      }
+    }
+    std::vector<uint8_t> bf16_ser(total_bytes, 0x11u);
+    std::vector<uint8_t> bf16_p(total_bytes, 0x22u);
+    std::vector<uint8_t> mix_p(total_bytes, 0x33u);
+    router_quantize_pred_mixed(bf16_ptrs.data(), all_bf16_flags.data(), bf16_ser.data(), kLayers, kR, kC, pred_q4, false);
+    router_quantize_pred_mixed(bf16_ptrs.data(), all_bf16_flags.data(), bf16_p.data(), kLayers, kR, kC, pred_q4, true, 4);
+    router_quantize_pred_mixed(mix_ptrs.data(), mix_flags.data(), mix_p.data(), kLayers, kR, kC, pred_q4, true, 4);
+    CHECK(bf16_ser == ref);
+    CHECK(bf16_p == ref);
+    CHECK(mix_p == ref);
   }
 }
 
