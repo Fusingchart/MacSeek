@@ -1790,3 +1790,45 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
+
+test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = style.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `Expected CSS rule for ${selector}`);
+    return m[2];
+  };
+
+  // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
+  const tabsBtn = rule(".tabs button");
+  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
+  assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
+
+  // Requirement 2: .tkv and .tkv-bar .row wrap without white-space: nowrap
+  assert.match(rule(".tkv"), /flex-wrap:\s*wrap/);
+  assert.doesNotMatch(rule(".tkv .k"), /white-space:\s*nowrap/);
+  assert.doesNotMatch(rule(".tkv .v"), /white-space:\s*nowrap/);
+  assert.match(rule(".tkv-bar .row"), /flex-wrap:\s*wrap/);
+
+  // Requirement 3: .field and .toggle-row use rem-based tracks bounded by percentage cap
+  assert.match(rule(".field"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*5\.5rem\s*,\s*\d+%\s*\)/);
+  assert.match(rule(".toggle-row"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*6rem\s*,\s*\d+%\s*\)/);
+
+  // Requirement 4: .tools-bar and .schema-bar wrap and .tstatus does not ellipsis-clip
+  assert.match(rule(".tools-bar"), /flex-wrap:\s*wrap/);
+  const tstatus = rule(".tools-bar .tstatus");
+  assert.doesNotMatch(tstatus, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(tstatus, /white-space:\s*nowrap/);
+  assert.match(rule(".schema-bar"), /flex-wrap:\s*wrap/);
+
+  // Requirement 5: .kv wraps so left-column labels do not collapse
+  assert.match(rule(".kv"), /flex-wrap:\s*wrap/);
+
+  // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
+  assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+});
