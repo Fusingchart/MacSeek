@@ -17,9 +17,11 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -933,7 +935,13 @@ void Server::worker_loop() {
       fd = pending_fds_.front();
       pending_fds_.pop_front();
     }
-    serve_conn(fd);
+    try {
+      serve_conn(fd);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "http: uncaught exception in worker: %s\n", e.what());
+    } catch (...) {
+      fprintf(stderr, "http: uncaught unknown exception in worker\n");
+    }
     close_client_fd(fd);
   }
 }
@@ -1324,6 +1332,7 @@ struct TextStream {
     }
     if (best != std::string::npos) {
       text.resize(best);
+      emitted = std::min(emitted, text.size());
       stopped = true;
       return false;
     }
@@ -1338,8 +1347,9 @@ struct TextStream {
   // releasable prefix length: everything except a tail that could still become a stop string
   size_t safe_end(bool final) const {
     if (final || stopped) return text.size();
+    size_t from = emitted > hold ? emitted - hold : 0;
     size_t h = 0;
-    for (auto& s : stop) h = std::max(h, partial_suffix(text, emitted, s));
+    for (auto& s : stop) h = std::max(h, partial_suffix(text, from, s));
     return utf8_floor(text, text.size() - h, emitted);
   }
   // longest k < pat.size() such that text[from..] ends with pat[0..k)
@@ -1501,13 +1511,20 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     }
     if (phase == 1) {
       // hold back anything that could start the tool-call marker
+      content_start = std::min(content_start, ts.text.size());
       const size_t scan_from =
           std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
       size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
-        if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
-        ts.emitted = m;
-        phase = 2;
+        const size_t emit_end = std::min(m, end);
+        if (emit_end > ts.emitted) {
+          send_delta("content", ts.text.substr(ts.emitted, emit_end - ts.emitted));
+          ts.emitted = emit_end;
+        }
+        if (m <= end || final) {
+          ts.emitted = std::max(ts.emitted, m);
+          phase = 2;
+        }
         return;
       }
       if (!final) {  // hold back a tail that could still become the tool-call marker
@@ -1538,8 +1555,19 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
       if (thinking && phase == 0 && tok == think_end_id) {
         // close the reasoning part: everything before </think> is reasoning
         ts.text += ts.dec.flush();
-        if (stream) pump(true);      // release the rest of the reasoning
+        if (!ts.check()) {
+          if (stream) pump(true);
+          return false;
+        }
+        const size_t think_end_pos = ts.text.size();
         ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
+        if (!ts.check()) {
+          if (stream) pump(true);
+          return false;
+        }
+        if (stream && think_end_pos > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, think_end_pos - ts.emitted));
+        }
         ts.emitted = content_start = ts.text.size();
         phase = 1;
         return !stream || sse.ok();
@@ -1586,7 +1614,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         Value d = Value::object();
         d.set("tool_calls", std::move(tcs));
         sse.event(chunk_json(d, Value()));
-      } else {
+      } else if (ts.emitted < ts.text.size()) {
         send_delta("content", ts.text.substr(ts.emitted));  // malformed DSML: plain content
       }
     }
