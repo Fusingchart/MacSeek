@@ -727,12 +727,26 @@ struct QB_IQ2XXS_T {
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
     const int l0 = ((EPL * sub) & 31) >> 3;
-    float s = 0;
-    for (int g = 0; g < G; g++) {
-      const uint4 e = sgrid((h.idx >> (8 * g)) & 0xFF, h.a1, l0 + g);
-      s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
+    if constexpr (G == 2) {
+      const uint4 e0 = sgrid(h.idx & 0xFF, h.a1, l0);
+      const uint4 e1 = sgrid((h.idx >> 8) & 0xFF, h.a1, l0 + 1);
+      const float d0 = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]);
+      const float d1 = metal::dot(float4(as_type<half4>(e0.zw)), xr[1]);
+      const float d2 = metal::dot(float4(as_type<half4>(e1.xy)), xr[2]);
+      const float d3 = metal::dot(float4(as_type<half4>(e1.zw)), xr[3]);
+      {
+        #pragma clang fp reassociate(off)
+        const float s = ((d0 + d1) + d2) + d3;
+        return (s * (0.5f + float(h.a1 >> 28))) * (float(h.d) * 0.25f);
+      }
+    } else {
+      float s = 0;
+      for (int g = 0; g < G; g++) {
+        const uint4 e = sgrid((h.idx >> (8 * g)) & 0xFF, h.a1, l0 + g);
+        s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
+      }
+      return float(h.d) * (0.5f + float(h.a1 >> 28)) * 0.25f * s;
     }
-    return float(h.d) * (0.5f + float(h.a1 >> 28)) * 0.25f * s;
   }
   static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
