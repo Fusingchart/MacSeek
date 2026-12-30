@@ -415,7 +415,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
-    innerHeight: 900,
+    innerHeight: opts.innerHeight ?? 900,
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -425,7 +425,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    matchMedia: opts.matchMedia || (() => ({ matches: false, addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -456,7 +456,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, autosize, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1789,4 +1789,69 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("mobile dock caps #input autosize, condenses #budget-bar, and preserves desktop and short-viewport rules", async () => {
+  const mkMatchMedia = ({ mobile = false, short = false } = {}) => {
+    const listeners = [];
+    const mq = (q) => ({
+      get matches() {
+        if (q.includes("max-width: 860px")) return mobile;
+        if (q.includes("max-height: 450px")) return short;
+        return false;
+      },
+      addEventListener: (_ev, fn) => listeners.push(fn),
+    });
+    return {
+      matchMedia: mq,
+      setState(next) {
+        if (next.mobile !== undefined) mobile = next.mobile;
+        if (next.short !== undefined) short = next.short;
+        for (const fn of listeners) fn();
+      },
+    };
+  };
+
+  // Mobile viewport (360x640): autosize caps at min(640*0.22, 96) = 96px and budget text is condensed.
+  const mm = mkMatchMedia({ mobile: true, short: false });
+  const h = createHarness([], { innerHeight: 640, matchMedia: mm.matchMedia });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 32768, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: true, json: async () => ({ count: 2480, context_max: 32768, remaining: 26192 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  const input = h.byId.get("input");
+  input.scrollHeight = 400;
+  h.api.autosize();
+  assert.equal(input.style.height, "96px", "Mobile autosize must cap #input at 96px");
+
+  // Short-viewport fallback (max-height: 450px) caps at min(innerHeight * 0.25, 88).
+  mm.setState({ mobile: true, short: true });
+  assert.equal(input.style.height, "88px", "Short viewport autosize must cap #input at 88px");
+
+  // Desktop viewport (> 860px) caps at innerHeight * 0.4 and restores full budget text.
+  mm.setState({ mobile: false, short: false });
+  assert.equal(input.style.height, `${640 * 0.4}px`, "Desktop autosize must cap #input at 40% of innerHeight");
+  assert.ok(h.byId.get("budget-text").textContent.includes("REPLY MAX"), "Desktop budget text must show full REPLY MAX label");
+  assert.ok(h.byId.get("budget-rem").textContent.includes("REMAINING"), "Desktop budget remainder must show REMAINING");
+
+  // Switch back to mobile: budget bar condenses into single-line summary.
+  mm.setState({ mobile: true, short: false });
+  assert.ok(h.byId.get("budget-text").textContent.includes("/ 32K TOK"), `Expected condensed 32K TOK label, got: ${h.byId.get("budget-text").textContent}`);
+  assert.ok(h.byId.get("budget-rem").textContent.endsWith("REM"), `Expected condensed REM label, got: ${h.byId.get("budget-rem").textContent}`);
+
+  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
+  assert.ok(html.includes(".tile-box { width: 56px; height: 56px; }"), "Mobile .tile-box must shrink to 56px squares");
+  assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
+  assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
 });
