@@ -36,6 +36,7 @@ class SpecDrafter {
     bool use_indent = true;  // enable Tier 8 structural line-indentation carry-over
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
     int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
+    int warmup_steps = -1;   // -1 = MACSEEK_SPEC_WARMUP_STEPS env (default 4), 0 = legacy immediate EMA lock
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
   };
@@ -215,7 +216,9 @@ class SpecDrafter {
 
   void reset_stats() {
     norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
+    warmup_steps_ = (o_.warmup_steps >= 0) ? o_.warmup_steps : (int)std::max<long>(0, ms::env_int("MACSEEK_SPEC_WARMUP_STEPS", 4));
     for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
+    ref_k1_ms_ = kBaseK1Ms;
     // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Indent
     const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
     const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 4.0f, 3.8f};
@@ -731,6 +734,21 @@ class SpecDrafter {
         float clamped = std::min((float)step_ms, cost_hit_[1] * 1.50f);
         cost_hit_[1] = cost_miss_[1] = (1.0f - alpha) * cost_hit_[1] + alpha * clamped;
         if (norm_curve_) {
+          bool any_locked = false;
+          for (int j = 2; j <= 8; j++) {
+            if (k_seen_[j] > 0) { any_locked = true; break; }
+          }
+          if (!any_locked) {
+            ref_k1_ms_ = cost_hit_[1];
+          } else if (warmup_steps_ > 0 && ref_k1_ms_ > 0.0f &&
+                     std::fabs(cost_hit_[1] - ref_k1_ms_) > 0.25f * ref_k1_ms_) {
+            const float scale = cost_hit_[1] / ref_k1_ms_;
+            for (int j = 2; j <= 8; j++) {
+              cost_hit_[j] *= scale;
+              cost_miss_[j] *= scale;
+            }
+            ref_k1_ms_ = cost_hit_[1];
+          }
           for (int j = 2; j <= 8; j++) {
             if (k_seen_[j] == 0) {
               cost_hit_[j] = cost_hit_[1] * kHitRatio[j];
@@ -743,7 +761,7 @@ class SpecDrafter {
         float clamped = std::min((float)step_ms, dst * 1.45f);
         dst = 0.88f * dst + 0.12f * clamped;
       }
-      k_seen_[k]++;
+      if (k == 1 || k_seen_[1] >= warmup_steps_) k_seen_[k]++;
     }
     if (k <= 1) return;
     const int props = k - 1;
@@ -775,6 +793,7 @@ class SpecDrafter {
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
   bool norm_curve_enabled() const { return norm_curve_; }
+  int warmup_steps() const { return warmup_steps_; }
 
   int cursor_pos() const { return cursor_pos_; }
   int cursor_stale() const { return cursor_stale_; }
@@ -977,6 +996,8 @@ class SpecDrafter {
   float cost_miss_[9] = {};
   int k_seen_[9] = {};
   bool norm_curve_ = true;
+  int warmup_steps_ = 4;
+  float ref_k1_ms_ = kBaseK1Ms;
   long tier_props_[kNumTiers] = {};
   long tier_hits_[kNumTiers] = {};
   float tier_pred_sum_[kNumTiers] = {};
