@@ -63,7 +63,6 @@ class EngramFetcher {
   const EngramOptions& options() const { return o_; }
   EngramStats stats() const;
   void reset_stats();
-  void clear_cache();
 
  private:
   void init();

@@ -600,19 +600,6 @@ int ExpertCache::pin(int layer, const int* ids, int n) {
   return pinned;
 }
 
-void ExpertCache::unpin(int layer, const int* ids, int n) {
-  std::lock_guard<std::mutex> g(mu_);
-  for (int i = 0; i < n; i++) {
-    int s = map_[key(layer, ids[i])];
-    if (s >= 0 && slots_[s].pinned) {
-      slots_[s].pinned = false;
-      p_->policy->on_insert(s, slots_[s].key);
-      if (!p_->pin_count.empty()) p_->pin_count[slots_[s].cls]--;
-    }
-  }
-  cv_.notify_all();
-}
-
 int ExpertCache::pin_resident(int keep_unpinned) {
   std::lock_guard<std::mutex> g(mu_);
   int total = 0;
@@ -938,9 +925,6 @@ void ExpertStream::encode_consumed(void* cb, size_t i) const {
   if (it.cached) return;
   [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:cache_->p_->consume_ev value:it.seq + 1];
 }
-
-void* ExpertStream::ready_event() const { return (__bridge void*)cache_->p_->ready_ev; }
-void* ExpertStream::consume_event() const { return (__bridge void*)cache_->p_->consume_ev; }
 
 // ---------------- stats ----------------
 LayerStats ExpertCache::layer_stats(int l) const { std::lock_guard<std::mutex> g(mu_); return stats_[l]; }
