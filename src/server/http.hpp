@@ -156,7 +156,8 @@ struct ServerConfig {
   std::string ui_path;     // GET / serves this HTML file (read per request, bounded by max_ui_bytes); "" = no UI
   size_t max_body_bytes = 64u << 20;
   std::string api_key;  // empty = no auth; non-empty = require Authorization: Bearer <api_key>
-  std::vector<std::string> cors_origins;  // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> cors_origins;   // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> allowed_hosts;  // optional extra allowed Host values (host or host:port)
   size_t max_ui_bytes = 4u << 20;
   size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;

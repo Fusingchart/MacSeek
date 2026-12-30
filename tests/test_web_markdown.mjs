@@ -54,7 +54,7 @@ test("protects italic and pointer asterisks inside inline code", () => {
 test("protects link syntax inside inline code", () => {
   assert.equal(
     md("Literal `[docs](https://example.com)` and [live](https://example.com)"),
-    '<p>Literal <code>[docs](https://example.com)</code> and <a href="https://example.com" target="_blank" rel="noopener">live</a></p>'
+    '<p>Literal <code>[docs](https://example.com)</code> and <a href="https://example.com" target="_blank" rel="noopener noreferrer">live</a></p>'
   );
 });
 
@@ -255,7 +255,7 @@ test("escapes HTML in body and code spans and blocks non-http(s) links", () => {
   );
   assert.equal(
     inline(esc("**`code`** and [`link`](https://example.com)")),
-    '<b><code>code</code></b> and <a href="https://example.com" target="_blank" rel="noopener"><code>link</code></a>'
+    '<b><code>code</code></b> and <a href="https://example.com" target="_blank" rel="noopener noreferrer"><code>link</code></a>'
   );
 });
 

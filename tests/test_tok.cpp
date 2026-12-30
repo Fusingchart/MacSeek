@@ -596,7 +596,7 @@ static Resp http_hdr(int port, const std::string& method, const std::string& pat
   Resp r;
   int fd = connect_to(port);
   if (fd < 0) return r;
-  std::string req = method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n";
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\n";
   for (const auto& [k, v] : hdrs) req += k + ": " + v + "\r\n";
   req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
   server::send_all(fd, req.data(), req.size());
@@ -789,7 +789,7 @@ static void test_server(const tok::Tokenizer& tk) {
 
   // keep-alive: two requests on one connection
   int fd = connect_to(port);
-  std::string req = "GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+  std::string req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
   server::send_all(fd, req.data(), req.size());
   std::string buf;
   Resp k1, k2;
@@ -1456,11 +1456,11 @@ static void test_server_tokenize() {
                        R"({"content":"hi"})");
     CHECK_EQ(ok.status, 200);
     CHECK(ok.headers.find("Access-Control-Allow-Origin: https://allowed.example") != std::string::npos);
-    // Disallowed Origin -> no wildcard or reflected ACAO
+    // Disallowed Origin -> 403 Forbidden and no wildcard or reflected ACAO
     Resp denied = http_hdr(aport, "POST", "/v1/tokenize",
                            {{"Authorization", "Bearer tok-secret"}, {"Origin", "https://evil.example"}},
                            R"({"content":"hi"})");
-    CHECK_EQ(denied.status, 200);
+    CHECK_EQ(denied.status, 403);
     CHECK(denied.headers.find("Access-Control-Allow-Origin:") == std::string::npos);
     asrv.stop();
   }
@@ -1621,7 +1621,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
     int fd = connect_to(srv.port());
     CHECK(fd >= 0);
     std::string body1 = R"({"messages":[{"role":"user","content":"hello"}],"thinking_mode":"chat","stream":true})";
-    std::string req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+    std::string req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                        "Content-Length: " + std::to_string(body1.size()) + "\r\n\r\n" + body1;
     CHECK(server::send_all(fd, req1.data(), req1.size()));
     std::string buf;
@@ -1636,7 +1636,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
     CHECK(acc == "hello");
 
     // Second request on the exact same keep-alive connection.
-    std::string req2 = "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    std::string req2 = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     CHECK(server::send_all(fd, req2.data(), req2.size()));
     CHECK(read_resp(fd, buf, r2));
     CHECK_EQ(r2.status, 200);
@@ -1664,7 +1664,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
     std::string body_a =
         ep == 0 ? R"({"messages":[{"role":"user","content":"stall"}],"thinking_mode":"chat","stream":true,"max_tokens":4000})"
                 : R"({"prompt":"stall","stream":true,"max_tokens":4000})";
-    std::string req_a = "POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+    std::string req_a = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
     CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
     CHECK(be.wait_bulk_started(2000));
@@ -1715,7 +1715,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
     CHECK(stalled_fd >= 0);
     std::string body_a =
         R"({"messages":[{"role":"user","content":"stall"}],"thinking_mode":"chat","stream":true,"max_tokens":4000})";
-    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
     CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
     CHECK(be.wait_bulk_started(2000));
@@ -1751,7 +1751,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
     CHECK(stalled_fd >= 0);
     std::string body_a =
         R"({"messages":[{"role":"user","content":"timeout"}],"thinking_mode":"chat","stream":true,"max_tokens":20000})";
-    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+    std::string req_a = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         "Content-Length: " + std::to_string(body_a.size()) + "\r\n\r\n" + body_a;
     CHECK(server::send_all(stalled_fd, req_a.data(), req_a.size()));
     CHECK(be.wait_bulk_started(2000));
@@ -1787,7 +1787,7 @@ static void test_server_async_sse(const tok::Tokenizer& tk) {
       CHECK(fd >= 0);
       std::string body =
           R"({"messages":[{"role":"user","content":"disc"}],"thinking_mode":"chat","stream":true,"max_tokens":500})";
-      std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+      std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
       server::send_all(fd, req.data(), req.size());
       if (i % 2 == 0) {
@@ -2380,6 +2380,60 @@ static void test_read_gguf_vocab_synth() {
   }
 }
 
+static void test_http_security_guards(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.cors_origins = {"https://allowed.example"};
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto raw_req = [&](const std::string& raw) {
+    Resp r;
+    int fd = connect_to(port);
+    if (fd < 0) return r;
+    server::send_all(fd, raw.data(), raw.size());
+    std::string buf;
+    read_resp(fd, buf, r);
+    close(fd);
+    return r;
+  };
+
+  // Loopback Host validation & duplicate Host rejection
+  CHECK_EQ(raw_req("GET /health HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n").status, 403);
+  CHECK_EQ(raw_req("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").status, 400);
+  CHECK_EQ(raw_req("GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n").status, 200);
+  CHECK_EQ(raw_req("GET /health HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n").status, 200);
+
+  // Content-Type validation on JSON POST routes
+  const std::pair<std::string, std::string> routes[] = {
+      {"/v1/tokenize", R"({"content":"hi"})"},
+      {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})"},
+      {"/v1/completions", R"({"prompt":"hi","stream":false})"},
+  };
+  for (const auto& [path, body] : routes) {
+    CHECK_EQ(raw_req("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n"
+                     "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body).status, 415);
+    CHECK_EQ(raw_req("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body).status, 415);
+    CHECK_EQ(raw_req("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\n"
+                     "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body).status, 200);
+    // Disallowed Origin -> 403
+    CHECK_EQ(raw_req("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     "Origin: https://evil.example\r\nConnection: close\r\nContent-Length: " +
+                     std::to_string(body.size()) + "\r\n\r\n" + body).status, 403);
+    // Same-origin Origin -> 200
+    CHECK_EQ(raw_req("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                     "\r\nContent-Type: application/json\r\nOrigin: http://127.0.0.1:" + std::to_string(port) +
+                     "\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body).status, 200);
+  }
+  srv.stop();
+}
+
 int main() {
   test_json();
   test_chat_vectors();
@@ -2393,6 +2447,7 @@ int main() {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
     test_synthetic_http_limits_and_streaming(*syn);
+    test_http_security_guards(*syn);
   }
   std::string path = tok::default_gguf_path(), err;
   Timer t;

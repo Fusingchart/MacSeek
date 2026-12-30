@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -653,6 +655,247 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: HTTP security hardening (Host, Origin, Content-Type, security headers, sanitized UI errors)
+// ---------------------------------------------------------------------------------------------------------------
+Resp send_raw_http(int port, const std::string& raw, int timeout_ms = 5000) {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  if (server::send_all(fd, raw.data(), raw.size(), timeout_ms)) {
+    std::string buf;
+    read_resp_timeout(fd, buf, r, timeout_ms);
+  }
+  ::close(fd);
+  return r;
+}
+
+std::string lower_hdrs(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) c = (char)tolower((unsigned char)c);
+  return out;
+}
+
+class CountingBackend : public server::EchoBackend {
+ public:
+  explicit CountingBackend(const tok::Tokenizer& tk) : EchoBackend(tk) {}
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls.fetch_add(1, std::memory_order_relaxed);
+    return EchoBackend::generate(prompt, p, emit);
+  }
+  std::atomic<int> generate_calls{0};
+};
+
+void test_http_security_hardening(const tok::Tokenizer& tk) {
+  const std::string ui_path = "/tmp/macseek_sec_ui_" + std::to_string((long)getpid()) + ".html";
+  const std::string ui_html = "<!doctype html><html><body>MacSeek UI</body></html>";
+  {
+    std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+    out << ui_html;
+  }
+
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = ui_path;
+  cfg.max_ui_bytes = 512;
+  cfg.cors_origins = {"https://allowed.example"};
+  cfg.allowed_hosts = {"proxy.internal"};
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  // 1. Host header validation (DNS rebinding protection + duplicate/missing Host)
+  {
+    Resp evil = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(evil.status, 403);
+
+    Resp wrong_port = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(wrong_port.status, 403);
+
+    Resp dup = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup.status, 400);
+
+    Resp missing_11 = send_raw_http(port, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(missing_11.status, 400);
+
+    Resp ok_ip = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_ip.status, 200);
+
+    Resp ok_lh = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_lh.status, 200);
+
+    Resp ok_v6 = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: [::1]:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_v6.status, 200);
+
+    Resp ok_allowed = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_allowed.status, 200);
+  }
+
+  // 2. Content-Type validation on /v1/tokenize, /v1/chat/completions, /v1/completions
+  {
+    const std::pair<std::string, std::string> endpoints[] = {
+        {"/v1/tokenize", R"({"content":"hello"})"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})"},
+        {"/v1/completions", R"({"prompt":"hi","stream":false})"},
+    };
+    for (const auto& [path, body] : endpoints) {
+      int calls_before = be.generate_calls.load();
+      // text/plain -> 415
+      std::string req_plain = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                              "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_plain = send_raw_http(port, req_plain);
+      CHECK_EQ(r_plain.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      // missing Content-Type -> 415
+      std::string req_missing = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                                "\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_missing = send_raw_http(port, req_missing);
+      CHECK_EQ(r_missing.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      // application/json; charset=utf-8 -> 200
+      std::string req_ok = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                           "\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_ok = send_raw_http(port, req_ok);
+      CHECK_EQ(r_ok.status, 200);
+    }
+  }
+
+  // 3. Origin validation on JSON POST routes (never invokes Backend::generate() on rejection)
+  {
+    const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})";
+    auto post_with_origin = [&](const std::string& path, const std::string& body, const std::string& origin_hdr) {
+      std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                        "\r\nContent-Type: application/json\r\n";
+      if (!origin_hdr.empty()) req += "Origin: " + origin_hdr + "\r\n";
+      req += "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      return send_raw_http(port, req);
+    };
+
+    int calls_before = be.generate_calls.load();
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/completions", R"({"prompt":"hi","stream":false})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/tokenize", R"({"content":"hi"})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "null").status, 403);
+    CHECK_EQ(be.generate_calls.load(), calls_before);
+
+    // Same-origin and allowlisted origins succeed
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://127.0.0.1:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://localhost:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://allowed.example").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "").status, 200);
+  }
+
+  // 4. Security headers on HTML, JSON, SSE, and OPTIONS
+  {
+    auto check_baseline = [&](const std::string& hdrs) {
+      std::string lh = lower_hdrs(hdrs);
+      CHECK(lh.find("x-content-type-options: nosniff\r\n") != std::string::npos);
+      CHECK(lh.find("x-frame-options: deny\r\n") != std::string::npos);
+      CHECK(lh.find("referrer-policy: no-referrer\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy:") != std::string::npos);
+    };
+
+    // HTML (GET /)
+    Resp r_html = http_req(port, "GET", "/");
+    CHECK_EQ(r_html.status, 200);
+    check_baseline(r_html.headers);
+    {
+      std::string lh = lower_hdrs(r_html.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("script-src 'self' 'unsafe-inline'") != std::string::npos);
+      CHECK(lh.find("img-src 'self' data: blob:") != std::string::npos);
+      CHECK(lh.find("frame-ancestors 'none'") != std::string::npos);
+    }
+
+    // JSON (GET /health)
+    Resp r_json = http_req(port, "GET", "/health");
+    CHECK_EQ(r_json.status, 200);
+    check_baseline(r_json.headers);
+    {
+      std::string lh = lower_hdrs(r_json.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    // SSE (POST /v1/chat/completions stream=true)
+    Resp r_sse = http_req(
+        port, "POST", "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":true})");
+    CHECK_EQ(r_sse.status, 200);
+    check_baseline(r_sse.headers);
+    {
+      std::string lh = lower_hdrs(r_sse.headers);
+      CHECK(lh.find("cache-control: no-cache, no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    // OPTIONS
+    Resp r_opt = http_req(port, "OPTIONS", "/v1/chat/completions");
+    CHECK_EQ(r_opt.status, 204);
+    check_baseline(r_opt.headers);
+    {
+      std::string lh = lower_hdrs(r_opt.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+  }
+
+  // 5. Sanitized UI error responses never leak ui_path or strerror(errno)
+  {
+    auto check_no_leak = [&](const Resp& r, int expected_status, const std::string& expected_msg) {
+      CHECK_EQ(r.status, expected_status);
+      CHECK(r.body.find(ui_path) == std::string::npos);
+      CHECK(r.body.find(strerror(ENOENT)) == std::string::npos);
+      CHECK(r.body.find(strerror(EACCES)) == std::string::npos);
+      CHECK(r.body.find(expected_msg) != std::string::npos);
+    };
+
+    // Oversized
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << std::string(1024, 'X');
+    }
+    check_no_leak(http_req(port, "GET", "/"), 413, "UI file exceeds maximum size");
+
+    // Unreadable (chmod 000)
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << "<html>ok</html>";
+    }
+    if (::chmod(ui_path.c_str(), 0000) == 0 && ::geteuid() != 0) {
+      check_no_leak(http_req(port, "GET", "/"), 500, "failed to load UI file");
+      ::chmod(ui_path.c_str(), 0600);
+    }
+
+    // Missing
+    ::unlink(ui_path.c_str());
+    check_no_leak(http_req(port, "GET", "/"), 404, "UI file not available");
+
+    // Directory at ui_path
+    CHECK(::mkdir(ui_path.c_str(), 0700) == 0);
+    check_no_leak(http_req(port, "GET", "/index.html"), 500, "failed to load UI file");
+    ::rmdir(ui_path.c_str());
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +909,7 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_http_security_hardening(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
