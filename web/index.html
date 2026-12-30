@@ -694,7 +694,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       </div>
       <form id="composer" autocomplete="off">
         <div id="composer-err" class="composer-err" role="alert" hidden></div>
-        <input id="file-input" type="file" accept="image/*" multiple hidden>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif" multiple hidden>
         <input id="text-file-input" type="file" multiple hidden>
         <div id="text-attach-notice" role="alert"><span id="text-attach-notice-text"></span><button type="button" id="text-attach-notice-close" aria-label="Dismiss notice">×</button></div>
         <div id="text-attachments-bar">
@@ -940,11 +940,16 @@ function apiFetch(path, init = {}) {
   const opts = Object.assign({}, init, { headers: authHeaders(init.headers) });
   return fetch(BASE + path, opts);
 }
-const savedPrefs = store.get("prefs", null);
-const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
+const rawSavedPrefs = store.get("prefs", null);
+const savedPrefs = rawSavedPrefs && typeof rawSavedPrefs === "object" && !Array.isArray(rawSavedPrefs) ? rawSavedPrefs : null;
+const hasSavedMaxTokens = !!(savedPrefs && typeof savedPrefs.max_tokens === "number" && Number.isFinite(savedPrefs.max_tokens));
 let userEditedMaxTokens = false;
 let serverProps = null;
 let prefs = Object.assign({}, INITIAL_PREFS, savedPrefs || {});
+for (const [k] of FIELDS) {
+  const v = prefs[k];
+  if (v !== "" && !(typeof v === "number" && Number.isFinite(v))) prefs[k] = INITIAL_PREFS[k];
+}
 if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
 if (prefs.effort === "none") prefs.mode = "chat";
 else if (prefs.mode === "chat") prefs.effort = "none";
@@ -958,7 +963,16 @@ const toolDrafts = Object.create(null);
 
 // ---------- text attachments & live token budget ----------
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?|svg)$/i;
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+  "image/avif",
+]);
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif|bmp|avif);base64,[A-Za-z0-9+/]+={0,2}$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?)$/i;
 let attachments = [];               // {id, name, size, text, tokens, pending, exact}
 let nextAttId = 1;
 let contextMax = 0;
@@ -989,9 +1003,16 @@ function fileLang(name) {
   const m = String(name || "").match(/\.([a-zA-Z0-9_+-]+)$/);
   return m ? m[1].toLowerCase() : "";
 }
+function isAllowedImageMime(type) {
+  return typeof type === "string" && ALLOWED_IMAGE_MIMES.has(type.toLowerCase());
+}
 function isImageFile(file) {
   if (!file) return false;
-  if (file.type && String(file.type).toLowerCase().startsWith("image/")) return true;
+  if (file.type) {
+    const t = String(file.type).toLowerCase();
+    if (ALLOWED_IMAGE_MIMES.has(t)) return true;
+    if (t.startsWith("image/")) return false;
+  }
   return IMAGE_EXT_RE.test(file.name || "");
 }
 function isVisionLoaded() {
@@ -1284,7 +1305,7 @@ let lastRenderedStagedKey = null;
 let nextImgId = 1;
 
 function safeImageUrl(url) {
-  return typeof url === "string" && /^data:image\//i.test(url) ? url : "";
+  return typeof url === "string" && SAFE_IMAGE_DATA_URL_RE.test(url) ? url : "";
 }
 function fmtBytes(b) {
   if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
@@ -1441,7 +1462,7 @@ async function addImageFiles(fileList) {
   const errs = [];
   for (const file of files) {
     const name = file.name || `paste-${nextImgId}.png`;
-    if (!file.type || !file.type.startsWith("image/")) {
+    if (!isAllowedImageMime(file.type)) {
       errs.push(`UNSUPPORTED FILE: ${name}`);
       continue;
     }
@@ -1559,6 +1580,25 @@ function genId(targetTree = tree) {
   return id;
 }
 function emptyTree() { return { version: 2, nodes: Object.create(null), rootIds: [], activeLeafId: null }; }
+function finiteNum(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function sanitizeMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  const ttft = finiteNum(raw.ttft);
+  if (ttft !== null) out.ttft = ttft;
+  if (raw.t && typeof raw.t === "object" && !Array.isArray(raw.t)) {
+    const t = {};
+    for (const k of ["prompt_n", "cache_n", "predicted_n", "prompt_per_second", "predicted_per_second"]) {
+      const n = finiteNum(raw.t[k]);
+      if (n !== null) t[k] = n;
+    }
+    if (Object.keys(t).length) out.t = t;
+  }
+  if (typeof raw.finish === "string" && raw.finish) out.finish = raw.finish;
+  return Object.keys(out).length ? out : null;
+}
 function sanitizeNodeData(raw) {
   if (!raw || typeof raw !== "object") return null;
   if (raw.role !== "user" && raw.role !== "assistant" && raw.role !== "tool") return null;
@@ -1614,7 +1654,8 @@ function sanitizeNodeData(raw) {
     if (cleanCalls.length) n.tool_calls = cleanCalls;
   }
   if (raw.role === "tool" && typeof raw.tool_call_id === "string") n.tool_call_id = raw.tool_call_id;
-  if (raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta)) n.meta = raw.meta;
+  const cleanMeta = sanitizeMeta(raw.meta);
+  if (cleanMeta) n.meta = cleanMeta;
   if (typeof raw.error === "string" && raw.error) n.error = raw.error;
   if (typeof raw.errorOverflow === "boolean") n.errorOverflow = raw.errorOverflow;
   return n;
@@ -1885,9 +1926,10 @@ function syncModeEffortUI() {
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
-    `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
+    `<input id="f-${k}" type="number" step="${step}" value="${esc(String(prefs[k] == null ? "" : prefs[k]))}"></div>`).join("");
   for (const [k] of FIELDS) {
     const fEl = $("#f-" + k);
+    fEl.value = prefs[k] == null ? "" : String(prefs[k]);
     fEl.addEventListener("input", (e) => {
       if (k === "max_tokens") userEditedMaxTokens = true;
       prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
@@ -2223,18 +2265,29 @@ function md(src, depth = 0) {
 
 // ---------- transcript ----------
 const pad = (n) => String(n).padStart(2, "0");
+function coerceFinite(v) {
+  if (v == null || v === "" || typeof v === "boolean" || typeof v === "object") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
 function metaHtml(m) {
-  if (!m) return "";
+  if (!m || typeof m !== "object") return "";
   const parts = [];
-  if (m.ttft != null) parts.push(`TTFT <b>${(m.ttft / 1000).toFixed(2)}S</b>`);
-  if (m.t) {
+  const ttft = coerceFinite(m.ttft);
+  if (ttft !== null) parts.push(`TTFT <b>${(ttft / 1000).toFixed(2)}S</b>`);
+  if (m.t && typeof m.t === "object" && !Array.isArray(m.t)) {
     const t = m.t;
-    parts.push(`PROMPT <b>${t.prompt_n}</b>${t.cache_n ? ` (${t.cache_n} CACHED)` : ""}`);
-    if (t.prompt_per_second) parts.push(`PREFILL <b>${t.prompt_per_second.toFixed(1)}</b> TOK/S`);
-    parts.push(`OUT <b>${t.predicted_n}</b>`);
-    if (t.predicted_per_second) parts.push(`DECODE <b>${t.predicted_per_second.toFixed(2)}</b> TOK/S`);
+    const promptN = coerceFinite(t.prompt_n);
+    const cacheN = coerceFinite(t.cache_n);
+    const promptPps = coerceFinite(t.prompt_per_second);
+    const predN = coerceFinite(t.predicted_n);
+    const predPps = coerceFinite(t.predicted_per_second);
+    if (promptN !== null) parts.push(`PROMPT <b>${promptN}</b>${cacheN ? ` (${cacheN} CACHED)` : ""}`);
+    if (promptPps) parts.push(`PREFILL <b>${promptPps.toFixed(1)}</b> TOK/S`);
+    if (predN !== null) parts.push(`OUT <b>${predN}</b>`);
+    if (predPps) parts.push(`DECODE <b>${predPps.toFixed(2)}</b> TOK/S`);
   }
-  if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
+  if (typeof m.finish === "string" && m.finish && m.finish !== "stop") parts.push(`FINISH <b>${esc(m.finish.toUpperCase())}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
 function isContextOverflowError(msg) {
@@ -3091,7 +3144,7 @@ document.addEventListener("paste", (e) => {
   if (!items) return;
   const files = [];
   for (const it of items) {
-    if (it.kind === "file" && it.type && it.type.startsWith("image/")) {
+    if (it.kind === "file" && isAllowedImageMime(it.type)) {
       const f = it.getAsFile();
       if (f) files.push(f);
     }
@@ -3244,7 +3297,7 @@ if (composerEl) {
     if (items && items.length) {
       let hasNonImage = false;
       for (const it of Array.from(items)) {
-        if (it.kind === "file" && (!it.type || !String(it.type).toLowerCase().startsWith("image/"))) {
+        if (it.kind === "file" && (!it.type || !isAllowedImageMime(it.type))) {
           hasNonImage = true;
           break;
         }
@@ -3709,14 +3762,18 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
               }
             }
           }
-          if (ch && ch.finish_reason) {
-            a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+          if (ch && typeof ch.finish_reason === "string" && ch.finish_reason) {
+            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: ch.finish_reason }));
+            if (nextMeta) a.meta = nextMeta;
             if (ch.finish_reason === "error" && !a.error) {
               a.error = "Generation failed (backend returned error)";
               a.errorOverflow = false;
             }
           }
-          if (j.timings) a.meta = Object.assign(a.meta || {}, { t: j.timings });
+          if (j.timings && typeof j.timings === "object" && !Array.isArray(j.timings)) {
+            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { t: j.timings }));
+            if (nextMeta) a.meta = nextMeta;
+          }
           renderSoon();
         }
       }
@@ -3725,13 +3782,18 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     if (e.name !== "AbortError") {
       a.error = String(e.message || e);
       a.errorOverflow = isContextOverflowError(a.error);
-      if (continueNode && prevFinish && !(a.meta && a.meta.finish)) a.meta = Object.assign(a.meta || {}, { finish: prevFinish });
+      if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
+        if (nextMeta) a.meta = nextMeta;
+      }
     } else {
-      a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+      a.meta = sanitizeMeta(Object.assign({}, a.meta, { finish: "stopped" })) || { finish: "stopped" };
     }
   } finally {
     clearInterval(poll); delete a.progress; delete a.progressPct;
-    a.meta = Object.assign(a.meta || {}, { ttft: first });
+    const finalMeta = sanitizeMeta(Object.assign({}, a.meta, { ttft: first }));
+    if (finalMeta) a.meta = finalMeta;
+    else delete a.meta;
     if (!a.reasoning) delete a.reasoning;
     if (Array.isArray(a.tool_calls)) {
       a.tool_calls = a.tool_calls.filter(Boolean).map((tc, idx) => ({
