@@ -80,17 +80,16 @@ inline void attn_sparse_impl(device const float* q, device const half* ring, dev
         }
       }
       if (pt == 0) vflag[rr] = src != nullptr;
-      threadgroup uint4* dst = (threadgroup uint4*)(Ks + rr * ATTN_LDK + pt * U4 * 8);
+      threadgroup uint4* dst = (threadgroup uint4*)(Ks + rr * ATTN_LDK) + pt;
       if (src) {
-        device const uint4* s4 = (device const uint4*)(src + pt * U4 * 8);
-        for (int j = 0; j < U4; j++) dst[j] = s4[j];
+        device const uint4* s4 = (device const uint4*)src + pt;
+        for (int j = 0; j < U4; j++) dst[j * TPR] = s4[j * TPR];
       } else {
-        for (int j = 0; j < U4; j++) dst[j] = uint4(0);
+        for (int j = 0; j < U4; j++) dst[j * TPR] = uint4(0);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    int any = 0;
-    for (int i = 0; i < 16; i++) any |= vflag[i];
+    int any = simd_or(ln < 16 ? vflag[ln] : 0);
     if (any) {
       simdgroup_float8x8 sacc[HT][2];
       for (int ht = 0; ht < HT; ht++) for (int rt = 0; rt < 2; rt++) sacc[ht][rt] = simdgroup_float8x8(0);
@@ -143,7 +142,7 @@ inline void attn_sparse_impl(device const float* q, device const half* ring, dev
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (r0 + 16 < r_end) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if ((t % LPH) == 0) { Ms[hh] = m_run; Ls[hh] = l_run; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
