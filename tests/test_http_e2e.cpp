@@ -1410,6 +1410,64 @@ void test_multimodal_guards(const tok::Tokenizer& tk) {
   }
 }
 
+void test_absolute_form_targets(const tok::Tokenizer& tk) {
+  MockBackend be(tk, "abs-model");
+  be.set_reply_text("hello from proxy");
+
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = "";
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+  CHECK(port > 0);
+  const std::string authority = "127.0.0.1:" + std::to_string(port);
+
+  // Absolute-form /health -> 200
+  {
+    Resp r = http_req(port, "GET", "http://" + authority + "/health");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(json::parse_or_null(r.body)["status"].str(), std::string("ok"));
+  }
+
+  // Absolute-form /v1/models?foo=bar (https scheme) -> 200
+  {
+    Resp r = http_req(port, "GET", "https://" + authority + "/v1/models?foo=bar");
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK_EQ(j["object"].str(), std::string("list"));
+    CHECK(j["data"].is_array() && j["data"].size() == 1);
+    CHECK_EQ(j["data"][0]["id"].str(), std::string("abs-model"));
+  }
+
+  // Absolute-form /v1/chat/completions (mixed-case scheme) -> 200
+  {
+    std::string body = make_chat_req("hi").dump();
+    Resp r = http_req(port, "POST", "HTTP://" + authority + "/v1/chat/completions", body);
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK(j["choices"].is_array() && j["choices"].size() == 1);
+    CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("hello from proxy"));
+  }
+
+  // Malformed absolute-form targets -> 400
+  const std::vector<std::string> bad_targets = {
+      "http:///health",
+      "http://",
+      "ftp://" + authority + "/health",
+      "http:/health",
+  };
+  for (const auto& target : bad_targets) {
+    Resp r = http_req(port, "GET", target);
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("invalid request target") != std::string::npos);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1417,6 +1475,7 @@ int main() {
   auto tk = make_synth_tokenizer();
   test_read_request_and_keepalive(*tk);
   test_routes_and_verbs(*tk);
+  test_absolute_form_targets(*tk);
   test_parse_params_and_stop(*tk);
   test_chat_streaming_and_protocol(*tk);
   test_completions_validation(*tk);
