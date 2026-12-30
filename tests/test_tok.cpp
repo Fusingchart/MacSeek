@@ -104,7 +104,11 @@ static void test_json() {
   CHECK(!json::Value("42").try_as_int<int32_t>(i32));
   CHECK(!json::Value(true).try_as_int<int32_t>(i32));
 
-  // Large object with duplicate keys: O(N) parsing, insertion order preserved, last-wins
+  // Compact Value storage: <= 40 bytes on 64-bit platforms (32B on libc++, 40B on libstdc++)
+  static_assert(sizeof(json::Value) <= 40, "ms::json::Value must stay compact (<= 40 bytes)");
+  CHECK(sizeof(json::Value) <= 40);
+
+  // Large object with duplicate keys: seeded hashing, O(N) parsing, insertion order preserved, last-wins
   {
     std::string big = "{";
     for (int i = 0; i < 10000; i++) {
@@ -112,14 +116,43 @@ static void test_json() {
       big += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
     }
     big += ",\"k0\":99999,\"k5000\":88888}";
-    json::Value obj;
-    CHECK(json::parse(big, obj, &err));
-    CHECK_EQ(obj.size(), (size_t)10000);
-    CHECK_EQ(obj["k0"].as_int(), 99999LL);
-    CHECK_EQ(obj["k5000"].as_int(), 88888LL);
-    CHECK_EQ(obj["k9999"].as_int(), 9999LL);
-    CHECK_EQ(obj.obj()[0].first, std::string("k0"));
-    CHECK_EQ(obj.obj()[5000].first, std::string("k5000"));
+    for (int round = 0; round < 3; round++) {
+      json::Value obj;
+      CHECK(json::parse(big, obj, &err));
+      CHECK_EQ(obj.size(), (size_t)10000);
+      CHECK_EQ(obj["k0"].as_int(), 99999LL);
+      CHECK_EQ(obj["k5000"].as_int(), 88888LL);
+      CHECK_EQ(obj["k9999"].as_int(), 9999LL);
+      CHECK_EQ(obj.obj()[0].first, std::string("k0"));
+      CHECK_EQ(obj.obj()[5000].first, std::string("k5000"));
+    }
+  }
+
+  // Per-object key cap (max_object_keys): custom cap, duplicate key at cap, and default 16,384 cap
+  {
+    json::ParseOptions kopt;
+    kopt.max_object_keys = 4;
+    CHECK(json::parse(R"({"a":1,"b":2,"c":3,"d":4})", v, &err, kopt));
+    CHECK_EQ(v.size(), (size_t)4);
+    CHECK(json::parse(R"({"a":1,"b":2,"c":3,"d":4,"b":20})", v, &err, kopt));
+    CHECK_EQ(v.size(), (size_t)4);
+    CHECK_EQ(v["b"].as_int(), 20LL);
+    CHECK_EQ(v.obj()[1].first, std::string("b"));
+    CHECK(!json::parse(R"({"a":1,"b":2,"c":3,"d":4,"e":5})", v, &err, kopt));
+
+    std::string ok_keys = "{";
+    for (int i = 0; i < 16384; i++) {
+      if (i) ok_keys += ',';
+      ok_keys += "\"k" + std::to_string(i) + "\":0";
+    }
+    ok_keys += '}';
+    CHECK(json::parse(ok_keys, v, &err));
+    CHECK_EQ(v.size(), (size_t)16384);
+
+    std::string too_many_keys = ok_keys;
+    too_many_keys.pop_back();
+    too_many_keys += ",\"k16384\":0}";
+    CHECK(!json::parse(too_many_keys, v, &err));
   }
 
   // Nesting depth cap: 128 allowed, 129 rejected
@@ -132,7 +165,7 @@ static void test_json() {
     CHECK(!json::parse(d129, v, &err));
   }
 
-  // Node cap: default 1,000,000 supports >= 262,144 elements (200K-context token arrays) while still enforcing caps
+  // Node cap: default 300,000 supports >= 262,144 elements (200K-context token arrays) while rejecting max_nodes + 1
   {
     json::ParseOptions small_opt;
     small_opt.max_nodes = 5;
@@ -151,17 +184,17 @@ static void test_json() {
     CHECK(v.is_array() && v.size() == 262144);
 
     std::string too_big;
-    too_big.reserve(1000000 * 2 + 2);
+    too_big.reserve(300000 * 2 + 2);
     too_big += '[';
-    for (int i = 0; i < 1000000; i++) {
+    for (int i = 0; i < 300000; i++) {
       if (i) too_big += ',';
       too_big += '0';
     }
-    too_big += ']';  // 1,000,001 nodes (exceeds default max_nodes = 1,000,000)
+    too_big += ']';  // 300,001 nodes (exceeds default max_nodes = 300,000)
     CHECK(!json::parse(too_big, v, &err));
   }
 
-  // Exact 64-bit integer storage and UB-free as_int() bounds / non-finite handling
+  // Exact 64-bit integer storage, BigInt preservation, and UB-free as_int() bounds / non-finite handling
   {
     CHECK(json::parse("9223372036854775807", v, &err));
     CHECK_EQ(v.as_int(-1), LLONG_MAX);
@@ -169,10 +202,15 @@ static void test_json() {
     CHECK_EQ(v.as_int(-1), LLONG_MIN);
     CHECK(json::parse("9007199254740993", v, &err));  // 2^53 + 1 (not exact in double)
     CHECK_EQ(v.as_int(-1), 9007199254740993LL);
-    CHECK(json::parse("9223372036854775808", v, &err));  // INT64_MAX + 1 -> returns default
+    CHECK(json::parse("9223372036854775808", v, &err));  // INT64_MAX + 1 -> BigInt, returns default
+    CHECK(v.is_int());
     CHECK_EQ(v.as_int(-42), -42LL);
+    CHECK_EQ(v.dump(), std::string("9223372036854775808"));
+    uint64_t u64 = 0;
+    CHECK(v.try_as_int<uint64_t>(u64) && u64 == 9223372036854775808ULL);
     CHECK(json::parse("999999999999999999999999999999", v, &err));
     CHECK_EQ(v.as_int(-42), -42LL);
+    CHECK_EQ(v.dump(), std::string("999999999999999999999999999999"));
     CHECK_EQ(json::Value(9223372036854775808.0).as_int(-7), -7LL);   // 2^63 as double -> out of range
     CHECK_EQ(json::Value(-1e20).as_int(-7), -7LL);
     CHECK_EQ(json::Value(NAN).as_int(-7), -7LL);
@@ -181,15 +219,24 @@ static void test_json() {
     CHECK_EQ(json::Value(42.9).as_int(-7), 42LL);
   }
 
-  // Guarded Value::push_back() on non-array non-null Value
+  // Guarded Value::push_back() / set() and mismatched const/non-const accessors
   {
     json::Value s("hello");
     s.push_back(json::Value(1));
     CHECK(s.is_string());
     CHECK(s.arr().empty());
+    CHECK(s.obj().empty());
+    const json::Value& cs = s;
+    CHECK(cs.arr().empty());
+    CHECK(cs.obj().empty());
+    const json::Value num(42);
+    CHECK(num.str().empty());
     json::Value n;
     n.push_back(json::Value(1));
     CHECK(n.is_array() && n.size() == 1);
+    json::Value o;
+    o.set("k", json::Value("v"));
+    CHECK(o.is_object() && o["k"].str() == "v");
   }
 
   // Strict RFC 8259 strings: reject unescaped control bytes (< 0x20) and lone surrogates
