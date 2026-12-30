@@ -1170,6 +1170,13 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
     if (!mct->try_as_int<int>(p.max_tokens, 1))
       return fail("max_completion_tokens must be an integer >= 1");
   }
+  if (const Value* n = body.find("n"); n && !n->is_null()) {
+    int n_val = 1;
+    if (!n->try_as_int<int>(n_val, 1))
+      return fail("n must be an integer >= 1");
+    if (n_val > 1)
+      return fail("only n=1 is supported");
+  }
 
   auto parse_double_range = [&](const char* key, double& dst, double lo, double hi, bool lo_inclusive) -> bool {
     const Value* v = body.find(key);
