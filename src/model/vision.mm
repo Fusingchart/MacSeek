@@ -9,6 +9,7 @@
 #include "model/vision.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -29,9 +30,7 @@ namespace {
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
 inline float f16_to_f32(uint16_t h) {
-  __fp16 fp;
-  memcpy(&fp, &h, 2);
-  return (float)fp;
+  return static_cast<float>(std::bit_cast<_Float16>(h));
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
