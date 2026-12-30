@@ -1380,15 +1380,28 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
     return send_response(fd, 400, error_json("request must include either 'messages' or 'content'"), keep_alive, cors_hdrs, wto);
 
   std::vector<int32_t> ids;
+  const size_t max_prompt = prompt_byte_limit();
   if (has_msgs) {
     chat::Options opt;
     std::string prompt;
     if (!chat::format_request(body, prompt, &err, &opt))
       return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+    if (prompt.size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     ids = tok_.encode(prompt, true, false);
   } else {
     if (!content->is_string())
       return send_response(fd, 400, error_json("'content' must be a string"), keep_alive, cors_hdrs, wto);
+    if (content->str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(content->str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     const bool parse_special = body["parse_special"].as_bool(true);
     const bool add_special = body["add_special"].as_bool(false);
     ids = tok_.encode(content->str(), parse_special, add_special);
@@ -1397,17 +1410,32 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const long long count = (long long)ids.size();
   const long long ctx_max = (long long)be_.max_context();
   const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
+  const bool return_tokens = body["return_tokens"].as_bool(false);
 
-  Value r = Value::object();
-  r.set("count", Value(count));
-  r.set("context_max", Value(ctx_max));
-  r.set("remaining", Value(remaining));
-  if (body["return_tokens"].as_bool(false)) {
-    Value toks = Value::array();
-    for (int32_t id : ids) toks.push_back(Value((long long)id));
-    r.set("tokens", std::move(toks));
+  std::string resp;
+  resp.reserve(128 + (return_tokens ? ids.size() * 8 : 0));
+  auto append_int = [&](auto v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) resp.append(buf, (size_t)(ptr - buf));
+  };
+
+  resp += "{\"count\": ";
+  append_int(count);
+  resp += ", \"context_max\": ";
+  append_int(ctx_max);
+  resp += ", \"remaining\": ";
+  append_int(remaining);
+  if (return_tokens) {
+    resp += ", \"tokens\": [";
+    for (size_t i = 0; i < ids.size(); i++) {
+      if (i) resp += ", ";
+      append_int(ids[i]);
+    }
+    resp += ']';
   }
-  return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+  resp += '}';
+  return send_response(fd, 200, resp, keep_alive, cors_hdrs, wto);
 }
 
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
