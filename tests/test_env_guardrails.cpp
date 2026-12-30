@@ -4,11 +4,18 @@
 #include "store/memguard.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 static int g_fails = 0;
@@ -211,11 +218,200 @@ void test_core_roofline_flags() {
   }
 }
 
+bool is_ident_char(char c) {
+  return std::isalnum((unsigned char)c) || c == '_';
+}
+
+bool is_env_name_char(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Strip // and /* ... */ comments while preserving string/char literals so commented-out env lookups do not match.
+std::string strip_c_comments(std::string_view src) {
+  std::string out;
+  out.reserve(src.size());
+  size_t i = 0;
+  while (i < src.size()) {
+    if (src[i] == '"' || src[i] == '\'') {
+      const char q = src[i];
+      out.push_back(src[i++]);
+      while (i < src.size()) {
+        if (src[i] == '\\' && i + 1 < src.size()) {
+          out.push_back(src[i++]);
+          out.push_back(src[i++]);
+        } else if (src[i] == q) {
+          out.push_back(src[i++]);
+          break;
+        } else {
+          out.push_back(src[i++]);
+        }
+      }
+    } else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+      i += 2;
+      while (i < src.size() && src[i] != '\n') i++;
+    } else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
+        if (src[i] == '\n') out.push_back('\n');
+        i++;
+      }
+      if (i + 1 < src.size()) i += 2;
+    } else {
+      out.push_back(src[i++]);
+    }
+  }
+  return out;
+}
+
+// Extract unique runtime MACSEEK_* env var names from env_int/env_bool/env_f/env_str/opt_env_*/getenv calls.
+std::set<std::string> scan_runtime_env_vars(std::string_view raw_src) {
+  static constexpr std::string_view kFns[] = {
+      "env_int", "env_bool", "env_f", "env_str", "opt_env_int", "opt_env_bool", "getenv",
+  };
+  const std::string src = strip_c_comments(raw_src);
+  std::set<std::string> found;
+  for (size_t i = 0; i < src.size(); i++) {
+    if (!is_ident_char(src[i])) continue;
+    if (i > 0 && is_ident_char(src[i - 1])) continue;
+    size_t matched_len = 0;
+    for (std::string_view fn : kFns) {
+      if (i + fn.size() <= src.size() && src.compare(i, fn.size(), fn) == 0 &&
+          (i + fn.size() == src.size() || !is_ident_char(src[i + fn.size()]))) {
+        matched_len = fn.size();
+        break;
+      }
+    }
+    if (matched_len == 0) continue;
+    size_t j = i + matched_len;
+    while (j < src.size() && std::isspace((unsigned char)src[j])) j++;
+    if (j >= src.size() || src[j] != '(') continue;
+    j++;
+    while (j < src.size() && std::isspace((unsigned char)src[j])) j++;
+    if (j >= src.size() || src[j] != '"') continue;
+    j++;
+    const size_t start = j;
+    while (j < src.size() && is_env_name_char(src[j])) j++;
+    if (j < src.size() && src[j] == '"') {
+      const std::string_view name(src.data() + start, j - start);
+      if (name.size() > 8 && name.substr(0, 8) == "MACSEEK_") {
+        found.emplace(name);
+      }
+    }
+  }
+  return found;
+}
+
+std::set<std::string> scan_documented_env_vars(std::string_view doc_text) {
+  std::set<std::string> documented;
+  size_t pos = 0;
+  while (pos < doc_text.size()) {
+    const size_t nl = doc_text.find('\n', pos);
+    const std::string_view line = (nl == std::string_view::npos) ? doc_text.substr(pos) : doc_text.substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? doc_text.size() : nl + 1;
+    // Match markdown table rows beginning with: | `MACSEEK_...` |
+    if (line.empty() || line[0] != '|') continue;
+    size_t i = 1;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i >= line.size() || line[i] != '`') continue;
+    i++;
+    const size_t start = i;
+    while (i < line.size() && is_env_name_char(line[i])) i++;
+    if (i < line.size() && line[i] == '`') {
+      const std::string_view name = line.substr(start, i - start);
+      if (name.size() > 8 && name.substr(0, 8) == "MACSEEK_") {
+        i++;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i < line.size() && line[i] == '|') {
+          documented.emplace(name);
+        }
+      }
+    }
+  }
+  return documented;
+}
+
+std::string read_file_text(const std::filesystem::path& p) {
+  std::ifstream ifs(p, std::ios::in | std::ios::binary);
+  if (!ifs) return {};
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+void test_env_docs_parity() {
+  // Unit-check the scanner: ignores compile-time macros and comments, catches all runtime lookup helpers.
+  {
+    const char* sample = R"(
+      #ifdef MACSEEK_HAS_METAL
+      const char* s = MACSEEK_METAL_SOURCE;
+      #endif
+      // getenv("MACSEEK_COMMENTED_OUT")
+      /* env_int("MACSEEK_BLOCK_COMMENTED", 1) */
+      int a = ms::env_int("MACSEEK_SAMPLE_INT", 1);
+      bool b = env_bool("MACSEEK_SAMPLE_BOOL", false);
+      double f = env_f("MACSEEK_SAMPLE_FLT", 1.0);
+      auto str = env_str("MACSEEK_SAMPLE_STR", "");
+      auto g = getenv("MACSEEK_SAMPLE_GETENV");
+      auto oi = opt_env_int("MACSEEK_SAMPLE_OPT_INT");
+      auto ob = opt_env_bool("MACSEEK_SAMPLE_OPT_BOOL");
+    )";
+    const auto vars = scan_runtime_env_vars(sample);
+    CHECK(vars.count("MACSEEK_HAS_METAL") == 0, "scanner ignores compile-time MACSEEK_HAS_METAL");
+    CHECK(vars.count("MACSEEK_METAL_SOURCE") == 0, "scanner ignores compile-time MACSEEK_METAL_SOURCE");
+    CHECK(vars.count("MACSEEK_COMMENTED_OUT") == 0, "scanner ignores line-commented lookup");
+    CHECK(vars.count("MACSEEK_BLOCK_COMMENTED") == 0, "scanner ignores block-commented lookup");
+    CHECK(vars.count("MACSEEK_SAMPLE_INT") == 1, "scanner catches env_int");
+    CHECK(vars.count("MACSEEK_SAMPLE_BOOL") == 1, "scanner catches env_bool");
+    CHECK(vars.count("MACSEEK_SAMPLE_FLT") == 1, "scanner catches env_f");
+    CHECK(vars.count("MACSEEK_SAMPLE_STR") == 1, "scanner catches env_str");
+    CHECK(vars.count("MACSEEK_SAMPLE_GETENV") == 1, "scanner catches getenv");
+    CHECK(vars.count("MACSEEK_SAMPLE_OPT_INT") == 1, "scanner catches opt_env_int");
+    CHECK(vars.count("MACSEEK_SAMPLE_OPT_BOOL") == 1, "scanner catches opt_env_bool");
+  }
+
+  namespace fs = std::filesystem;
+  const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path();
+  const fs::path src_dir = repo_root / "src";
+  const fs::path env_doc = repo_root / "docs" / "env.md";
+  CHECK(fs::is_directory(src_dir), "repo src/ directory exists at %s", src_dir.c_str());
+  CHECK(fs::is_regular_file(env_doc), "repo docs/env.md exists at %s", env_doc.c_str());
+  if (!fs::is_directory(src_dir) || !fs::is_regular_file(env_doc)) return;
+
+  std::map<std::string, std::vector<std::string>> src_vars;
+  for (const auto& entry : fs::recursive_directory_iterator(src_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string ext = entry.path().extension().string();
+    if (ext != ".cpp" && ext != ".hpp" && ext != ".h" && ext != ".mm" && ext != ".m" && ext != ".c") continue;
+    const std::string text = read_file_text(entry.path());
+    const std::string rel = fs::relative(entry.path(), repo_root).generic_string();
+    for (const std::string& var : scan_runtime_env_vars(text)) {
+      src_vars[var].push_back(rel);
+    }
+  }
+
+  const std::string doc_text = read_file_text(env_doc);
+  const auto doc_vars = scan_documented_env_vars(doc_text);
+  CHECK(src_vars.size() >= 150, "expected >= 150 runtime MACSEEK_* vars in src/, found %zu", src_vars.size());
+  CHECK(doc_vars.size() >= 200, "expected >= 200 documented MACSEEK_* vars in docs/env.md, found %zu", doc_vars.size());
+
+  for (const auto& [var, files] : src_vars) {
+    if (doc_vars.count(var) == 0) {
+      std::string owners;
+      for (size_t i = 0; i < files.size(); i++) {
+        if (i > 0) owners += ", ";
+        owners += files[i];
+      }
+      CHECK(false, "undocumented runtime env var %s read in %s (add to docs/env.md)", var.c_str(), owners.c_str());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_env_primitives();
   test_core_roofline_flags();
+  test_env_docs_parity();
   printf("test_env_guardrails: %s\n", g_fails ? "FAILED" : "all checks OK");
   return g_fails ? 1 : 0;
 }

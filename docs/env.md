@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **192** runtime `MACSEEK_*` variables read under `src/` plus **1** test-only variable read in `tests/test_vision.mm`, organized into three tiers:
+- **Scope**: this document covers all **202** runtime `MACSEEK_*` variables read under `src/` plus **1** test-only variable read in `tests/test_vision.mm`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -12,19 +12,20 @@ MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core
 
 ## Tier 1: User-facing runtime variables
 
-Everyday configuration for model discovery, vision/Engram GGUFs, speculative decoding, logging, context length, and vision input limits.
+Everyday configuration for model discovery, vision/Engram GGUFs, speculative decoding, HTTP server auth/CORS, logging, context length, and vision input limits.
 
 ### Model, projector, Engram, and shader paths
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
 | `MACSEEK_MODEL` | `""` (auto-discover) | `src/core/cli.cpp`, `src/gguf/gguf.cpp`, `src/model/ds41.mm`, `src/tok/tokenizer.cpp` | Direct path to model split 1 GGUF (highest priority). |
-| `MACSEEK_MODEL_DIR` | `""` (HF cache / `~/.omlx/models`) | `src/core/model_path.hpp`, `src/model/vision.mm` | Directory containing split `.gguf` files (auto-finds `*-00001-of-*.gguf`, `mmproj*.gguf`, and standalone Engram GGUFs). |
+| `MACSEEK_MODEL_DIR` | `""` (HF cache / `~/.omlx/models`) | `src/core/model_path.hpp` | Directory containing split `.gguf` files (auto-finds `*-00001-of-*.gguf`, `mmproj*.gguf`, and standalone Engram GGUFs). |
 | `MACSEEK_GGUF` | `""` (falls back to `MACSEEK_MODEL`) | `src/tok/tokenizer.cpp` | Tokenizer GGUF override for CLI tokenizer commands (`tokenize`, `detok`, `chat-format`). |
-| `MACSEEK_MMPROJ` | `""` (auto-discover) | `src/core/cli.cpp`, `src/model/ds41.mm`, `src/model/vision.mm` | Vision projector GGUF path (also set by `--mmproj`). Set to `none`, `0`, or `off` to disable vision. |
+| `MACSEEK_MMPROJ` | `""` (auto-discover) | `src/core/cli.cpp`, `src/core/model_path.hpp`, `src/model/ds41.mm` | Vision projector GGUF path (also set by `--mmproj`). Set to `none`, `0`, `off`, or `false` to disable vision. |
 | `MACSEEK_ENGRAM` | `""` (auto-discover) | `src/core/cli.cpp`, `src/core/model_path.hpp`, `src/model/ds41.mm` | Standalone Engram table GGUF path (also set by `--engram`). Takes precedence over `MACSEEK_ENGRAM_GGUF`. |
 | `MACSEEK_ENGRAM_GGUF` | `""` (auto-discover) | `src/core/model_path.hpp`, `src/model/ds41.mm` | Fallback alias for `MACSEEK_ENGRAM` when specifying a standalone Engram GGUF. |
-| `MACSEEK_METALLIB` | Build-time `build/macseek.metal` | `src/core/metal.mm` | Path to a precompiled `.metallib` or bundled `.metal` shader source file. |
+| `MACSEEK_METALLIB` | Build-time `build/macseek.metallib` (when `xcrun metal` and `xcrun metallib` exist; otherwise `build/macseek.metal`) | `src/core/metal.mm` | Path to a precompiled `.metallib` or bundled `.metal` shader source file. |
+| `MACSEEK_PRECOMPILED_METALLIB` | `1` | `src/core/metal.mm` | Use precompiled `build/macseek.metallib` when available (`0` forces bundled `build/macseek.metal` runtime source compilation). |
 | `MACSEEK_SHADER_CACHE` | `1` (`~/.cache/macseek`) | `src/core/metal.mm` | Persistent `MTLBinaryArchive` pipeline cache: `0` disables, `1` uses default directory, any other non-empty string sets the cache directory. |
 
 ### Core runtime behavior
@@ -48,6 +49,13 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 | `MACSEEK_VISION_MAX_REQUEST_PIXELS` | `72000000` (min `4096`) | `src/model/vision.mm` | Maximum cumulative decoded pixels across all images in one request. |
 | `MACSEEK_VISION_MAX_IMAGE_BYTES` | `33554432` (32 MiB, min `4096`) | `src/model/vision.mm` | Maximum compressed input size in bytes per image. |
 
+### HTTP server
+
+| Variable | Default | Owning file(s) | Description |
+|---|---|---|---|
+| `MACSEEK_API_KEY` | `""` (auth disabled) | `src/app/main.cpp` | Bearer API key required on `macseek serve` API routes (`Authorization: Bearer <KEY>`; overridden by `--api-key`). |
+| `MACSEEK_CORS_ORIGINS` | `""` (CORS disabled) | `src/app/main.cpp` | Comma-separated CORS origin allowlist for `macseek serve` (overridden by `--cors-origin`). |
+
 ---
 
 ## Tier 2: Advanced tuning variables
@@ -58,10 +66,14 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_GPU_BUDGET_GB` | `60.0` | `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by auto arena sizing. |
-| `MACSEEK_ARENA_CAP_GB` | `45.5` | `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation. |
+| `MACSEEK_AUTO_ARENA` | `0` | `src/model/ds41.mm` | Enable portable startup arena sizing from `recommendedMaxWorkingSetSize` and model working set (`0` = legacy `60.0` GiB GPU budget and `45.5` GiB arena cap). |
+| `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
+| `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by auto arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
+| `MACSEEK_ARENA_CAP_GB` | `45.5` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation (`0.0` = uncapped beyond model working set when `MACSEEK_AUTO_ARENA=1`). |
 | `MACSEEK_HEADROOM_GB` | `3.0` | `src/model/ds41.mm` | Host/OS memory headroom in GiB reserved by `recommend_arena_bytes`. |
 | `MACSEEK_PLANNED_GB` | `2.0` | `src/model/ds41.mm` | Planned transient/scratch memory allowance in GiB for arena sizing. |
+| `MACSEEK_SETTLE_ADAPTIVE` | `0` | `src/model/ds41.mm` | Use adaptive startup memory-settle polling instead of the legacy fixed 250 ms loop when host RAM clamps the arena (`1` = enabled). |
+| `MACSEEK_PARALLEL_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Parallelize startup router BF16 validation/packing and predictor router quantization across layers (`0` = sequential). |
 | `MACSEEK_ARENA_PREFAULT` | `1` | `src/store/experts.mm` | Prefault anonymous expert arena pages at allocation time. |
 | `MACSEEK_ARENA_MLOCK` | `0` | `src/store/experts.mm` | Wire (`mlock`) the expert arena pages (`1` = on). |
 | `MACSEEK_CLASS_SLACK_PCT` | `9.0` | `src/store/experts.mm` | Per-size-class slot allocation slack percentage. |
@@ -77,6 +89,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_ALIGN` | `16384` | `src/store/experts.mm` | Byte alignment for SSD read ranges (power of 2 `<= 16384`, `1` = exact). |
 | `MACSEEK_IO_BOUNCE` | `0` | `src/store/io_pool.cpp` | Read into a bounce buffer before copying to the GPU slot (`1` = enabled). |
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
+| `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
 | `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Enable slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults). |
@@ -186,6 +199,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_VERIFY_TWOPHASE` | `1` | `src/model/ds41.mm` | Two-phase `GU-first` expert streaming during speculative verification. |
 | `MACSEEK_VERIFY_LATE_PF` | `1` (`0` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Issue late next-layer prefetches during speculative verification. |
 | `MACSEEK_SPEC_NORM_CURVE` | `1` | `src/model/spec_drafter.hpp` | Speculative drafter adaptive cost-model normalization (`1` = ratio scaling relative to `n=1`; `0` = legacy fixed ms table). |
+| `MACSEEK_SPEC_RAW_CAL` | `1` | `src/model/spec_drafter.hpp` | Accumulate raw pre-calibration probabilities (`raw_p`) in per-tier speculative acceptance calibration (`0` = calibrated probabilities). |
+| `MACSEEK_PARALLEL_WARMUP` | `1` | `src/model/ds41.mm` | Parallelize Metal pipeline compilation in `Model::warmup_verify` across worker threads (`0` = sequential). |
 | `MACSEEK_VERIFY_PF_MAX_ISSUE` | `2` | `src/model/ds41.mm` | Maximum speculative verify prefetches issued per layer. |
 | `MACSEEK_VERIFY_PF_REACH` | `0.50` | `src/model/ds41.mm` | Minimum token reachability probability required to prefetch predicted verify experts. |
 | `MACSEEK_VERIFY_PRED_D2` | `1` | `src/model/ds41.mm` | Enable depth-2 expert prediction during speculative verification. |

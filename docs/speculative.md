@@ -11,7 +11,9 @@ CLI diff vs `MACSEEK_SPEC=0`).
 
 No external draft weights are loaded, preserving 100% of the **45.40 GiB** expert arena (6,440 slots = 41.9% residency).
 The drafter operates purely on the token history and model logit margins (`last_margin_`), selecting an adaptive verify
-width `K ∈ {1, 2, 4, 6, 8}` by comparing cumulative reach probability against calibrated verify costs `C[K]`:
+width `K` by evaluating every integer `k` in `2..max_k` (default `max_k = 8`, including odd widths such as 3, 5, and 7)
+via a split hit/miss cost-model DP against calibrated verify costs `C[k]`, falling back to `K=1` when no width beats
+`K=1` by the required margin:
 
 | Tier | Mechanism | Where it wins |
 |---|---|---|
@@ -22,8 +24,16 @@ width `K ∈ {1, 2, 4, 6, 8}` by comparing cumulative reach probability against 
 | `Ra` | IDF rare-token PPM predictor | Rare domain terms & symbols |
 | `In` | Tier 7b mid-word identifier completion + Tier 8 structural line-indentation carry-over (`cur_indent_` with dedent guard) | Python/C++ identifiers and indentation (`In 15/23` on Python, `13/14` at 200K) |
 
-Online per-position `tier_of[8]` calibration continuously updates acceptance probabilities so novel prose falls back to
-`K=1` cleanly with zero regression.
+Online per-position `tier_of[8]` calibration continuously updates acceptance probabilities (accumulating raw
+pre-calibration probabilities by default via `MACSEEK_SPEC_RAW_CAL=1`) so novel prose falls back to `K=1` cleanly with
+zero regression.
+
+For multi-turn serving, `SpecDrafter::sync_prompt(toks, n, ckpt_pos)` and `SpecDrafter::rollback_to(target_len)` reuse
+drafter state across turns without rebuilding history from scratch: when the incoming prompt extends the current history
+it ingests only the new suffix (`SyncMode::Incremental`); when a new turn diverges at or after a saved checkpoint it
+rolls back post-checkpoint suffix chains, byte-index links, Top-4 tables, unigram counts, and indentation state (bounded
+by `max_undo_tokens`, default `8192`) via `rollback_to` (`SyncMode::RolledBack`); otherwise it falls back to a full
+reset (`SyncMode::FullReset`).
 
 ### 2. 0-ULP Bit-Exact Multi-Token Verification (`Model::verify_step`)
 
@@ -80,6 +90,7 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 
 - `MACSEEK_SPEC=8` (default; set `0` or pass `--spec 0` to disable speculative decoding)
 - `MACSEEK_SPEC_NORM_CURVE=1` (default; rescales unmeasured `K=2..8` cost priors from live `K=1` latency using dimensionless M5 Pro ratios; set `0` to restore legacy fixed-millisecond priors; M2–M5 GPU throughput/latency untested until verified on physical hardware)
+- `MACSEEK_SPEC_RAW_CAL=1` (default; accumulate raw pre-calibration probabilities in per-tier calibration; set `0` to use calibrated probabilities)
 - `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)
 - `MACSEEK_VERIFY_TWOPHASE=1` (Two-Phase `GU-first` verify I/O)
 - `MACSEEK_VERIFY_LATE_PF=1` (overlap `prefetch_next_n` with GPU `RoutedGu`)
