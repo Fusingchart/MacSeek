@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ms::chat {
@@ -160,6 +162,9 @@ Value text_block(const std::string& t) {
 
 std::vector<Value> merge_tool_messages(const Value& messages) {
   std::vector<Value> merged;
+  bool back_is_mergeable_user = false;
+  bool back_has_task = false;
+  Value* back_blocks = nullptr;
   for (const Value& m0 : messages.arr()) {
     if (!m0.is_object()) throw Err("message must be an object");
     if (!m0["tools"].is_null() && !m0["tools"].is_array()) throw Err("tools must be an array");
@@ -176,8 +181,8 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
       tb.set("type", Value("tool_result"));
       tb.set("tool_use_id", msg.has("tool_call_id") ? msg["tool_call_id"] : Value(""));
       tb.set("content", content);
-      if (!merged.empty() && role_of(merged.back()) == "user" && merged.back().has("content_blocks")) {
-        merged.back().find("content_blocks")->push_back(std::move(tb));
+      if (back_is_mergeable_user) {
+        back_blocks->push_back(std::move(tb));
       } else {
         Value u = Value::object();
         u.set("role", Value("user"));
@@ -185,6 +190,9 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
         blocks.push_back(std::move(tb));
         u.set("content_blocks", std::move(blocks));
         merged.push_back(std::move(u));
+        back_is_mergeable_user = true;
+        back_has_task = false;
+        back_blocks = merged.back().find("content_blocks");
       }
     } else if (role == "user") {
       Value blocks = msg["content_blocks"];
@@ -198,23 +206,27 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
       }
       for (const Value& b : blocks.arr())
         if (!b.is_object()) throw Err("content block must be an object");
-      if (!merged.empty() && role_of(merged.back()) == "user" && merged.back().has("content_blocks") &&
-          merged.back()["task"].is_null()) {
-        Value* dst = merged.back().find("content_blocks");
-        for (const Value& b : blocks.arr()) dst->push_back(b);
+      if (back_is_mergeable_user && !back_has_task) {
+        for (Value& b : blocks.arr()) back_blocks->push_back(std::move(b));
       } else {
         msg.set("content_blocks", std::move(blocks));
         merged.push_back(std::move(msg));
+        back_is_mergeable_user = true;
+        back_has_task = !merged.back()["task"].is_null();
+        back_blocks = merged.back().find("content_blocks");
       }
     } else {
       merged.push_back(std::move(msg));
+      back_is_mergeable_user = false;
+      back_has_task = false;
+      back_blocks = nullptr;
     }
   }
   return merged;
 }
 
 void sort_tool_results(std::vector<Value>& msgs) {
-  std::vector<std::pair<std::string, int>> order;  // last assistant's tool_call ids
+  std::unordered_map<std::string, int> order;  // last assistant's tool_call ids (last-wins)
   for (Value& m : msgs) {
     const std::string role = role_of(m);
     if (role == "assistant") {
@@ -222,37 +234,49 @@ void sort_tool_results(std::vector<Value>& msgs) {
       if (!tcs.is_null() && !tcs.is_array()) throw Err("tool_calls must be an array");
       if (tcs.is_array() && !tcs.arr().empty()) {
         order.clear();
+        order.reserve(tcs.arr().size());
         int idx = 0;
         for (const Value& tc : tcs.arr()) {
           if (!tc.is_object()) throw Err("tool_call must be an object");
           std::string id = str_of(tc["id"]);
           if (id.empty()) id = str_of(tc["function"]["id"]);
-          if (!id.empty()) order.emplace_back(id, idx);
+          if (!id.empty()) order[std::move(id)] = idx;
           idx++;
         }
       }
     } else if (role == "user") {
-      const Value& cb = m["content_blocks"];
-      if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
-      if (cb.is_array() && !cb.arr().empty()) {
-        Value* blocks = m.find("content_blocks");
-        std::vector<Value> tool_blocks;
-        for (const Value& b : blocks->arr()) {
+      Value* blocks = m.find("content_blocks");
+      if (blocks && !blocks->is_null() && !blocks->is_array()) throw Err("content_blocks must be an array");
+      if (blocks && blocks->is_array() && !blocks->arr().empty()) {
+        auto& arr = blocks->arr();
+        std::vector<size_t> tool_pos;
+        for (size_t i = 0; i < arr.size(); i++) {
+          const Value& b = arr[i];
           if (!b.is_object()) throw Err("content block must be an object");
-          if (str_of(b["type"]) == "tool_result") tool_blocks.push_back(b);
+          if (str_of(b["type"]) == "tool_result") tool_pos.push_back(i);
         }
-        if (tool_blocks.size() > 1 && !order.empty()) {
-          auto key = [&](const Value& b) {
-            std::string id = str_of(b["tool_use_id"]);
-            for (auto& [k, i] : order)
-              if (k == id) return i;  // NB python dict: last duplicate wins; ids are unique in practice
-            return 0;
-          };
-          std::stable_sort(tool_blocks.begin(), tool_blocks.end(),
-                           [&](const Value& a, const Value& b) { return key(a) < key(b); });
-          size_t si = 0;
-          for (Value& b : blocks->arr())
-            if (str_of(b["type"]) == "tool_result") b = tool_blocks[si++];
+        if (tool_pos.size() > 1 && !order.empty()) {
+          std::vector<std::pair<int, Value>> keyed;
+          keyed.reserve(tool_pos.size());
+          for (size_t pos : tool_pos) {
+            Value& b = arr[pos];
+            int k = 0;
+            if (const Value* uid = b.find("tool_use_id")) {
+              if (uid->is_string()) {
+                auto it = order.find(uid->str());
+                if (it != order.end()) k = it->second;
+              } else if (!uid->is_null()) {
+                auto it = order.find(str_of(*uid));
+                if (it != order.end()) k = it->second;
+              }
+            }
+            keyed.emplace_back(k, std::move(b));
+          }
+          std::stable_sort(keyed.begin(), keyed.end(),
+                           [](const auto& a, const auto& b) { return a.first < b.first; });
+          for (size_t i = 0; i < tool_pos.size(); i++) {
+            arr[tool_pos[i]] = std::move(keyed[i].second);
+          }
         }
       }
     }
