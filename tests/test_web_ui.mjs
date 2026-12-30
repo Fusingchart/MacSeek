@@ -321,7 +321,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
     "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
     "text-attachments-bar", "text-attachments-list",
-    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
@@ -336,7 +336,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
-    "f-api-key", "api-base", "api-curl",
+    "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -357,6 +357,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
   byId.get("storage-warn").hidden = true;
+  byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -456,7 +457,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1790,3 +1791,149 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
+
+test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Static markup checks (Requirements 1-5)
+  assert.match(html, /id="attach-text"[^>]*aria-label="Attach local text or code files"/);
+  assert.match(html, /id="attach"[^>]*aria-label="Attach images"/);
+  assert.match(html, /class="budget-track"[^>]*role="progressbar"[^>]*aria-label="Token budget usage"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"[^>]*aria-valuetext=/);
+  assert.match(html, /id="schema-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /id="tools-err"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /id="api-key-err"[^>]*role="alert"[^>]*hidden/);
+
+  const h = createHarness();
+
+  // Requirement 1: renderBudget updates aria-valuenow and aria-valuetext on #budget-track
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 10000, default_max_tokens: 2000 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 10000, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  const trackEl = h.byId.get("budget-track");
+  assert.equal(trackEl.getAttribute("aria-valuenow"), "20");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("2,000"));
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("8,000 REMAINING"));
+
+  // Requirement 2: renderToolsStatus toggles aria-invalid and aria-describedby on #tools-json
+  const toolsEl = h.byId.get("tools-json");
+  h.api.prefs.tools = "{bad json";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), "true");
+  assert.equal(toolsEl.getAttribute("aria-describedby"), "tools-err");
+  assert.equal(h.byId.get("tools-err").hidden, false);
+
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"get_weather"}}]';
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+  assert.equal(h.byId.get("tools-err").hidden, true);
+
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 3: updateSchemaUI toggles aria-invalid and aria-describedby on #schema-body
+  const schemaEl = h.byId.get("schema-body");
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  assert.equal(schemaEl.getAttribute("aria-describedby"), "schema-status");
+
+  h.api.prefs.schema_body = '{"type":"object"}';
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  h.api.prefs.output_format = "text";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 4: HTTP 401 from /props, /v1/stats, and /v1/chat/completions links #f-api-key to #api-key-err
+  const apiKeyEl = h.byId.get("f-api-key");
+  const apiKeyErrEl = h.byId.get("api-key-err");
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+  assert.ok(apiKeyErrEl.textContent.length > 0);
+
+  // Successful /props clears auth error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/stats sets error; 200 from /v1/stats clears it
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/chat/completions sets error (and finally's refreshStats also sees 401 until key is fixed)
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 2, context_max: 4096, remaining: 4094 }) };
+  });
+  h.byId.get("input").value = "hi";
+  h.byId.get("composer").requestSubmit();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  // Subsequent 200 from /props clears error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // Requirement 6: toolCallsHtml includes fnName in textarea and button aria-labels (single & multi-pending)
+  const singleMsg = {
+    id: "m1",
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"NYC"}' } }],
+  };
+  const singleHtml = h.api.toolCallsHtml(singleMsg, 0, false, [singleMsg]);
+  assert.ok(singleHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(singleHtml.includes('aria-label="Submit tool result for get_weather and continue"'));
+  assert.ok(singleHtml.includes('aria-label="Save tool result for get_weather"'));
+
+  const multiMsg = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "lookup_time", arguments: "{}" } },
+    ],
+  };
+  const multiHtml = h.api.toolCallsHtml(multiMsg, 0, false, [multiMsg]);
+  assert.ok(multiHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
+});
+

@@ -463,8 +463,9 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .tools-bar.invalid button:hover { background: var(--paper); color: var(--ink); }
 .tools-bar.invalid button:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
 .tools-bar.invalid button:hover:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
-.tools-err { border-top: var(--hair); padding: 6px 10px; font-size: var(--fs-xs); line-height: 1.35; background: var(--code-bg);
+.tools-err, .api-key-err { border-top: var(--hair); padding: 6px 10px; font-size: var(--fs-xs); line-height: 1.35; background: var(--code-bg);
   color: var(--ink); word-break: break-word; }
+.api-key-err[hidden] { display: none; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: var(--fs-xs);
   text-transform: uppercase; letter-spacing: .1em; min-width: 0; overflow-wrap: anywhere; }
@@ -703,8 +704,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
         </div>
         <div class="composer-row">
           <textarea id="input" rows="2" aria-label="Message" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
-          <button id="attach-text" type="button" title="Attach local text or code files">FILES</button>
-          <button id="attach" type="button" title="Attach images">ATTACH</button>
+          <button id="attach-text" type="button" title="Attach local text or code files" aria-label="Attach local text or code files">FILES</button>
+          <button id="attach" type="button" title="Attach images" aria-label="Attach images">ATTACH</button>
           <button id="send" type="submit">SEND</button>
         </div>
         <div id="budget-bar">
@@ -712,7 +713,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
             <span id="budget-text">EXACT BUDGET · PROMPT 0 + REPLY MAX 4,096 TOK</span>
             <span id="budget-rem">—</span>
           </div>
-          <div class="budget-track"><div class="budget-fill" id="budget-fill"></div></div>
+          <div class="budget-track" id="budget-track" role="progressbar" aria-label="Token budget usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="EXACT BUDGET · PROMPT 0 + REPLY MAX 4,096 TOK"><div class="budget-fill" id="budget-fill"></div></div>
         </div>
         <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · PASTE IMAGE · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
       </form>
@@ -763,7 +764,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
           </div>
           <textarea class="box compact" id="schema-body" rows="4" aria-label="JSON schema" spellcheck="false" placeholder='{"type":"object","properties":{}}'></textarea>
           <div class="schema-bar">
-            <span id="schema-status" class="schema-status">VALID</span>
+            <span id="schema-status" class="schema-status" role="status" aria-live="polite">VALID</span>
             <button type="button" id="schema-format">FORMAT</button>
           </div>
         </div>
@@ -782,7 +783,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
             <button type="button" id="tools-clear">CLEAR</button>
           </div>
         </div>
-        <div class="tools-err" id="tools-err" hidden></div>
+        <div class="tools-err" id="tools-err" role="alert" hidden></div>
       </section>
       <section>
         <h2><span>05</span><em>SAMPLING</em></h2>
@@ -799,6 +800,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <section>
         <h2><span>06</span><em>API · CLICK TO COPY</em></h2>
         <div class="field"><label for="f-api-key">API KEY<small>optional bearer</small></label><input id="f-api-key" type="password" autocomplete="off" placeholder="—" style="text-align:left"></div>
+        <div class="api-key-err" id="api-key-err" role="alert" hidden></div>
         <button type="button" class="api" id="api-base" aria-label="Copy API base URL"><code></code></button>
         <button type="button" class="api" id="api-curl" aria-label="Copy sample curl command"><code></code></button>
       </section>
@@ -1516,20 +1518,32 @@ function parseTools(raw = prefs.tools) {
 
 function renderToolsStatus() {
   const res = parseTools();
-  const bar = $("#tools-bar"), st = $("#tools-status"), errEl = $("#tools-err");
+  const bar = $("#tools-bar"), st = $("#tools-status"), errEl = $("#tools-err"), toolsEl = $("#tools-json");
   bar.classList.toggle("invalid", !res.valid);
   if (!res.valid) {
     st.textContent = "INVALID JSON";
     errEl.textContent = res.error;
     errEl.hidden = false;
+    if (toolsEl) {
+      toolsEl.setAttribute("aria-invalid", "true");
+      toolsEl.setAttribute("aria-describedby", "tools-err");
+    }
   } else if (!(prefs.tools || "").trim()) {
     st.textContent = "NONE · 0 TOOLS";
     errEl.textContent = "";
     errEl.hidden = true;
+    if (toolsEl) {
+      toolsEl.removeAttribute("aria-invalid");
+      toolsEl.removeAttribute("aria-describedby");
+    }
   } else {
     st.textContent = `VALID · ${res.count} ${res.count === 1 ? "TOOL" : "TOOLS"}`;
     errEl.textContent = "";
     errEl.hidden = true;
+    if (toolsEl) {
+      toolsEl.removeAttribute("aria-invalid");
+      toolsEl.removeAttribute("aria-describedby");
+    }
   }
   return res;
 }
@@ -1850,10 +1864,27 @@ function updateSchemaUI() {
   const isSchema = prefs.output_format === "json_schema";
   $("#schema-box").hidden = !isSchema;
   const st = $("#schema-status");
-  if (!isSchema) { setComposerError(""); return; }
+  const bodyEl = $("#schema-body");
+  if (!isSchema) {
+    if (bodyEl) {
+      bodyEl.removeAttribute("aria-invalid");
+      bodyEl.removeAttribute("aria-describedby");
+    }
+    setComposerError("");
+    return;
+  }
   const res = parseSchema();
   st.textContent = res.ok ? "VALID" : "INVALID JSON";
   st.classList.toggle("invalid", !res.ok);
+  if (bodyEl) {
+    if (res.ok) {
+      bodyEl.removeAttribute("aria-invalid");
+      bodyEl.removeAttribute("aria-describedby");
+    } else {
+      bodyEl.setAttribute("aria-invalid", "true");
+      bodyEl.setAttribute("aria-describedby", "schema-status");
+    }
+  }
   if (res.ok) setComposerError("");
 }
 
@@ -2338,14 +2369,15 @@ function toolCallsHtml(m, idx, live, path = getActivePath()) {
         html += `<div class="tc-done">RESULT SUBMITTED</div>`;
       } else {
         const inputId = `tc-in-${idx}-${ti}`;
+        const escFnName = esc(fnName);
         html += `<div class="tc-form">` +
           `<label for="${inputId}">TOOL RESULT</label>` +
-          `<textarea class="tc-input" id="${inputId}" data-msg="${escMsgKey}" data-call-id="${esc(callId)}" rows="2" placeholder='Enter tool result payload (JSON or text)...'>${esc(draftVal)}</textarea>` +
+          `<textarea class="tc-input" id="${inputId}" aria-label="Tool result for ${escFnName}" data-msg="${escMsgKey}" data-call-id="${esc(callId)}" rows="2" placeholder='Enter tool result payload (JSON or text)...'>${esc(draftVal)}</textarea>` +
           `<div class="tc-actions">` +
           (multiPending
-            ? `<button type="button" class="tc-btn ghost" data-act="tool-save" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}">SAVE RESULT</button>`
-            : `<button type="button" class="tc-btn" data-act="tool-submit" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}">SUBMIT &amp; CONTINUE</button>` +
-              `<button type="button" class="tc-btn ghost" data-act="tool-save" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}">SAVE</button>`) +
+            ? `<button type="button" class="tc-btn ghost" data-act="tool-save" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}" aria-label="Save tool result for ${escFnName}">SAVE RESULT</button>`
+            : `<button type="button" class="tc-btn" data-act="tool-submit" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}" aria-label="Submit tool result for ${escFnName} and continue">SUBMIT &amp; CONTINUE</button>` +
+              `<button type="button" class="tc-btn ghost" data-act="tool-save" data-id="${escMsgKey}" data-i="${idx}" data-call-id="${esc(callId)}" aria-label="Save tool result for ${escFnName}">SAVE</button>`) +
           `</div></div>`;
       }
     }
@@ -3333,7 +3365,7 @@ function renderBudget() {
     bar.classList.toggle("overflow", overflow);
     bar.classList.toggle("warn", headroomWarn);
   }
-  const textEl = $("#budget-text"), remEl = $("#budget-rem"), fillEl = $("#budget-fill");
+  const textEl = $("#budget-text"), remEl = $("#budget-rem"), fillEl = $("#budget-fill"), trackEl = $("#budget-track");
   if (textEl && remEl) {
     if (overflow) {
       textEl.textContent = `OVERFLOW · PROMPT ${prefix}${prompt.toLocaleString()} / ${contextMax.toLocaleString()} TOK (+${(prompt - contextMax).toLocaleString()} OVER)`;
@@ -3349,9 +3381,16 @@ function renderBudget() {
       remEl.textContent = "—";
     }
   }
+  const pct = hasMax ? Math.min(100, ((prompt + replyMax) / contextMax) * 100) : 0;
   if (fillEl) {
-    const pct = hasMax ? Math.min(100, ((prompt + replyMax) / contextMax) * 100) : 0;
     fillEl.style.width = `${pct.toFixed(1)}%`;
+  }
+  if (trackEl) {
+    trackEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+    const valueText = textEl
+      ? (remEl && remEl.textContent && remEl.textContent !== "—" ? `${textEl.textContent} · ${remEl.textContent}` : textEl.textContent)
+      : `${Math.round(pct)}%`;
+    trackEl.setAttribute("aria-valuetext", valueText);
   }
 
   const ctxEl = $("#ctx"), ctxMaxEl = $("#ctxmax");
@@ -3649,6 +3688,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     const r = await apiFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody), signal: ctrl.signal });
     if (r.status === 401) {
       authRequired = true;
+      setAuthError(true, "401 Unauthorized — set API key in Settings");
       renderApiBox();
       setSettingsOpen(true);
       setSidebarTab("settings");
@@ -3665,6 +3705,11 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
         else if (j && typeof j.message === "string" && j.message.trim()) msg = j.message;
       } catch {}
       throw new Error(msg || `HTTP ${r.status}`);
+    }
+    if (authRequired) {
+      authRequired = false;
+      setAuthError(false);
+      renderApiBox();
     }
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -3921,6 +3966,29 @@ function renderTelemetryProps(p) {
     setText("#d-dense", "—");
   }
 }
+function setAuthError(active, msg = "401 Unauthorized — API key required") {
+  const ak = $("#f-api-key");
+  const errEl = $("#api-key-err");
+  if (active) {
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    }
+    if (ak) {
+      ak.setAttribute("aria-invalid", "true");
+      ak.setAttribute("aria-describedby", "api-key-err");
+    }
+  } else {
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    if (ak) {
+      ak.removeAttribute("aria-invalid");
+      ak.removeAttribute("aria-describedby");
+    }
+  }
+}
 async function refreshStats() {
   try {
     const r = await apiFetch("/v1/stats");
@@ -3929,6 +3997,7 @@ async function refreshStats() {
       $("#dot").className = "dot off";
       $("#phase").textContent = "AUTH REQUIRED";
       if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+      setAuthError(true);
       renderApiBox();
       return;
     }
@@ -3938,8 +4007,11 @@ async function refreshStats() {
     if (authRequired) {
       authRequired = false;
       if (!busy) $("#hint-left").textContent = "READY";
+      setAuthError(false);
       renderApiBox();
       if (!serverProps) loadProps();
+    } else {
+      setAuthError(false);
     }
 
     const phase = typeof s.phase === "string" && s.phase ? s.phase : null;
@@ -4150,12 +4222,18 @@ async function loadProps() {
       $("#dot").className = "dot off";
       $("#phase").textContent = "AUTH REQUIRED";
       if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+      setAuthError(true);
       renderApiBox();
       return;
     }
     if (!r.ok) return;
     const p = await r.json();
     if (!p || typeof p !== "object") return;
+    if (authRequired) {
+      authRequired = false;
+      if (!busy) $("#hint-left").textContent = "READY";
+    }
+    setAuthError(false);
     serverProps = p;
     if (typeof p.default_max_tokens === "number" && p.default_max_tokens > 0) {
       DEFAULTS.max_tokens = p.default_max_tokens;
