@@ -299,7 +299,13 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .tray-tiles { display: flex; align-items: flex-start; gap: 14px; padding: 12px 14px; overflow-x: auto; }
 .tile { width: 112px; flex-shrink: 0; display: flex; flex-direction: column; }
 .tile-box { position: relative; width: 112px; height: 112px; border: var(--hair); background: var(--code-bg); }
-.tile-box img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: zoom-in; }
+.tile-thumb {
+  width: 100%; height: 100%; padding: 0; border: none; background: transparent;
+  display: block; cursor: zoom-in;
+}
+.tile-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
+.tile-thumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.tile-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .tile-rm {
   position: absolute; top: 0; right: 0; width: 20px; height: 20px; border: none;
   background: var(--ink); color: var(--paper); font-size: var(--fs-2xs); font-weight: 700;
@@ -378,10 +384,11 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 
 /* ---------- zoom modal ---------- */
 #zoom-modal {
-  display: none; position: fixed; inset: 0; z-index: 1000;
-  background: rgba(0, 0, 0, 0.84); padding: 24px; align-items: center; justify-content: center;
+  margin: 0; border: none; padding: 24px; background: transparent; color: var(--ink);
+  width: 100%; height: 100%; max-width: none; max-height: none;
 }
-#zoom-modal.show { display: flex; }
+#zoom-modal[open] { display: flex; align-items: center; justify-content: center; }
+#zoom-modal::backdrop { background: rgba(0, 0, 0, 0.84); }
 .zoom-frame {
   background: var(--paper); border: var(--rule); max-width: 92vw; max-height: 92vh;
   display: flex; flex-direction: column;
@@ -623,6 +630,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   #send:focus-visible,
   .text-att-chip button:focus-visible,
   #text-attach-notice button:focus-visible,
+  .tile-thumb:focus-visible,
   .tile-rm:focus-visible,
   #attach-err button:focus-visible,
   .zoom-bar button:focus-visible,
@@ -867,7 +875,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     </div>
   </aside>
 </main>
-<div id="zoom-modal" role="dialog" aria-modal="true" aria-label="Image preview">
+<dialog id="zoom-modal" aria-label="Image preview">
   <div class="zoom-frame">
     <div class="zoom-bar">
       <span id="zoom-caption"></span>
@@ -875,7 +883,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     </div>
     <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"></div>
   </div>
-</div>
+</dialog>
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -1387,7 +1395,9 @@ function renderTray() {
       const w = Number(img.width) || 0, h = Number(img.height) || 0;
       return `<div class="tile" data-staged="${idx}">` +
         `<div class="tile-box">` +
-          `<img src="${esc(safeUrl)}" alt="${esc(img.name)} preview" data-zoom-staged="${idx}">` +
+          `<button class="tile-thumb" type="button" data-zoom-staged="${idx}" aria-label="Preview ${esc(img.name || "image")}">` +
+            `<img src="${esc(safeUrl)}" alt="">` +
+          `</button>` +
           `<button class="tile-rm" type="button" data-rm-staged="${idx}" aria-label="Remove ${esc(img.name)}">X</button>` +
         `</div>` +
         `<div class="tile-meta"><div class="tile-name" title="${esc(img.name)}">${esc(img.name)}</div><div>${w}x${h} · ${fmtBytes(Number(img.bytes) || 0)}</div></div>` +
@@ -1396,23 +1406,45 @@ function renderTray() {
   }
   syncComposerState();
 }
-function openZoom(img) {
+let zoomReturnEl = null;
+function openZoom(img, triggerEl) {
   const safeUrl = img ? safeImageUrl(img.dataUrl) : "";
   if (!safeUrl) return;
   const zImg = $("#zoom-img");
   const zCap = $("#zoom-caption");
   const zModal = $("#zoom-modal");
   if (!zImg || !zModal) return;
+  zoomReturnEl = triggerEl || document.activeElement || null;
   zImg.src = safeUrl;
   zImg.alt = img.name || "Attached image";
   if (zCap) zCap.textContent = `${img.name || "image"} · ${Number(img.width) || 0}x${Number(img.height) || 0} · ${fmtBytes(Number(img.bytes) || 0)}`;
-  zModal.classList.add("show");
+  if (!zModal.open) {
+    if (typeof zModal.showModal === "function") zModal.showModal();
+    else zModal.setAttribute("open", "");
+  }
+  const zClose = $("#zoom-close");
+  if (zClose && typeof zClose.focus === "function") zClose.focus();
 }
 function closeZoom() {
   const zModal = $("#zoom-modal");
+  if (!zModal || !zModal.open) return;
+  if (typeof zModal.close === "function") zModal.close();
+  else {
+    zModal.removeAttribute("open");
+    onZoomClose();
+  }
+}
+function onZoomClose() {
   const zImg = $("#zoom-img");
-  if (zModal) zModal.classList.remove("show");
-  if (zImg) zImg.src = "";
+  if (zImg) zImg.removeAttribute("src");
+  const target = zoomReturnEl;
+  zoomReturnEl = null;
+  if (target && target.isConnected && typeof target.focus === "function") {
+    target.focus();
+  } else {
+    const fallback = $("#input");
+    if (fallback && typeof fallback.focus === "function") fallback.focus();
+  }
 }
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -2940,7 +2972,7 @@ $("#log").addEventListener("click", async (e) => {
     const path = getActivePath();
     const m = path[Number(z.dataset.zoomMsg)];
     const img = m && m.images && m.images[Number(z.dataset.zoomImg)];
-    if (img) openZoom(img);
+    if (img) openZoom(img, z);
     return;
   }
   const b = e.target.closest("button[data-act]"); if (!b || b.disabled) return;
@@ -3075,13 +3107,28 @@ if ($("#tray-tiles")) {
     const z = e.target.closest("[data-zoom-staged]");
     if (z && z.dataset && z.dataset.zoomStaged != null) {
       const img = staged[Number(z.dataset.zoomStaged)];
-      if (img) openZoom(img);
+      if (img) openZoom(img, z);
     }
   });
 }
 if ($("#attach-err-close")) $("#attach-err-close").addEventListener("click", () => setAttachError("", { dismissed: true }));
 if ($("#zoom-close")) $("#zoom-close").addEventListener("click", closeZoom);
-if ($("#zoom-modal")) $("#zoom-modal").addEventListener("click", (e) => { if (e.target === $("#zoom-modal")) closeZoom(); });
+if ($("#zoom-modal")) {
+  $("#zoom-modal").addEventListener("click", (e) => { if (e.target === $("#zoom-modal")) closeZoom(); });
+  $("#zoom-modal").addEventListener("close", onZoomClose);
+  $("#zoom-modal").addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const zModal = $("#zoom-modal");
+    const focusables = [...zModal.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    const outside = !zModal.contains(document.activeElement);
+    if (e.shiftKey ? (outside || document.activeElement === first) : (outside || document.activeElement === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  });
+}
 if ($("#attach")) $("#attach").addEventListener("click", () => { if (!$("#attach").disabled && $("#file-input")) $("#file-input").click(); });
 if ($("#file-input")) $("#file-input").addEventListener("change", (e) => { addImageFiles(e.target.files); e.target.value = ""; });
 
@@ -3810,7 +3857,8 @@ if (typeof window !== "undefined") window.addEventListener("resize", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if ($("#zoom-modal") && $("#zoom-modal").classList.contains("show")) { closeZoom(); return; }
+    const zModal = $("#zoom-modal");
+    if (zModal && zModal.open) return;
     if (busy) ctrl && ctrl.abort();
     else {
       resetNewchatConfirm();
