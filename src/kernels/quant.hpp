@@ -174,6 +174,15 @@ inline int select_moe_prefill_path(int requested_path, int env_path, bool layout
 // the GPU's cooperative-tensor layout matches q_coop_deq. Returns false when MACSEEK_MOEP_PATH != 1 or the layout
 // differs (encode_moe_prefill falls back to path 0).
 bool moe_prefill_layout_ok();
+// Batched startup layout-probe handle for q_moe_layout_check (MACSEEK_BATCH_LAYOUT_PROBES=1).
+// encode_moe_prefill_layout_probe() encodes q_moe_layout_check into `e` without waiting; after caller calls
+// e.wait(), finish_moe_prefill_layout_probe() reads back and caches the result and releases temporary buffers.
+struct MoeLayoutProbe {
+  Buffer x, z, r;
+  bool active = false;
+};
+MoeLayoutProbe encode_moe_prefill_layout_probe(Enc& e);
+void finish_moe_prefill_layout_probe(MoeLayoutProbe& probe);
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a);
 
 }  // namespace ms::q

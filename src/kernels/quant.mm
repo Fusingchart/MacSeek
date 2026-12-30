@@ -2,9 +2,11 @@
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -877,35 +879,64 @@ size_t moe_header_bytes(int total, int n, int n_exp) {
   const size_t tiles = (size_t)n_exp + total / 16 + n / 16 + 4;  // token tiles of >= 16
   return align256(24 * (size_t)(n_exp + 1) + 4 * (size_t)(n_exp + 2) + 8 * tiles);
 }
+std::atomic<int> g_moe_layout_mismatches{-1};
+std::mutex g_moe_layout_mu;
+
+MoeLayoutProbe encode_moe_prefill_layout_probe_impl(Enc& e, bool respect_env_path) {
+  if (g_moe_layout_mismatches.load(std::memory_order_acquire) >= 0) return {};
+  if (respect_env_path && (moe_env_path() != 1 || !moe_layout_check_enabled())) return {};
+  auto& d = Device::get();
+  MoeLayoutProbe p;
+  p.x = d.alloc(64 * 64 * 2, "quant.chk");
+  p.z = d.alloc(64 * 64 * 4, "quant.chk");
+  p.r = d.alloc(32 * 4, "quant.chk");
+  e.set_pipeline("q_moe_layout_check");
+  e.set_buffer(0, p.x);
+  e.set_buffer(1, p.z);
+  e.set_buffer(2, p.r);
+  e.dispatch_groups(1, 1, 1, 32);
+  p.active = true;
+  return p;
+}
+
 int probe_moe_prefill_layout_mismatches() {
-  static const int bad = [] {
-    auto& d = Device::get();
-    Buffer x = d.alloc(64 * 64 * 2, "quant.chk");
-    Buffer z = d.alloc(64 * 64 * 4, "quant.chk");
-    Buffer r = d.alloc(32 * 4, "quant.chk");
-    {
-      Enc e;
-      e.set_pipeline("q_moe_layout_check");
-      e.set_buffer(0, x);
-      e.set_buffer(1, z);
-      e.set_buffer(2, r);
-      e.dispatch_groups(1, 1, 1, 32);
-      e.wait();
-    }
-    int mismatches = 0;
-    for (int i = 0; i < 32; i++) mismatches += ((const int*)r.cpu())[i];
-    if (mismatches)
-      fprintf(stderr,
-              "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
-              mismatches);
-    d.release(x);
-    d.release(z);
-    d.release(r);
-    return mismatches;
-  }();
-  return bad;
+  int cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  std::lock_guard<std::mutex> g(g_moe_layout_mu);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  MoeLayoutProbe p;
+  {
+    Enc e;
+    p = encode_moe_prefill_layout_probe_impl(e, false);
+    if (p.active) e.wait();
+    else e.discard();
+  }
+  finish_moe_prefill_layout_probe(p);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  return cached >= 0 ? cached : 0;
 }
 }  // namespace
+
+MoeLayoutProbe encode_moe_prefill_layout_probe(Enc& e) {
+  return encode_moe_prefill_layout_probe_impl(e, true);
+}
+
+void finish_moe_prefill_layout_probe(MoeLayoutProbe& p) {
+  if (!p.active) return;
+  auto& d = Device::get();
+  int mismatches = 0;
+  for (int i = 0; i < 32; i++) mismatches += ((const int*)p.r.cpu())[i];
+  if (mismatches)
+    fprintf(stderr,
+            "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
+            mismatches);
+  d.release(p.x);
+  d.release(p.z);
+  d.release(p.r);
+  p.active = false;
+  g_moe_layout_mismatches.store(mismatches, std::memory_order_release);
+}
 
 bool moe_routed_supported(QType t) { return moe_routed_name(t) != nullptr && mm_moe_name(t) != nullptr; }
 bool moe_shared_supported(QType t) { return moe_shared_name(t) != nullptr && mm_moe_name(t) != nullptr; }

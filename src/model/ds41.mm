@@ -461,10 +461,14 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
   }
   const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
+  const bool fused_router_init = env_int("MACSEEK_FUSED_ROUTER_INIT", 1) != 0;
+  const bool pred_q4 = env_int("MACSEEK_PRED_Q4", 1) != 0;
+  bool pred_done = false;
   {  // Router weights: use native BF16 buffers directly (zero extra RAM on BF16 packs like ISTA-DASLab GSQ-RCO);
      // for F32 packs whose low 16 bits are all zero, pack a bit-exact BF16 copy (halves 315 MB/tok DRAM reads).
      // Only widen BF16 router weights to F32 if the user explicitly disables BF16 routing (MACSEEK_ROUTER_BF16=0).
-    const size_t n_el = 384ull * 5120ull;
+    const int R = 384, C = 5120, nb = C / 32;
+    const size_t n_el = (size_t)R * (size_t)C;
     const bool router_bf16_en = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
     int n_bf16 = 0;
     std::vector<int> f32_layers;
@@ -472,12 +476,12 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     for (int l = 0; l < cfg_.n_layers; l++) {
       const W& gi = P.L[l].gate_inp;
       if (gi.t == QType::BF16) {
-        if (gi.rows != 384 || gi.cols != 5120) {
+        if (gi.rows != R || gi.cols != C) {
           fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d]\n", gi.rows, gi.cols);
           abort();
         }
         n_bf16++;
-      } else if (gi.t == QType::F32 && gi.rows == 384 && gi.cols == 5120) {
+      } else if (gi.t == QType::F32 && gi.rows == R && gi.cols == C) {
         f32_layers.push_back(l);
         f32_srcs.push_back((const uint32_t*)gi.b.cpu());
       }
@@ -498,8 +502,33 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       for (int l = 0; l < cfg_.n_layers; l++) {
         if (P.L[l].gate_inp.t == QType::BF16) P.L[l].gate_inp_bf16 = P.L[l].gate_inp.b;
       }
-      if (!f32_layers.empty() &&
-          router_layers_all_bf16_exact(f32_srcs.data(), (int)f32_srcs.size(), n_el, parallel_router_init)) {
+      if (fused_router_init && f32_layers.size() == (size_t)cfg_.n_layers) {
+        const size_t bb = pred_q4 ? 18 : 34;
+        const size_t rb = (size_t)nb * bb;
+        Buffer bf16_all = d.alloc(n_el * 2 * f32_layers.size(), "gate_inp_bf16", false);
+        Buffer pred_all = d.alloc(rb * R * cfg_.n_layers, "pred_w", false);
+        std::vector<const float*> f32_float_srcs(f32_layers.size());
+        for (size_t i = 0; i < f32_layers.size(); i++) {
+          f32_float_srcs[i] = (const float*)P.L[f32_layers[i]].gate_inp.b.cpu();
+        }
+        const bool all_exact = router_prepare_weights(f32_float_srcs.data(), (uint16_t*)bf16_all.cpu(),
+                                                      (uint8_t*)pred_all.cpu(), cfg_.n_layers, R, C, pred_q4,
+                                                      parallel_router_init);
+        if (all_exact) {
+          for (size_t i = 0; i < f32_layers.size(); i++) {
+            P.L[f32_layers[i]].gate_inp_bf16 = bf16_all.sub(i * n_el * 2, n_el * 2);
+          }
+        } else {
+          d.release(bf16_all);
+        }
+        P.pred_w.resize(cfg_.n_layers);
+        for (int l = 0; l < cfg_.n_layers; l++) {
+          W w; w.b = pred_all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
+          P.pred_w[l] = w;
+        }
+        pred_done = true;
+      } else if (!f32_layers.empty() &&
+                 router_layers_all_bf16_exact(f32_srcs.data(), (int)f32_srcs.size(), n_el, parallel_router_init)) {
         Buffer all = d.alloc(n_el * 2 * f32_layers.size(), "gate_inp_bf16", false);
         router_f32_to_bf16(f32_srcs.data(), (uint16_t*)all.cpu(), (int)f32_srcs.size(), n_el, parallel_router_init);
         for (size_t i = 0; i < f32_layers.size(); i++) {
@@ -508,8 +537,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       }
     }
   }
-  {  // Q4_0 (default) or Q8_0 router copies for next-layer prediction (100% output-invariant; Q4_0 halves DRAM + frees 39.3 MB RAM)
-    const bool pred_q4 = env_int("MACSEEK_PRED_Q4", 1) != 0;
+  if (!pred_done) {  // Q4_0 (default) or Q8_0 router copies for next-layer prediction (100% output-invariant; Q4_0 halves DRAM + frees 39.3 MB RAM)
     const int R = 384, C = 5120, nb = C / 32;
     const size_t bb = pred_q4 ? 18 : 34;
     const size_t rb = (size_t)nb * bb;
@@ -678,7 +706,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
     sc.cap = settle_cap;
     sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
-    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
+    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 1) != 0;
     ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
     breq.mem = ms0;
     budget = compute_arena_budget(breq);
