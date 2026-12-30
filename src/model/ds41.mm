@@ -305,9 +305,8 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
   };
   static constexpr const char* kReqF32[] = {
       "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-      "attn_sinks.weight",     "ffn_gate_inp.weight",  "exp_probs_b.bias",     "hc_attn_fn.weight",
-      "hc_attn_scale.weight",  "hc_attn_base.weight",  "hc_ffn_fn.weight",     "hc_ffn_scale.weight",
-      "hc_ffn_base.weight",
+      "attn_sinks.weight",     "exp_probs_b.bias",     "hc_attn_fn.weight",    "hc_attn_scale.weight",
+      "hc_attn_base.weight",   "hc_ffn_fn.weight",     "hc_ffn_scale.weight",  "hc_ffn_base.weight",
   };
 
   const Config cfg;
@@ -316,12 +315,9 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       if (!check_role(ln(l, s), true, check_linear)) return false;
     }
     for (const char* s : kReqF32) {
-      if (std::string(s) == "ffn_gate_inp.weight") {
-        if (!check_role(ln(l, s), true, check_router)) return false;
-      } else if (!check_role(ln(l, s), true, check_f32)) {
-        return false;
-      }
+      if (!check_role(ln(l, s), true, check_f32)) return false;
     }
+    if (!check_role(ln(l, "ffn_gate_inp.weight"), true, check_router)) return false;
     if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
 
     const bool kvsrc = cfg.is_kv_source(l);
@@ -465,50 +461,50 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
   }
   const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
-  {  // Some packs (e.g. ISTA-DASLab GSQ-RCO IQ2_XXS) store ffn_gate_inp as BF16; widen to F32 once at load.
-    int need = 0;
-    for (int l = 0; l < cfg_.n_layers; l++)
-      if (P.L[l].gate_inp && P.L[l].gate_inp.t == QType::BF16) need++;
-    if (need > 0) {
-      const size_t n_el = 384ull * 5120ull;
-      Buffer all = d.alloc(n_el * 4 * (size_t)need, "gate_inp_f32");
-      int slot = 0;
-      for (int l = 0; l < cfg_.n_layers; l++) {
-        W& gi = P.L[l].gate_inp;
-        if (!gi || gi.t != QType::BF16) continue;
+  {  // Router weights: use native BF16 buffers directly (zero extra RAM on BF16 packs like ISTA-DASLab GSQ-RCO);
+     // for F32 packs whose low 16 bits are all zero, pack a bit-exact BF16 copy (halves 315 MB/tok DRAM reads).
+     // Only widen BF16 router weights to F32 if the user explicitly disables BF16 routing (MACSEEK_ROUTER_BF16=0).
+    const size_t n_el = 384ull * 5120ull;
+    const bool router_bf16_en = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    int n_bf16 = 0;
+    std::vector<int> f32_layers;
+    std::vector<const uint32_t*> f32_srcs;
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const W& gi = P.L[l].gate_inp;
+      if (gi.t == QType::BF16) {
         if (gi.rows != 384 || gi.cols != 5120) {
           fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d]\n", gi.rows, gi.cols);
           abort();
         }
-        const uint16_t* src = (const uint16_t*)gi.b.cpu();
-        uint32_t* dst = (uint32_t*)all.cpu() + (size_t)slot * n_el;
-        for (size_t i = 0; i < n_el; i++) dst[i] = ((uint32_t)src[i]) << 16;
+        n_bf16++;
+      } else if (gi.t == QType::F32 && gi.rows == 384 && gi.cols == 5120) {
+        f32_layers.push_back(l);
+        f32_srcs.push_back((const uint32_t*)gi.b.cpu());
+      }
+    }
+    if (!router_bf16_en && n_bf16 > 0) {
+      Buffer all = d.alloc(n_el * 4 * (size_t)n_bf16, "gate_inp_f32", false);
+      int slot = 0;
+      for (int l = 0; l < cfg_.n_layers; l++) {
+        W& gi = P.L[l].gate_inp;
+        if (gi.t != QType::BF16) continue;
+        bf16_to_f32_layer((const uint16_t*)gi.b.cpu(), (uint32_t*)all.cpu() + (size_t)slot * n_el, n_el);
         gi.b = all.sub((size_t)slot * n_el * 4, n_el * 4);
         gi.t = QType::F32;
         slot++;
       }
       if (p_->weights_resident) d.add_resident({all});
-    }
-  }
-  {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
-    const size_t n_el = 384ull * 5120ull;
-    bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
-    std::vector<const uint32_t*> layer_srcs((size_t)cfg_.n_layers, nullptr);
-    for (int l = 0; l < cfg_.n_layers && all_bf16; l++) {
-      if (P.L[l].gate_inp.t != QType::F32 || P.L[l].gate_inp.rows != 384 || P.L[l].gate_inp.cols != 5120) {
-        all_bf16 = false;
-        break;
-      }
-      layer_srcs[l] = (const uint32_t*)P.L[l].gate_inp.b.cpu();
-    }
-    if (all_bf16) {
-      all_bf16 = router_layers_all_bf16_exact(layer_srcs.data(), cfg_.n_layers, n_el, parallel_router_init);
-    }
-    if (all_bf16) {
-      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16", false);
-      router_f32_to_bf16(layer_srcs.data(), (uint16_t*)all.cpu(), cfg_.n_layers, n_el, parallel_router_init);
+    } else if (router_bf16_en) {
       for (int l = 0; l < cfg_.n_layers; l++) {
-        P.L[l].gate_inp_bf16 = all.sub((size_t)l * n_el * 2, n_el * 2);
+        if (P.L[l].gate_inp.t == QType::BF16) P.L[l].gate_inp_bf16 = P.L[l].gate_inp.b;
+      }
+      if (!f32_layers.empty() &&
+          router_layers_all_bf16_exact(f32_srcs.data(), (int)f32_srcs.size(), n_el, parallel_router_init)) {
+        Buffer all = d.alloc(n_el * 2 * f32_layers.size(), "gate_inp_bf16", false);
+        router_f32_to_bf16(f32_srcs.data(), (uint16_t*)all.cpu(), (int)f32_srcs.size(), n_el, parallel_router_init);
+        for (size_t i = 0; i < f32_layers.size(); i++) {
+          P.L[f32_layers[i]].gate_inp_bf16 = all.sub(i * n_el * 2, n_el * 2);
+        }
       }
     }
   }
@@ -519,9 +515,14 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     const size_t rb = (size_t)nb * bb;
     Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w", false);
     P.pred_w.resize(cfg_.n_layers);
-    std::vector<const float*> layer_srcs((size_t)cfg_.n_layers, nullptr);
-    for (int l = 0; l < cfg_.n_layers; l++) layer_srcs[l] = (const float*)P.L[l].gate_inp.b.cpu();
-    router_quantize_pred(layer_srcs.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4, parallel_router_init);
+    std::vector<const void*> layer_srcs((size_t)cfg_.n_layers, nullptr);
+    std::vector<uint8_t> layer_bf16((size_t)cfg_.n_layers, 0);
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      layer_srcs[l] = P.L[l].gate_inp.b.cpu();
+      layer_bf16[l] = P.L[l].gate_inp.t == QType::BF16 ? 1 : 0;
+    }
+    router_quantize_pred_mixed(layer_srcs.data(), layer_bf16.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4,
+                               parallel_router_init);
     for (int l = 0; l < cfg_.n_layers; l++) {
       W w; w.b = all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
       P.pred_w[l] = w;

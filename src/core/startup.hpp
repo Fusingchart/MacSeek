@@ -37,14 +37,19 @@ bool router_layers_all_bf16_exact(const uint32_t* const* layer_srcs, int n_layer
 void f32_to_bf16_layer(const uint32_t* src, uint16_t* dst, size_t n_el);
 void router_f32_to_bf16(const uint32_t* const* layer_srcs, uint16_t* dst_all, int n_layers, size_t n_el,
                         bool parallel = true, int max_threads = 0);
+void bf16_to_f32_layer(const uint16_t* src, uint32_t* dst, size_t n_el);
 
 // IEEE-754 binary32 -> binary16 bit conversion (hardware __fp16 on Apple Silicon, bit-exact RNE fallback elsewhere).
 uint16_t f32_to_f16_bits(float v);
 
-// Quantize one [rows x cols] F32 router matrix into Q4_0 (18 B / 32 elems) or Q8_0 (34 B / 32 elems) blocks.
+// Quantize one [rows x cols] F32 or BF16 router matrix into Q4_0 (18 B / 32 elems) or Q8_0 (34 B / 32 elems) blocks.
 void quantize_router_pred_layer(const float* src, uint8_t* dst, int rows, int cols, bool pred_q4);
+void quantize_router_pred_layer_bf16(const uint16_t* src, uint8_t* dst, int rows, int cols, bool pred_q4);
 void router_quantize_pred(const float* const* layer_srcs, uint8_t* dst_all, int n_layers, int rows, int cols,
                           bool pred_q4, bool parallel = true, int max_threads = 0);
+void router_quantize_pred_mixed(const void* const* layer_srcs, const uint8_t* layer_is_bf16, uint8_t* dst_all,
+                                int n_layers, int rows, int cols, bool pred_q4, bool parallel = true,
+                                int max_threads = 0);
 
 // Map a routed-expert GType to its Metal kernel suffix (e.g. GType::MXFP4 -> "mxfp4"), or nullptr if unsupported.
 const char* routed_quant_kernel_name(GType t);

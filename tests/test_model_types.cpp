@@ -513,12 +513,20 @@ void test_validate_gguf_types() {
     CHECK(contains(err, "30"));
   }
 
-  // 18b. The router may be stored as BF16 and is widened to F32 at load.
+  // 18b. The router may be stored as F32 or BF16; other types must still be rejected.
   {
     auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_gate_inp.weight", GType::BF16);
     std::string err;
     CHECK(run(specs, 3, &err));
+  }
+  for (GType bad : {GType::F16, GType::Q8_0, GType::IQ1_S}) {
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.0.ffn_gate_inp.weight", bad);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.ffn_gate_inp.weight"));
+    CHECK(contains(err, type_name(bad)));
   }
 
   // 19. Missing required tensors (MoE, raw F32, and source-layer projections/norms).

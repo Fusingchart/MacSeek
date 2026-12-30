@@ -186,6 +186,10 @@ void router_f32_to_bf16(const uint32_t* const* layer_srcs, uint16_t* dst_all, in
   });
 }
 
+void bf16_to_f32_layer(const uint16_t* src, uint32_t* dst, size_t n_el) {
+  for (size_t i = 0; i < n_el; i++) dst[i] = ((uint32_t)src[i]) << 16;
+}
+
 uint16_t f32_to_f16_bits(float v) {
 #if defined(__aarch64__) && defined(__clang__)
   __fp16 h = (__fp16)v;
@@ -234,6 +238,28 @@ uint16_t f32_to_f16_bits(float v) {
 #endif
 }
 
+static inline void quantize_router_pred_block(const float* x, uint8_t* blk, bool pred_q4) {
+  float amax = 0.f;
+  for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
+  if (pred_q4) {
+    const float dd = amax / 7.f;
+    const float id = dd > 0.f ? 1.f / dd : 0.f;
+    const uint16_t h = f32_to_f16_bits(dd);
+    std::memcpy(blk, &h, 2);
+    for (int i = 0; i < 16; i++) {
+      const int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
+      const int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
+      blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
+    }
+  } else {
+    const float dd = amax / 127.f;
+    const float id = dd > 0.f ? 1.f / dd : 0.f;
+    const uint16_t h = f32_to_f16_bits(dd);
+    std::memcpy(blk, &h, 2);
+    for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
+  }
+}
+
 void quantize_router_pred_layer(const float* src, uint8_t* dst, int rows, int cols, bool pred_q4) {
   const int nb = cols / 32;
   const size_t bb = pred_q4 ? 18 : 34;
@@ -241,26 +267,26 @@ void quantize_router_pred_layer(const float* src, uint8_t* dst, int rows, int co
   for (int r = 0; r < rows; r++) {
     for (int b = 0; b < nb; b++) {
       const float* x = src + (size_t)r * (size_t)cols + (size_t)b * 32;
-      float amax = 0.f;
-      for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
       uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
-      if (pred_q4) {
-        const float dd = amax / 7.f;
-        const float id = dd > 0.f ? 1.f / dd : 0.f;
-        const uint16_t h = f32_to_f16_bits(dd);
-        std::memcpy(blk, &h, 2);
-        for (int i = 0; i < 16; i++) {
-          const int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
-          const int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
-          blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
-        }
-      } else {
-        const float dd = amax / 127.f;
-        const float id = dd > 0.f ? 1.f / dd : 0.f;
-        const uint16_t h = f32_to_f16_bits(dd);
-        std::memcpy(blk, &h, 2);
-        for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
+      quantize_router_pred_block(x, blk, pred_q4);
+    }
+  }
+}
+
+void quantize_router_pred_layer_bf16(const uint16_t* src, uint8_t* dst, int rows, int cols, bool pred_q4) {
+  const int nb = cols / 32;
+  const size_t bb = pred_q4 ? 18 : 34;
+  const size_t rb = (size_t)nb * bb;
+  float x[32];
+  for (int r = 0; r < rows; r++) {
+    for (int b = 0; b < nb; b++) {
+      const uint16_t* s = src + (size_t)r * (size_t)cols + (size_t)b * 32;
+      for (int i = 0; i < 32; i++) {
+        uint32_t u = ((uint32_t)s[i]) << 16;
+        std::memcpy(&x[i], &u, 4);
       }
+      uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
+      quantize_router_pred_block(x, blk, pred_q4);
     }
   }
 }
@@ -272,6 +298,21 @@ void router_quantize_pred(const float* const* layer_srcs, uint8_t* dst_all, int 
   const size_t layer_bytes = (size_t)(cols / 32) * bb * (size_t)rows;
   parallel_for_bounded((size_t)n_layers, parallel, max_threads, [&](size_t l) {
     quantize_router_pred_layer(layer_srcs[l], dst_all + l * layer_bytes, rows, cols, pred_q4);
+  });
+}
+
+void router_quantize_pred_mixed(const void* const* layer_srcs, const uint8_t* layer_is_bf16, uint8_t* dst_all,
+                                int n_layers, int rows, int cols, bool pred_q4, bool parallel, int max_threads) {
+  if (n_layers <= 0) return;
+  const size_t bb = pred_q4 ? 18 : 34;
+  const size_t layer_bytes = (size_t)(cols / 32) * bb * (size_t)rows;
+  parallel_for_bounded((size_t)n_layers, parallel, max_threads, [&](size_t l) {
+    uint8_t* dst = dst_all + l * layer_bytes;
+    if (layer_is_bf16 && layer_is_bf16[l]) {
+      quantize_router_pred_layer_bf16((const uint16_t*)layer_srcs[l], dst, rows, cols, pred_q4);
+    } else {
+      quantize_router_pred_layer((const float*)layer_srcs[l], dst, rows, cols, pred_q4);
+    }
   });
 }
 
