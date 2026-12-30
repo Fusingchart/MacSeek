@@ -37,16 +37,17 @@ static inline void q_gu_rows(device const uchar* G, device const uchar* U, uint 
   const ushort sub = lane % Q::LPB, slot = lane / Q::LPB;
   const uint nb = cols / Q::QK;
   for (int r = 0; r < NR; r++) { ag[r] = 0.f; au[r] = 0.f; }
+  ulong roff[NR];
+  _Pragma("unroll") for (int r = 0; r < NR; r++) roff[r] = (ulong)min(row0 + r, rows - 1) * row_bytes;
   for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
     float4 xr[Q::X4];
     Q::load_x(x + ib * Q::QK, sub, xr);
-    if constexpr (is_same<Q, QB_IQ2S>::value || is_same<Q, QB_IQ3XXS>::value ||
-                  is_same<Q, QB_IQ3S>::value || is_same<Q, QB_Q1_0>::value) {
+    const ulong boff = (ulong)ib * Q::BB;
+    if constexpr (Q::HAS_RAW_HDR) {
       typename Q::RawHdr hg[NR], hu[NR];
       _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
-        hg[r] = Q::load_raw(G + off, sub);
-        hu[r] = Q::load_raw(U + off, sub);
+        hg[r] = Q::load_raw(G + roff[r] + boff, sub);
+        hu[r] = Q::load_raw(U + roff[r] + boff, sub);
       }
       _Pragma("unroll") for (int r = 0; r < NR; r++) {
         ag[r] += Q::dot_raw(hg[r], sub, xr);
@@ -54,9 +55,8 @@ static inline void q_gu_rows(device const uchar* G, device const uchar* U, uint 
       }
     } else {
       for (int r = 0; r < NR; r++) {
-        const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
-        ag[r] += Q::dot(G + off, sub, xr);
-        au[r] += Q::dot(U + off, sub, xr);
+        ag[r] += Q::dot(G + roff[r] + boff, sub, xr);
+        au[r] += Q::dot(U + roff[r] + boff, sub, xr);
       }
     }
   }

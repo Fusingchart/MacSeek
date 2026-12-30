@@ -630,6 +630,19 @@ kernel void attn_topk_finalize(device const int* Ri [[buffer(0)]], device const 
 struct AttnIdxDec2Args {
   int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows;
 };
+// SIMD-ballot zero-coalesced accumulation into a 4096-bin histogram.
+inline void attn_hist_add_score(device atomic_uint* hist, float sc, bool valid, ushort t) {
+  const uint bin = attn_fkey(sc) >> 20;
+  const bool is_z = valid && (sc == 0.0f);
+  const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
+  if (is_z) {
+    if (uint(t & 31) == ctz(zmask))
+      atomic_fetch_add_explicit(&hist[bin], popcount(zmask), memory_order_relaxed);
+  } else if (valid) {
+    atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+  }
+}
+
 // grid (ceil(ceil(nvirt/64)/tiles_per_tg)), 128 threads. hist/bhist: device uint[4096] (zeroed by attn_topk_final).
 kernel void attn_idx_score_dec2(device const float* qraw [[buffer(0)]], device const float* wraw [[buffer(1)]],
                                 device const float2* tab [[buffer(2)]], device half* ikey [[buffer(3)]],
@@ -638,14 +651,14 @@ kernel void attn_idx_score_dec2(device const float* qraw [[buffer(0)]], device c
                                 constant AttnIdxDec2Args& a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
                                 ushort t [[thread_index_in_threadgroup]]) {
   threadgroup half Qs[ATTN_IH * ATTN_ID];
-  threadgroup float T[ATTN_IH * 64];
-  threadgroup atomic_uint lh[4096];
+  threadgroup float T[ATTN_IH * 65];
+  threadgroup float ws[ATTN_IH];
   {
     float v[32];
     attn_idx_prep_thread(qraw, tab, a.pos, a.actq, t, v);
     threadgroup half* d = Qs + (t >> 2) * ATTN_ID + (t & 3) * 32;
     for (int i = 0; i < 32; i++) d[i] = half(v[i]);
-    for (int b = t; b < 4096; b += 128) atomic_store_explicit(&lh[b], 0u, memory_order_relaxed);
+    if (t < ATTN_IH) ws[t] = wraw[t] * (1.0f / 64.0f);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(ATTN_ID, ATTN_IH));
@@ -663,18 +676,18 @@ kernel void attn_idx_score_dec2(device const float* qraw [[buffer(0)]], device c
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
       if (cT.is_valid_element(i)) {
         auto id = cT.get_multidimensional_index(i);
-        T[id[1] * 64 + id[0]] = max(cT[i], 0.0f) * (wraw[id[1]] * (1.0f / 64.0f));
+        T[id[1] * 65 + id[0]] = max(cT[i], 0.0f) * ws[id[1]];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < 64) {
       float s = 0;
-      for (int h = 0; h < ATTN_IH; h++) s += T[h * 64 + t];
+      for (int h = 0; h < ATTN_IH; h++) s += T[h * 65 + t];
       const int key = k0 + t;
       const bool valid = key < a.len;
       float sc = valid ? s : -INFINITY;
       if (key < a.nvirt) scores[key] = sc;
-      if (valid) atomic_fetch_add_explicit(&lh[attn_fkey(sc) >> 20], 1u, memory_order_relaxed);
+      attn_hist_add_score(hist, sc, valid, t);
       if (a.cand_src) {
         float bm = sc;
         bm = max(bm, simd_shuffle_xor(bm, 1)); bm = max(bm, simd_shuffle_xor(bm, 2)); bm = max(bm, simd_shuffle_xor(bm, 4));
@@ -686,11 +699,7 @@ kernel void attn_idx_score_dec2(device const float* qraw [[buffer(0)]], device c
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  for (int b = t; b < 4096; b += 128) {
-    uint v = atomic_load_explicit(&lh[b], memory_order_relaxed);
-    if (v) atomic_fetch_add_explicit(&hist[b], v, memory_order_relaxed);
+    if (tt + 1 < a.tiles_per_tg && k0 + 64 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -725,19 +734,6 @@ inline float attn_dec2_score_query(device half* Qi, int qrows, device const floa
     for (int h = 0; h < ATTN_IH; h++) s += T[h * 65 + t];
   }
   return s;
-}
-
-// SIMD-ballot zero-coalesced accumulation into a 4096-bin histogram.
-inline void attn_hist_add_score(device atomic_uint* hist, float sc, bool valid, ushort t) {
-  const uint bin = attn_fkey(sc) >> 20;
-  const bool is_z = valid && (sc == 0.0f);
-  const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
-  if (is_z) {
-    if (uint(t & 31) == ctz(zmask))
-      atomic_fetch_add_explicit(&hist[bin], popcount(zmask), memory_order_relaxed);
-  } else if (valid) {
-    atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
-  }
 }
 
 kernel void attn_idx_score_dec2_n(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
@@ -1225,17 +1221,9 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
       const bool valid = blk >= 0 && pos < a.len;
       float sc = valid ? s : -INFINITY;
       if (v < a.nvirt) scores[v] = sc;
-      const uint bin = attn_fkey(sc) >> 20;
-      const bool is_z = valid && (sc == 0.0f);
-      const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
-      if (is_z) {
-        if (uint(t & 31) == ctz(zmask))
-          atomic_fetch_add_explicit(&hist[bin], popcount(zmask), memory_order_relaxed);
-      } else if (valid) {
-        atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
-      }
+      attn_hist_add_score(hist, sc, valid, t);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tt + 1 < a.tiles_per_tg && k0 + 64 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
