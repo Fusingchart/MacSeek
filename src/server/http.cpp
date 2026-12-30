@@ -1324,6 +1324,7 @@ struct TextStream {
     }
     if (best != std::string::npos) {
       text.resize(best);
+      if (emitted > text.size()) emitted = text.size();
       stopped = true;
       return false;
     }
@@ -1538,8 +1539,16 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
       if (thinking && phase == 0 && tok == think_end_id) {
         // close the reasoning part: everything before </think> is reasoning
         ts.text += ts.dec.flush();
-        if (stream) pump(true);      // release the rest of the reasoning
+        const size_t reason_end = ts.text.size();
         ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
+        if (!ts.check()) {
+          if (stream) pump(true);
+          ts.emitted = content_start = ts.text.size();
+          return false;
+        }
+        if (stream && reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+        }
         ts.emitted = content_start = ts.text.size();
         phase = 1;
         return !stream || sse.ok();
@@ -1586,7 +1595,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         Value d = Value::object();
         d.set("tool_calls", std::move(tcs));
         sse.event(chunk_json(d, Value()));
-      } else {
+      } else if (ts.emitted < ts.text.size()) {
         send_delta("content", ts.text.substr(ts.emitted));  // malformed DSML: plain content
       }
     }

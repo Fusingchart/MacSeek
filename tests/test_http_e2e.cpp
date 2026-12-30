@@ -129,6 +129,7 @@ class MockBackend : public server::Backend {
                           const std::function<bool(int32_t)>& emit) override {
     last_prompt = prompt;
     last_params = p;
+    last_emitted_tokens.clear();
     call_count++;
     if (custom_gen) {
       last_return = custom_gen(prompt, p, emit);
@@ -140,6 +141,7 @@ class MockBackend : public server::Backend {
         last_return = server::Finish::Length;
         return last_return;
       }
+      last_emitted_tokens.push_back(tok);
       if (!emit(tok)) {
         last_return = server::Finish::Cancelled;
         return last_return;
@@ -165,6 +167,7 @@ class MockBackend : public server::Backend {
 
   // Captured state
   std::vector<int32_t> last_prompt;
+  std::vector<int32_t> last_emitted_tokens;
   server::GenParams last_params;
   int call_count = 0;
   server::Finish last_return = server::Finish::Stop;
@@ -944,6 +947,175 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK(n_content_deltas >= 2);
     CHECK(!reasoning_after_content);
     CHECK_EQ(fin, std::string("stop"));
+  }
+
+  // 3b. Stop sequence matching </think> and multi-token stop ending in </think> (streaming + non-streaming)
+  {
+    const int32_t think_end = tk.find_token(chat::kThinkEnd);
+    CHECK(think_end >= 0);
+
+    auto make_think_toks = [&](const std::string& reason, const std::string& ans, size_t* n_until_think_end) {
+      std::vector<int32_t> toks = tk.encode(reason, true, false);
+      toks.push_back(think_end);
+      if (n_until_think_end) *n_until_think_end = toks.size();
+      auto a = tk.encode(ans, true, false);
+      toks.insert(toks.end(), a.begin(), a.end());
+      toks.push_back(tk.eos());
+      return toks;
+    };
+
+    auto make_stop_req = [&](const std::string& stop_str, bool stream) {
+      json::Value rq = make_chat_req("solve", "thinking", stream);
+      json::Value stops = json::Value::array();
+      stops.push_back(json::Value(stop_str));
+      rq.set("stop", std::move(stops));
+      if (stream) {
+        json::Value so = json::Value::object();
+        so.set("include_usage", json::Value(true));
+        rq.set("stream_options", std::move(so));
+      }
+      return rq;
+    };
+
+    // Case A: "stop": ["</think>"] stops immediately at think_end with zero post-</think> tokens
+    size_t n_expected = 0;
+    be.set_reply_tokens(make_think_toks("step one. step two.", "final answer", &n_expected));
+
+    // Non-streaming
+    {
+      Resp r = http_req(port, "POST", "/v1/chat/completions", make_stop_req(chat::kThinkEnd, false).dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j = json::parse_or_null(r.body);
+      CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+      CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].str(), std::string("step one. step two."));
+      CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string(""));
+      CHECK_EQ(j["usage"]["completion_tokens"].as_int(), (int64_t)n_expected);
+      CHECK_EQ(be.last_emitted_tokens.size(), n_expected);
+      CHECK_EQ(be.last_emitted_tokens.back(), think_end);
+    }
+
+    // Streaming
+    {
+      Resp r = http_req(port, "POST", "/v1/chat/completions", make_stop_req(chat::kThinkEnd, true).dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      int64_t ct = -1;
+      for (const auto& e : ev) {
+        if (!e["usage"].is_null()) ct = e["usage"]["completion_tokens"].as_int();
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(fin, std::string("stop"));
+      CHECK_EQ(reasoning, std::string("step one. step two."));
+      CHECK_EQ(content, std::string(""));
+      CHECK_EQ(ct, (int64_t)n_expected);
+      CHECK_EQ(be.last_emitted_tokens.size(), n_expected);
+      CHECK_EQ(be.last_emitted_tokens.back(), think_end);
+    }
+
+    // Case B: Multi-token stop sequence ending in </think> ("done</think>") holds back "done" and stops at </think>
+    size_t n_expected_multi = 0;
+    be.set_reply_tokens(make_think_toks("working done", "final answer", &n_expected_multi));
+
+    // Non-streaming
+    {
+      Resp r = http_req(port, "POST", "/v1/chat/completions", make_stop_req("done</think>", false).dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j = json::parse_or_null(r.body);
+      CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+      CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].str(), std::string("working "));
+      CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string(""));
+      CHECK_EQ(j["usage"]["completion_tokens"].as_int(), (int64_t)n_expected_multi);
+      CHECK_EQ(be.last_emitted_tokens.size(), n_expected_multi);
+      CHECK_EQ(be.last_emitted_tokens.back(), think_end);
+    }
+
+    // Streaming
+    {
+      Resp r = http_req(port, "POST", "/v1/chat/completions", make_stop_req("done</think>", true).dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      int64_t ct = -1;
+      for (const auto& e : ev) {
+        if (!e["usage"].is_null()) ct = e["usage"]["completion_tokens"].as_int();
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(fin, std::string("stop"));
+      CHECK_EQ(reasoning, std::string("working "));
+      CHECK_EQ(content, std::string(""));
+      CHECK_EQ(ct, (int64_t)n_expected_multi);
+      CHECK_EQ(be.last_emitted_tokens.size(), n_expected_multi);
+      CHECK_EQ(be.last_emitted_tokens.back(), think_end);
+    }
+
+    // Case C: Stop sequence starting at </think> and continuing into phase 1 ("</think>foo") matches retroactively
+    // without desynchronizing ts.emitted or crashing substr
+    {
+      size_t n_until_end = 0;
+      be.set_reply_tokens(make_think_toks("thought", "foobar", &n_until_end));
+
+      Resp rn = http_req(port, "POST", "/v1/chat/completions", make_stop_req("</think>foo", false).dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+      CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string("thought"));
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string(""));
+      CHECK_EQ(jn["usage"]["completion_tokens"].as_int(), (int64_t)(n_until_end + 3));  // 'f', 'o', 'o'
+
+      Resp rs = http_req(port, "POST", "/v1/chat/completions", make_stop_req("</think>foo", true).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, fin;
+      int64_t ct = -1;
+      for (const auto& e : ev) {
+        if (!e["usage"].is_null()) ct = e["usage"]["completion_tokens"].as_int();
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(fin, std::string("stop"));
+      CHECK_EQ(reasoning, std::string("thought"));
+      CHECK_EQ(ct, (int64_t)(n_until_end + 3));
+    }
+
+    // Case D: Held-back partial stop prefix before </think> that does NOT match ("done</think>" with "working do")
+    // flushes the held-back reasoning slice without leaking </think> into reasoning_content
+    {
+      be.set_reply_tokens(make_think_toks("working do", "final answer", nullptr));
+      Resp rs = http_req(port, "POST", "/v1/chat/completions", make_stop_req("done</think>", true).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(fin, std::string("stop"));
+      CHECK_EQ(reasoning, std::string("working do"));
+      CHECK_EQ(content, std::string("final answer"));
+      CHECK(reasoning.find(chat::kThinkEnd) == std::string::npos);
+    }
   }
 
   // 4. DSML tool-call hold-back & tool_calls delta emission (streaming + non-streaming)
