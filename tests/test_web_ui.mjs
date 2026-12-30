@@ -356,6 +356,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
+  byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -375,6 +376,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const document = {
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
+    activeElement: null,
     execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
@@ -425,7 +427,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    matchMedia: (q) => ({ matches: Boolean(opts.mobile && String(q).includes("max-width: 860px")), addEventListener: () => {} }),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -453,10 +455,13 @@ function createHarness(initialMsgs = [], opts = {}) {
     console,
   });
 
+  for (const el of byId.values()) {
+    el.focus = () => { document.activeElement = el; };
+  }
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1789,4 +1794,70 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("restoreFocus skips hidden, disabled, and detached controls and banner dismissals restore focus without background theft", () => {
+  const h = createHarness();
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  const attach = h.byId.get("attach");
+  const exportJson = h.byId.get("export-json");
+
+  // Hidden ancestor (#storage-bar.hidden === true), disabled, and disconnected candidates are skipped.
+  attach.disabled = true;
+  const detached = { isConnected: false, focus() { throw new Error("must not focus detached"); } };
+  const focused = h.api.restoreFocus([detached, "#export-json", "#attach", "#input"]);
+  assert.equal(focused, input);
+  assert.equal(h.document.activeElement, input);
+  attach.disabled = false;
+
+  // Background clearTextNotice() / setAttachError("") must NOT steal focus from another control.
+  send.focus();
+  h.api.clearTextNotice();
+  h.api.setAttachError("");
+  assert.equal(h.document.activeElement, send);
+
+  // Explicit banner dismiss clicks move focus to #input or #export-json.
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  send.focus();
+  h.byId.get("text-attach-notice-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  // Dismissing #storage-warn reveals #storage-bar and focuses #export-json.
+  h.api.enterStorageFallback(new Error("IndexedDB unavailable"));
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.equal(h.document.activeElement, exportJson);
+});
+
+test("mobile Escape closes the settings drawer and focuses #togglesettings while #zoom-modal retains higher priority", () => {
+  const h = createHarness([], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile settings drawer.
+  toggle.click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // If #zoom-modal is open, Escape closes #zoom-modal first without closing the drawer.
+  zoomModal.classList.add("show");
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.classList.contains("show"), false);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Next Escape closes the mobile settings drawer and returns focus to #togglesettings.
+  let prevented = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
 });
