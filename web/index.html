@@ -596,17 +596,36 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     outline-offset: -2px;
   }
   .msg.user .who,
-  .alert {
+  .alert,
+  #budget-bar.overflow,
+  .tools-bar.invalid,
+  .schema-status.invalid {
     forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
     border-color: CanvasText;
     border-left: 4px solid Highlight;
   }
+  #budget-bar.overflow .budget-track {
+    forced-color-adjust: none;
+    background: Highlight;
+    border-color: HighlightText;
+  }
+  #budget-bar.overflow .budget-fill {
+    forced-color-adjust: none;
+    background: HighlightText;
+  }
+  .tools-bar.invalid button {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: HighlightText;
+  }
   #input:focus,
   .inline-edit:focus,
   .field input:focus,
-  textarea.box:focus {
+  textarea.box:focus,
+  .tc-input:focus {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
@@ -617,6 +636,10 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .seg button:focus-visible,
   .row-btns button:focus-visible,
   .schema-bar button:focus-visible,
+  .tools-bar button:focus-visible,
+  .tc-btn:focus-visible,
+  .tc-btn.ghost:focus-visible,
+  .tc-input:focus-visible,
   button.api:focus-visible,
   #attach-text:focus-visible,
   #attach:focus-visible,
@@ -637,7 +660,8 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   header .acts button[aria-expanded="true"]:focus-visible,
   header .acts button[aria-pressed="true"]:focus-visible,
   .tabs button[aria-selected="true"]:focus-visible,
-  .seg button[aria-pressed="true"]:focus-visible {
+  .seg button[aria-pressed="true"]:focus-visible,
+  .tools-bar.invalid button:focus-visible {
     outline: 2px solid HighlightText;
     outline-offset: -4px;
   }
