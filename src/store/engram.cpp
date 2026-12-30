@@ -28,6 +28,7 @@ EngramOptions EngramOptions::from_env() {
   o.mode = m == "4k" ? EngramReadMode::Page4K : m == "16k" ? EngramReadMode::Page16K : EngramReadMode::Exact;
   long mb = env_int("MACSEEK_ENGRAM_CACHE_MB", -1);
   if (mb >= 0) o.cache_bytes = (size_t)mb << 20;
+  o.cache_opt = env_bool("MACSEEK_ENGRAM_CACHE_OPT", o.cache_opt);
   return o;
 }
 
@@ -63,27 +64,37 @@ void EngramFetcher::init() {
   pool_ = std::make_unique<IoPool>(o_.threads, std::max<uint32_t>(o_.max_merge, 32768) + 16384);
   if (o_.cache_bytes >= (size_t)kWays * row_bytes_) {
     uint64_t sets = o_.cache_bytes / ((uint64_t)kWays * row_bytes_);
-    n_sets_ = 1; while (n_sets_ * 2 <= sets) n_sets_ *= 2;
+    if (o_.cache_opt) {
+      n_sets_ = sets;
+    } else {
+      n_sets_ = 1; while (n_sets_ * 2 <= sets) n_sets_ *= 2;
+    }
     keys_.assign(n_sets_ * kWays, 0);
     ages_.assign(n_sets_ * kWays, 0);
     data_.resize(n_sets_ * kWays * row_bytes_);
   }
-  locks_.reset(new std::mutex[kStripes]);
+  stripes_.reset(new Stripe[kStripes]);
 }
 
 EngramFetcher::~EngramFetcher() { pool_.reset(); }
 
 static inline uint64_t mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return x; }
 
+static inline uint64_t cache_set_for(uint64_t row, uint64_t n_sets, bool cache_opt) {
+  uint64_t h = mix(row);
+  return cache_opt ? (uint64_t)(((__uint128_t)h * n_sets) >> 64) : (h & (n_sets - 1));
+}
+
 bool EngramFetcher::cached(uint64_t row, void* out) {
   if (!n_sets_) return false;
-  uint64_t set = mix(row) & (n_sets_ - 1);
-  std::lock_guard<std::mutex> g(locks_[set % kStripes]);
+  uint64_t set = cache_set_for(row, n_sets_, o_.cache_opt);
+  Stripe& st = stripes_[set % kStripes];
+  std::lock_guard<std::mutex> g(st.mu);
   uint64_t* k = &keys_[set * kWays];
   for (int w = 0; w < kWays; w++)
     if (k[w] == row + 1) {
       memcpy(out, &data_[(set * kWays + w) * row_bytes_], row_bytes_);
-      ages_[set * kWays + w] = ++clock_;
+      ages_[set * kWays + w] = ++st.clock;
       return true;
     }
   return false;
@@ -91,12 +102,13 @@ bool EngramFetcher::cached(uint64_t row, void* out) {
 
 void EngramFetcher::cache_put(uint64_t row, const char* d) {
   if (!n_sets_) return;
-  uint64_t set = mix(row) & (n_sets_ - 1);
-  std::lock_guard<std::mutex> g(locks_[set % kStripes]);
+  uint64_t set = cache_set_for(row, n_sets_, o_.cache_opt);
+  Stripe& st = stripes_[set % kStripes];
+  std::lock_guard<std::mutex> g(st.mu);
   uint64_t* k = &keys_[set * kWays];
   uint32_t* a = &ages_[set * kWays];
   int victim = 0;
-  uint32_t now = ++clock_;
+  uint32_t now = ++st.clock;
   for (int w = 0; w < kWays; w++) {
     if (k[w] == row + 1) { a[w] = now; return; }
     if (k[w] == 0) { victim = w; break; }
@@ -107,9 +119,9 @@ void EngramFetcher::cache_put(uint64_t row, const char* d) {
 }
 
 void EngramFetcher::clear_cache() {
-  for (int i = 0; i < kStripes; i++) locks_[i].lock();
+  for (int i = 0; i < kStripes; i++) stripes_[i].mu.lock();
   std::fill(keys_.begin(), keys_.end(), 0);
-  for (int i = 0; i < kStripes; i++) locks_[i].unlock();
+  for (int i = 0; i < kStripes; i++) stripes_[i].mu.unlock();
 }
 
 EngramFetcher::Ticket EngramFetcher::fetch(const uint64_t* rows, size_t n, void* dst) {
