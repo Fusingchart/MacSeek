@@ -53,7 +53,8 @@ Options Options::from_env() {
   o.pf_fold_softmax = env_int("MACSEEK_ATTN_PF_FOLD", 1) != 0;
 
   o.pf_merge_filter = env_int("MACSEEK_ATTN_PF_MFILTER", 1) != 0;
-  o.pf2_qblock = (int)env_int("MACSEEK_ATTN_PF2_QBLOCK", o.pf2_qblock);
+  o.pf2_qblock = pf2_qblock_from_env(o.pf2_qblock);
+  o.pf2_packed = pf2_packed_from_env(o.pf2_packed);
   o.pf_idx_qblock = (int)env_int("MACSEEK_ATTN_PF_IDX_QBLOCK", o.pf_idx_qblock);
   return o;
 }
@@ -143,7 +144,8 @@ void init(State& s, const Options& o) {
   }
   if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
     // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-    const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+    const int pf2_qb = std::max(1, o.pf2_qblock);
+    const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
     s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
     if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
     s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
@@ -754,8 +756,10 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     // Folded two-pass attention, software-pipelined over query blocks of QB: stage j dispatches qprep(j),
     // scores(j-1), pv(j-2) with no barrier between them (they touch disjoint scratch sets j%2 / (j-1)%2), one barrier
     // per stage. Small blocks keep a block's gathered rows, P and Qh cache-resident between the two passes.
-    const int QB = std::min(s.opt.pf2_qblock, s.opt.max_chunk), nblk = (n + QB - 1) / QB;
+    const int QB = std::min(std::max(1, s.opt.pf2_qblock), s.opt.max_chunk), nblk = (n + QB - 1) / QB;
     const size_t qsz = (size_t)QB * kH * kD * 2, psz = (size_t)QB * kH * R * 2, msz = (size_t)QB * (R / 64) * kH * 8;
+    const char* scores_fn = s.opt.pf2_packed ? "attn_pf2_scores_packed" : "attn_pf2_scores";
+    const char* pv_fn = s.opt.pf2_packed ? "attn_pf2_pv_packed" : "attn_pf2_pv";
     auto args = [&](int b) {
       const int q0 = b * QB;
       return PfArgs{start + q0, std::min(QB, n - q0), q0, start, ntop, R, 1.0f / std::sqrt((float)kD)};
@@ -770,7 +774,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 1 && j - 1 < nblk) {
         const int b = j - 1;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_scores");
+        e.set_pipeline(scores_fn);
         e.set_buffer(0, s.pfQ.sub((b & 1) * qsz, qsz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(6, s.pfML.sub((b & 1) * msz, msz));
         e.set_value(7, a);
@@ -779,7 +783,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 2) {
         const int b = j - 2;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_pv");
+        e.set_pipeline(pv_fn);
         e.set_buffer(0, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, tab_of(s, L)); e.set_buffer(6, out); e.set_buffer(7, s.pfML.sub((b & 1) * msz, msz));
         e.set_buffer(8, sinks); e.set_value(9, a);
