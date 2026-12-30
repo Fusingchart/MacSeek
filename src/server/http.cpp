@@ -446,7 +446,8 @@ static const char* status_text(int code) {
 static bool send_response(int fd, int code, const std::string& body, bool keep_alive,
                           const std::string& cors_hdrs = "", int timeout_ms = -1,
                           const std::string& extra_hdrs = "",
-                          const char* ctype = "application/json") {
+                          const char* ctype = "application/json",
+                          bool send_body = true) {
   std::string h = "HTTP/1.1 " + std::to_string(code) + " " + status_text(code) + "\r\n";
   h += std::string("Content-Type: ") + ctype + "\r\n";
   h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -454,7 +455,8 @@ static bool send_response(int fd, int code, const std::string& body, bool keep_a
   h += extra_hdrs;
   h += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   h += "\r\n";
-  return send_str(fd, h, timeout_ms) && send_str(fd, body, timeout_ms);
+  if (!send_str(fd, h, timeout_ms)) return false;
+  return !send_body || send_str(fd, body, timeout_ms);
 }
 
 static std::string error_json(const std::string& msg, const char* type = "invalid_request_error",
@@ -1037,6 +1039,10 @@ void Server::serve_conn(int fd) {
 
 bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
   const int wto = cfg_.write_timeout_ms;
+  const bool send_body = (rq.method != "HEAD");
+  const bool is_get_or_head = (rq.method == "GET" || rq.method == "HEAD");
+  static constexpr const char* kAllowGetHead = "Allow: GET, HEAD, OPTIONS\r\n";
+  static constexpr const char* kAllowPost = "Allow: POST, OPTIONS\r\n";
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
     std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true) +
@@ -1046,21 +1052,33 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
   }
   const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
   if (rq.path == "/health" || rq.path == "/v1/health") {
-    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
+    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs, wto, "", "application/json",
+                         send_body);
   }
-  if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
+  if (rq.path == "/" || rq.path == "/index.html") {
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     std::string html;
     std::string ui_err;
     switch (read_ui_file(cfg_.ui_path, cfg_.max_ui_bytes, html, &ui_err)) {
       case UiReadResult::Ok:
         return send_response(fd, 200, html, keep_alive, cors_hdrs, wto, "Cache-Control: no-store\r\n",
-                             "text/html; charset=utf-8");
+                             "text/html; charset=utf-8", send_body);
       case UiReadResult::NotFound:
-        return send_response(fd, 404, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 404, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
       case UiReadResult::TooLarge:
-        return send_response(fd, 413, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 413, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
       case UiReadResult::Invalid:
-        return send_response(fd, 500, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 500, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
     }
   }
   if (!cfg_.api_key.empty()) {
@@ -1071,13 +1089,21 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     }
     if (!authorized) {
       return send_response(fd, 401, error_json("missing or invalid API key", "authentication_error"), keep_alive,
-                           cors_hdrs, wto, "WWW-Authenticate: Bearer\r\n");
+                           cors_hdrs, wto, "WWW-Authenticate: Bearer\r\n", "application/json", send_body);
     }
   }
   if (rq.path == "/v1/stats" || rq.path == "/stats") {
-    return send_response(fd, 200, be_.status_json(), keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
+    return send_response(fd, 200, be_.status_json(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/props" || rq.path == "/v1/props") {
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     const BackendCapabilities cap = be_.capabilities();
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
@@ -1115,10 +1141,13 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
         if (!r.has(kv.first)) r.set(kv.first, std::move(kv.second));
       }
     }
-    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
-    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     Value m = Value::object();
     m.set("id", Value(cfg_.model_name));
     m.set("object", Value("model"));
@@ -1129,21 +1158,31 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
     Value r = Value::object();
     r.set("object", Value("list"));
     r.set("data", std::move(data));
-    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/v1/tokenize" || rq.path == "/tokenize") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_tokenize(fd, rq, keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_chat(fd, rq, keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/completions" || rq.path == "/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_completion(fd, rq, keep_alive, cors_hdrs);
   }
-  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, cors_hdrs, wto);
+  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, cors_hdrs, wto, "",
+                       "application/json", send_body);
 }
 
 namespace {

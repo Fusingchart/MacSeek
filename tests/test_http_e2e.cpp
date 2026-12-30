@@ -202,7 +202,7 @@ std::string lower_copy(std::string s) {
   return s;
 }
 
-bool read_resp(int fd, std::string& buf, Resp& r) {
+bool read_resp(int fd, std::string& buf, Resp& r, bool expect_body = true) {
   auto fill = [&]() {
     char tmp[8192];
     ssize_t k;
@@ -217,6 +217,10 @@ bool read_resp(int fd, std::string& buf, Resp& r) {
   r.headers = buf.substr(0, he);
   r.status = r.headers.size() >= 12 ? atoi(r.headers.c_str() + 9) : 0;
   buf.erase(0, he + 4);
+  if (!expect_body) {
+    r.body.clear();
+    return true;
+  }
   std::string lh = lower_copy(r.headers);
   if (lh.find("transfer-encoding: chunked") != std::string::npos) {
     r.body.clear();
@@ -251,7 +255,7 @@ Resp http_req(int port, const std::string& method, const std::string& path, cons
                     "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
   server::send_all(fd, req.data(), req.size());
   std::string buf;
-  read_resp(fd, buf, r);
+  read_resp(fd, buf, r, method != "HEAD");
   ::close(fd);
   return r;
 }
@@ -634,13 +638,88 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
       CHECK_EQ(json::parse_or_null(pa.body)["choices"][0]["text"].str(), std::string("ok"));
     }
 
-    // 405 Method Not Allowed on wrong verbs
-    CHECK_EQ(http_req(port, "POST", "/v1/models").status, 405);
-    CHECK_EQ(http_req(port, "POST", "/models").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/v1/chat/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/chat/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/v1/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/completions").status, 405);
+    // 405 Method Not Allowed on wrong verbs, with RFC 9110 Allow header
+    auto check_405 = [&](const std::string& method, const std::string& path, const std::string& expected_allow) {
+      Resp r = http_req(port, method, path);
+      CHECK_EQ(r.status, 405);
+      std::string lh = lower_copy(r.headers);
+      CHECK(lh.find("allow: " + lower_copy(expected_allow)) != std::string::npos);
+    };
+    for (const char* path : {"/health", "/v1/health", "/stats", "/v1/stats", "/props", "/v1/props",
+                             "/v1/models", "/models"}) {
+      check_405("POST", path, "GET, HEAD, OPTIONS");
+    }
+    for (const char* path : {"/v1/tokenize", "/tokenize", "/v1/chat/completions", "/chat/completions",
+                             "/v1/completions", "/completions"}) {
+      check_405("GET", path, "POST, OPTIONS");
+      check_405("HEAD", path, "POST, OPTIONS");
+    }
+
+    // Pipelined HEAD /health followed by GET /v1/models on one keep-alive socket:
+    // HEAD must send Content-Length and zero body bytes so keep-alive framing stays synchronized.
+    {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string reqs = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                         "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, reqs.data(), reqs.size()));
+      std::string buf;
+      Resp r1, r2;
+      CHECK(read_resp(fd, buf, r1, false));
+      CHECK_EQ(r1.status, 200);
+      CHECK(lower_copy(r1.headers).find("content-length: 16") != std::string::npos);
+      CHECK(r1.body.empty());
+      CHECK(read_resp(fd, buf, r2, true));
+      CHECK_EQ(r2.status, 200);
+      CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+      auto mj = json::parse_or_null(r2.body);
+      CHECK_EQ(mj["object"].str(), std::string("list"));
+      CHECK_EQ(mj["data"][0]["id"].str(), std::string("route-model"));
+      ::close(fd);
+    }
+
+    // HEAD on /stats, /props, /v1/models, and error routes (/nonexistent, /v1/chat/completions):
+    // verify zero body bytes on the wire and matching Content-Length.
+    auto check_head_zero_body = [&](const std::string& path, int expected_status,
+                                    const std::string& expected_extra_hdr = "",
+                                    size_t expected_cl = 0) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string req = "HEAD " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, req.data(), req.size()));
+      std::string buf;
+      Resp r;
+      CHECK(read_resp(fd, buf, r, false));
+      // Drain until EOF; a compliant HEAD response must send zero bytes after \r\n\r\n.
+      char tmp[1024];
+      ssize_t k;
+      while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0 || (k < 0 && errno == EINTR)) {
+        if (k > 0) buf.append(tmp, (size_t)k);
+      }
+      ::close(fd);
+      CHECK_EQ(r.status, expected_status);
+      CHECK(buf.empty());
+      std::string lh = lower_copy(r.headers);
+      size_t p = lh.find("content-length:");
+      CHECK(p != std::string::npos);
+      size_t cl = strtoul(lh.c_str() + p + 15, nullptr, 10);
+      if (expected_cl > 0) {
+        CHECK_EQ(cl, expected_cl);
+      } else {
+        CHECK(cl > 0);
+      }
+      if (!expected_extra_hdr.empty()) {
+        CHECK(lh.find(lower_copy(expected_extra_hdr)) != std::string::npos);
+      }
+    };
+    for (const char* path : {"/health", "/v1/health", "/stats", "/v1/stats", "/props", "/v1/props",
+                             "/v1/models", "/models"}) {
+      Resp gr = http_req(port, "GET", path);
+      CHECK_EQ(gr.status, 200);
+      check_head_zero_body(path, 200, "", gr.body.size());
+    }
+    check_head_zero_body("/nonexistent", 404);
+    check_head_zero_body("/v1/chat/completions", 405, "allow: post, options");
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);
@@ -648,7 +727,7 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     srv.stop();
   }
 
-  // 2. Server with valid temp ui_path -> GET / and GET /index.html return 200 with HTML content
+  // 2. Server with valid temp ui_path -> GET/HEAD / and /index.html return 200 with HTML content
   {
     std::string ui_file = "/tmp/macseek_test_ui_" + std::to_string((long)getpid()) + ".html";
     const std::string html = "<!doctype html><html><body>MacSeek Test UI</body></html>";
@@ -676,10 +755,62 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
       CHECK(lh.find("content-type: text/html; charset=utf-8") != std::string::npos);
       CHECK(lh.find("cache-control: no-store") != std::string::npos);
       CHECK_EQ(r.body, html);
+
+      // HEAD on / and /index.html returns 200 with matching Content-Length and zero body bytes
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string hreq = std::string("HEAD ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, hreq.data(), hreq.size()));
+      std::string buf;
+      Resp hr;
+      CHECK(read_resp(fd, buf, hr, false));
+      char tmp[1024];
+      ssize_t k;
+      while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0 || (k < 0 && errno == EINTR)) {
+        if (k > 0) buf.append(tmp, (size_t)k);
+      }
+      ::close(fd);
+      CHECK_EQ(hr.status, 200);
+      CHECK(buf.empty());
+      std::string hlh = lower_copy(hr.headers);
+      CHECK(hlh.find("content-type: text/html; charset=utf-8") != std::string::npos);
+      CHECK(hlh.find("content-length: " + std::to_string(html.size())) != std::string::npos);
     }
 
-    // Non-GET to / falls through to 404
-    CHECK_EQ(http_req(port, "POST", "/").status, 404);
+    // Non-GET/HEAD to / and /index.html returns 405 with Allow header
+    for (const char* path : {"/", "/index.html"}) {
+      Resp pr = http_req(port, "POST", path);
+      CHECK_EQ(pr.status, 405);
+      CHECK(lower_copy(pr.headers).find("allow: get, head, options") != std::string::npos);
+    }
+
+    srv.stop();
+  }
+
+  // 2b. HEAD on auth-protected route without API key returns 401 with zero body bytes
+  {
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.api_key = "secret-key";
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string reqs = "HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                       "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, reqs.data(), reqs.size()));
+    std::string buf;
+    Resp r1, r2;
+    CHECK(read_resp(fd, buf, r1, false));
+    CHECK_EQ(r1.status, 401);
+    CHECK(lower_copy(r1.headers).find("www-authenticate: bearer") != std::string::npos);
+    CHECK(read_resp(fd, buf, r2, false));
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+    ::close(fd);
 
     srv.stop();
   }
