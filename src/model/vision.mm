@@ -14,7 +14,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <string_view>
 
 #include "core/env.hpp"
@@ -501,7 +504,14 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
     return nullptr;
   }
   Timer t;
-  Gguf g(mmproj_path);
+  std::unique_ptr<Gguf> gp;
+  try {
+    gp = std::make_unique<Gguf>(mmproj_path);
+  } catch (const std::exception& e) {
+    if (err) *err = std::string("failed to parse mmproj GGUF: ") + e.what();
+    return nullptr;
+  }
+  const Gguf& g = *gp;
   auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
   ve->path_ = mmproj_path;
   const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
@@ -548,34 +558,63 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   const size_t PC = (size_t)ve->patch_cols_pad_;
 
   // Single 256-byte-aligned resident Metal weight buffer for all ViT + projector tensors
+  constexpr size_t kMaxVisionWeightBytes = 8ull << 30;  // 8 GiB (~7x headroom over ~1.1 GiB 32-layer projector)
+  auto mul_bytes = [](std::initializer_list<size_t> factors, size_t& out) -> bool {
+    size_t prod = 1;
+    for (size_t f : factors) {
+      if (f != 0 && prod > std::numeric_limits<size_t>::max() / f) return false;
+      prod *= f;
+    }
+    out = prod;
+    return true;
+  };
   size_t total_bytes = 0;
-  auto reserve = [&](size_t bytes) -> size_t {
-    size_t off = total_bytes;
-    total_bytes += align256(bytes);
+  bool size_ok = true;
+  auto reserve = [&](std::initializer_list<size_t> factors) -> size_t {
+    if (!size_ok) return 0;
+    size_t bytes = 0;
+    if (!mul_bytes(factors, bytes) || bytes > std::numeric_limits<size_t>::max() - 255) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t aligned = align256(bytes);
+    if (aligned > kMaxVisionWeightBytes || total_bytes > kMaxVisionWeightBytes - aligned) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t off = total_bytes;
+    total_bytes += aligned;
     return off;
   };
-  const size_t off_patch_w = reserve(D * PC * 4);
-  const size_t off_patch_b = reserve(D * 4);
-  const size_t off_post_ln = reserve(D * 4);
-  const size_t off_mm1_w   = reserve(PD * (D * R * R) * 2);
-  const size_t off_mm1_b   = reserve(PD * 4);
-  const size_t off_mm2_w   = reserve(PD * PD * 2);
-  const size_t off_mm2_b   = reserve(PD * 4);
-  const size_t off_start   = reserve(PD * 4);
-  const size_t off_end     = reserve(PD * 4);
-  const size_t off_nl      = reserve(PD * 4);
+  const size_t off_patch_w = reserve({D, PC, 4});
+  const size_t off_patch_b = reserve({D, 4});
+  const size_t off_post_ln = reserve({D, 4});
+  const size_t off_mm1_w   = reserve({PD, D, R, R, 2});
+  const size_t off_mm1_b   = reserve({PD, 4});
+  const size_t off_mm2_w   = reserve({PD, PD, 2});
+  const size_t off_mm2_b   = reserve({PD, 4});
+  const size_t off_start   = reserve({PD, 4});
+  const size_t off_end     = reserve({PD, 4});
+  const size_t off_nl      = reserve({PD, 4});
 
   struct BlkOff { size_t ln1, qkv_w, qkv_b, out_w, out_b, ln2, gu_w, down_w; };
   std::vector<BlkOff> bo((size_t)ve->n_layers_);
   for (int l = 0; l < ve->n_layers_; l++) {
-    bo[(size_t)l].ln1   = reserve(D * 4);
-    bo[(size_t)l].qkv_w = reserve(3 * D * D * 2);
-    bo[(size_t)l].qkv_b = reserve(3 * D * 4);
-    bo[(size_t)l].out_w = reserve(D * D * 2);
-    bo[(size_t)l].out_b = reserve(D * 4);
-    bo[(size_t)l].ln2   = reserve(D * 4);
-    bo[(size_t)l].gu_w  = reserve(2 * I * D * 2);
-    bo[(size_t)l].down_w = reserve(D * I * 2);
+    bo[(size_t)l].ln1    = reserve({D, 4});
+    bo[(size_t)l].qkv_w  = reserve({3, D, D, 2});
+    bo[(size_t)l].qkv_b  = reserve({3, D, 4});
+    bo[(size_t)l].out_w  = reserve({D, D, 2});
+    bo[(size_t)l].out_b  = reserve({D, 4});
+    bo[(size_t)l].ln2    = reserve({D, 4});
+    bo[(size_t)l].gu_w   = reserve({2, I, D, 2});
+    bo[(size_t)l].down_w = reserve({D, I, 2});
+  }
+  if (!size_ok) {
+    if (err) {
+      *err = "mmproj weight buffer exceeds maximum supported size (" +
+             std::to_string(kMaxVisionWeightBytes >> 30) + " GiB)";
+    }
+    return nullptr;
   }
 
   auto& dev = Device::get();
@@ -793,8 +832,8 @@ void VisionEncoder::plan_grid(int width, int height, int& n_llm_h, int& n_llm_w,
       best_w = (max_n_token_ - 3) * cell;
     } else {
       const double beta = std::min(std::floor(max_w_f) * cell / (double)w, std::floor(max_h_f) * cell / (double)h);
-      best_h = (int)std::floor((double)h * beta / p) * p;
-      best_w = (int)std::floor((double)w * beta / p) * p;
+      best_h = std::max(p, (int)std::floor((double)h * beta / p) * p);
+      best_w = std::max(p, (int)std::floor((double)w * beta / p) * p);
     }
     llm_grid(best_h, best_w, n_llm_h, n_llm_w);
   }
@@ -837,6 +876,12 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
     }
     if (!check_allowed_image_source_uti(src, err)) {
       CFRelease(src);
+      return false;
+    }
+    if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
+        CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+      CFRelease(src);
+      if (err) *err = "truncated or incomplete image data";
       return false;
     }
     CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)dec_opts);
