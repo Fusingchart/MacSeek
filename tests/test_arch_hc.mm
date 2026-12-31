@@ -213,6 +213,73 @@ static bool exact_vs_n1_layer0_decode(const HcData& w, arch_test::Rng& r, const 
   return okm && okx;
 }
 
+// Prefill fused FP16 variant (arch_hc_post_pre_n_f16): verify x_out16 == half(x_out) bit-exactly for both
+// x_out16-only and dual (x_out + x_out16) modes against untouched default arch_hc_post_pre_n.
+static bool prefill_f16_exact(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 19;
+  std::vector<float> h(n * 20480), xs(n * 5120), mp(n * 24);
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  r.fill_normal(xs.data(), xs.size(), 1.0f);
+  for (int t = 0; t < n; t++) {
+    float* m = &mp[t * 24];
+    for (int j = 0; j < 4; j++) m[j] = r.uniform(0.f, 1.f);
+    for (int j = 0; j < 4; j++) m[4 + j] = r.uniform(0.f, 2.f);
+    for (int j = 0; j < 16; j++) m[8 + j] = r.uniform(0.f, 0.5f);
+  }
+  Buffer bh = up(h), bxs = up(xs), bmp = up(mp), bfn = up(w.fn), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bho_base = d.alloc(h.size() * 4), bmo_base = d.alloc(n * 24 * 4), bxo_base = d.alloc(n * 5120 * 4);
+  Buffer bho_f16 = d.alloc(h.size() * 4), bmo_f16 = d.alloc(n * 24 * 4), bxo_f16 = d.alloc(n * 5120 * 2);
+  Buffer bho_dual = d.alloc(h.size() * 4), bmo_dual = d.alloc(n * 24 * 4), bxo_dual = d.alloc(n * 5120 * 4), bxo_dual16 = d.alloc(n * 5120 * 2);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho_base; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo_base; a.x_out = bxo_base; a.n = n;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho_f16; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo_f16; a.x_out16 = bxo_f16; a.n = n;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho_dual; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo_dual; a.x_out = bxo_dual; a.x_out16 = bxo_dual16; a.n = n;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const float* base_x = (const float*)bxo_base.cpu();
+  const uint16_t* got16 = (const uint16_t*)bxo_f16.cpu();
+  const uint16_t* dual16 = (const uint16_t*)bxo_dual16.cpu();
+  bool ok16 = true, ok_dual16 = true;
+  for (size_t i = 0; i < (size_t)n * 5120; i++) {
+    _Float16 exp_h = (_Float16)base_x[i];
+    uint16_t exp_bits;
+    memcpy(&exp_bits, &exp_h, 2);
+    if (got16[i] != exp_bits) ok16 = false;
+    if (dual16[i] != exp_bits) ok_dual16 = false;
+  }
+  const bool ok_h = memcmp(bho_base.cpu(), bho_f16.cpu(), h.size() * 4) == 0 &&
+                    memcmp(bho_base.cpu(), bho_dual.cpu(), h.size() * 4) == 0;
+  const bool ok_m = memcmp(bmo_base.cpu(), bmo_f16.cpu(), n * 24 * 4) == 0 &&
+                    memcmp(bmo_base.cpu(), bmo_dual.cpu(), n * 24 * 4) == 0;
+  const bool ok_dual32 = memcmp(bxo_base.cpu(), bxo_dual.cpu(), n * 5120 * 4) == 0;
+  printf("HC prefill arch_hc_post_pre_n_f16 bit-exact vs baseline (n=%d): h=%s mix=%s x16=%s dual32=%s dual16=%s\n",
+         n, ok_h ? "ok" : "FAIL", ok_m ? "ok" : "FAIL", ok16 ? "ok" : "FAIL", ok_dual32 ? "ok" : "FAIL",
+         ok_dual16 ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bxs, &bmp, &bfn, &bsc, &bba, &bnw, &bho_base, &bmo_base, &bxo_base, &bho_f16, &bmo_f16,
+                    &bxo_f16, &bho_dual, &bmo_dual, &bxo_dual, &bxo_dual16})
+    d.release(*b);
+  return ok_h && ok_m && ok16 && ok_dual32 && ok_dual16;
+}
+
 // Runs one hc_step for n tokens on GPU and CPU and compares.
 static bool run_case(const char* name, const HcData& w, int n, bool post, bool mixes, arch_test::Rng& r,
                      const arch::Scratch& s, const std::vector<float>* h_given = nullptr, bool pre = true,
@@ -365,6 +432,7 @@ int main() {
   arch::options().hc_prefill_mma8 = false;
   ok &= run_case("prefill mma no-post", w, 64, false, true, r, s);
   ok &= run_case("prefill post-only", w, 19, true, false, r, s, nullptr, false);
+  ok &= prefill_f16_exact(w, r, s);
   arch::options().hc_prefill_rows = true;
   ok &= run_case("prefill rows", w, 37, true, true, r, s);
   arch::options().hc_prefill_rows = false;

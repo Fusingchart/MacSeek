@@ -46,6 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;
@@ -54,7 +55,8 @@ Options Options::from_env() {
   o.pf_fold_softmax = env_int("MACSEEK_ATTN_PF_FOLD", 1) != 0;
 
   o.pf_merge_filter = env_int("MACSEEK_ATTN_PF_MFILTER", 1) != 0;
-  o.pf2_qblock = (int)env_int("MACSEEK_ATTN_PF2_QBLOCK", o.pf2_qblock);
+  o.pf2_qblock = pf2_qblock_from_env(o.pf2_qblock);
+  o.pf2_packed = pf2_packed_from_env(o.pf2_packed);
   o.pf_idx_qblock = (int)env_int("MACSEEK_ATTN_PF_IDX_QBLOCK", o.pf_idx_qblock);
   return o;
 }
@@ -138,6 +140,7 @@ void init(State& s, const Options& o) {
   const bool batch_probes = env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) != 0;
   const bool need_pf2 = o.pf_mpp && o.pf_fold_softmax && nmax > 1;
   const bool need_idx = o.pf_score_reg;
+  const int pf2_qb = std::max(1, o.pf2_qblock);
   if (batch_probes) {
     Buffer pf2_r, idx_qa, idx_kb, idx_r;
     q::MoeLayoutProbe moe_probe;
@@ -174,7 +177,7 @@ void init(State& s, const Options& o) {
     }
     if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
       // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
       s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
       if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
       s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
@@ -200,7 +203,7 @@ void init(State& s, const Options& o) {
     }
     if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
       // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
       s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
       if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
       s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
@@ -346,12 +349,15 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
   if (s.opt.dec_fast_index && nvirt > 0) {
     static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+    static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
     static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
     static void* p_comp = Device::get().pipeline("attn_topk_compact");
     static void* p_fin = Device::get().pipeline("attn_topk_final");
-    const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+    const bool use_list_opt = lm && s.opt.dec_list_opt;
+    const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+    const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
     IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-    e.set_pipeline(lm ? p_dec2_l : p_dec2);
+    e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
     e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
     e.set_buffer(4, s.dec_scores);
     if (lm) e.set_buffer(5, s.cand_list); else e.set_buffer(5, s.dec_bscores);
@@ -416,6 +422,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int r = ratio_of(L), sl = src_slot(kv_source_of(L));
   const bool lm = uses_cand(L), cs = is_cand_source(L);
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+  static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
   static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
@@ -537,12 +544,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.barrier();
       return;
     } else {
+      const bool use_list_opt = lm && s.opt.dec_list_opt;
       for (int t = 0; t < n; t++) {
         const int pos = start + t;
         const int len = (pos + 1) / r;
         const int nblocks = (len + kCandBS - 1) / kCandBS;
         const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
-        const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+        const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+        const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
         const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
         const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
         const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
@@ -550,7 +559,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
         const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
         const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
         IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-        e.set_pipeline(lm ? p_dec2_l : p_dec2);
+        e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
         e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
         e.set_buffer(4, sc_t);
         if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
@@ -812,8 +821,10 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     // Folded two-pass attention, software-pipelined over query blocks of QB: stage j dispatches qprep(j),
     // scores(j-1), pv(j-2) with no barrier between them (they touch disjoint scratch sets j%2 / (j-1)%2), one barrier
     // per stage. Small blocks keep a block's gathered rows, P and Qh cache-resident between the two passes.
-    const int QB = std::min(s.opt.pf2_qblock, s.opt.max_chunk), nblk = (n + QB - 1) / QB;
+    const int QB = std::min(std::max(1, s.opt.pf2_qblock), s.opt.max_chunk), nblk = (n + QB - 1) / QB;
     const size_t qsz = (size_t)QB * kH * kD * 2, psz = (size_t)QB * kH * R * 2, msz = (size_t)QB * (R / 64) * kH * 8;
+    const char* scores_fn = s.opt.pf2_packed ? "attn_pf2_scores_packed" : "attn_pf2_scores";
+    const char* pv_fn = s.opt.pf2_packed ? "attn_pf2_pv_packed" : "attn_pf2_pv";
     auto args = [&](int b) {
       const int q0 = b * QB;
       return PfArgs{start + q0, std::min(QB, n - q0), q0, start, ntop, R, 1.0f / std::sqrt((float)kD)};
@@ -828,7 +839,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 1 && j - 1 < nblk) {
         const int b = j - 1;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_scores");
+        e.set_pipeline(scores_fn);
         e.set_buffer(0, s.pfQ.sub((b & 1) * qsz, qsz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(6, s.pfML.sub((b & 1) * msz, msz));
         e.set_value(7, a);
@@ -837,7 +848,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 2) {
         const int b = j - 2;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_pv");
+        e.set_pipeline(pv_fn);
         e.set_buffer(0, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, tab_of(s, L)); e.set_buffer(6, out); e.set_buffer(7, s.pfML.sub((b & 1) * msz, msz));
         e.set_buffer(8, sinks); e.set_value(9, a);

@@ -2,7 +2,10 @@
 // Attention module host API (MacSeek). See docs/modules/attn.md for layouts, semantics and numbers.
 // All encode_* functions only encode into the given Enc (no commit / wait). They insert the barriers they need
 // internally and end with a barrier, so outputs are safe to consume by the next dispatch.
+#include <cerrno>
+#include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 #include "core/metal.hpp"
@@ -31,6 +34,8 @@ struct Options {
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
+  bool dec_list_opt = false;   // opt-in 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline, 1: opt-in).
+                               // env MACSEEK_IDX_DEC_LIST_OPT
   int dec_cand_cap = 32768;    // candidate capacity of the decode compaction (overflow -> exact fallback)
   bool pf_cand_union = true;  // prefill layers 24..36 score only the per-tile union of candidate blocks (0: dense
                               // scoring of all keys + mask). env MACSEEK_ATTN_PF_UNION
@@ -44,12 +49,37 @@ struct Options {
                                 // P = exp(S - m_tile) half; no f32 score matrix / softmax dispatch). env MACSEEK_ATTN_PF_FOLD
   bool pf_merge_filter = true;  // prefill running top-k merge (k=512): only chunk elements above the running minimum
                                 // are compacted and merged (exact). env MACSEEK_ATTN_PF_MFILTER
-  int pf2_qblock = 64;   // folded path: queries per pipelined block (2 scratch sets of ~150 KB/query). env MACSEEK_ATTN_PF2_QBLOCK
+  int pf2_qblock = 64;   // folded path: queries per pipelined block (2 scratch sets of ~150 KB/query; 16 or 24 for SLC). env MACSEEK_ATTN_PF2_QBLOCK
+  bool pf2_packed = false;  // folded path: <= 16 KiB threadgroup SRAM variants (attn_pf2_scores_packed / attn_pf2_pv_packed). env MACSEEK_ATTN_PF2_PACKED
   int pf_idx_qblock = 256;  // prefill candidate-union layers: score/merge per block of this many queries, 2 blocks in
                             // flight (score rows stay cache-resident; 0: whole chunk). env MACSEEK_ATTN_PF_IDX_QBLOCK
   int pf_heads_tg = 8;     // heads per sparse-attention threadgroup, prefill (8: 128 threads | 16: 256 threads). env MACSEEK_ATTN_PF_HEADS
   static Options from_env();
 };
+
+// Portable parsers for MACSEEK_ATTN_PF2_PACKED and MACSEEK_ATTN_PF2_QBLOCK (shared by Options::from_env and CPU tests).
+inline bool parse_pf2_packed_str(const char* v, bool dflt = false) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+inline int parse_pf2_qblock_str(const char* v, int dflt = 64) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0' || parsed < 1 || parsed > INT_MAX) return dflt;
+  return (int)parsed;
+}
+inline bool pf2_packed_from_env(bool dflt = false) {
+  return parse_pf2_packed_str(std::getenv("MACSEEK_ATTN_PF2_PACKED"), dflt);
+}
+inline int pf2_qblock_from_env(int dflt = 64) {
+  return parse_pf2_qblock_str(std::getenv("MACSEEK_ATTN_PF2_QBLOCK"), dflt);
+}
 
 // All attention-side state + scratch. Layouts (all row-major, little endian):
 //   rope_plain / rope_yarn : float2 [max_pos][32] (cos, sin) — theta 1e4 (layers 0,1) / theta 1.6e5 + YaRN (layers 2..39)

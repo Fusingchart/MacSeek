@@ -210,6 +210,18 @@ void test_core_roofline_flags() {
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
 
+  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 0 = 64-key baseline, 1 = opt-in 32-key aliased scorer)
+  {
+    ScopedEnv g("MACSEEK_IDX_DEC_LIST_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT default 0");
+
+    ScopedEnv o0("MACSEEK_IDX_DEC_LIST_OPT", "0");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 baseline");
+
+    ScopedEnv o1("MACSEEK_IDX_DEC_LIST_OPT", "1");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
+  }
+
   // Startup optimization flags: MACSEEK_SETTLE_ADAPTIVE (default 1), MACSEEK_FUSED_ROUTER_INIT (default 1),
   // MACSEEK_LAZY_KV_ALLOC (default 0), MACSEEK_BATCH_LAYOUT_PROBES (default 0) — all cleanly rollback to 0.
   {
@@ -238,6 +250,18 @@ void test_core_roofline_flags() {
     ScopedEnv e4("MACSEEK_BATCH_LAYOUT_PROBES", "1");
     CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 1, "MACSEEK_LAZY_KV_ALLOC=1 opt-in");
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 1, "MACSEEK_BATCH_LAYOUT_PROBES=1 opt-in");
+  }
+
+  // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
+  {
+    ScopedEnv g("MACSEEK_QUANT_ALU_LUT", nullptr);
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT default 0");
+
+    ScopedEnv o1("MACSEEK_QUANT_ALU_LUT", "1");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) != 0, "MACSEEK_QUANT_ALU_LUT=1 opt-in");
+
+    ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
   }
 }
 
