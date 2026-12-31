@@ -17,9 +17,11 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <random>
 #include <string_view>
@@ -225,6 +227,112 @@ static bool parse_content_length(std::string_view s, size_t& out) {
   return true;
 }
 
+static bool iequals_ascii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    unsigned char ca = (unsigned char)a[i];
+    unsigned char cb = (unsigned char)b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+static bool is_valid_port(std::string_view port) {
+  if (port.empty() || port.size() > 5) return false;
+  uint32_t val = 0;
+  for (char c : port) {
+    if (c < '0' || c > '9') return false;
+    val = val * 10u + (uint32_t)(c - '0');
+  }
+  return val >= 1u && val <= 65535u;
+}
+
+static bool is_valid_authority(std::string_view authority) {
+  if (authority.empty()) return false;
+  // RFC 9110 §4.2.4: reject deprecated userinfo (user@host) in http/https authorities.
+  if (authority.find('@') != std::string_view::npos) return false;
+
+  if (authority.front() == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string_view::npos || close <= 1) return false;
+    std::string_view ipv6 = authority.substr(1, close - 1);
+    if (ipv6.size() >= 64) return false;
+    char addr_buf[64];
+    for (size_t i = 0; i < ipv6.size(); i++) {
+      const char c = ipv6[i];
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                      (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+      if (!ok) return false;
+      addr_buf[i] = c;
+    }
+    addr_buf[ipv6.size()] = '\0';
+    struct in6_addr addr6{};
+    if (::inet_pton(AF_INET6, addr_buf, &addr6) != 1) return false;
+    std::string_view tail = authority.substr(close + 1);
+    if (tail.empty()) return true;
+    if (tail.front() != ':') return false;
+    return is_valid_port(tail.substr(1));
+  }
+
+  if (authority.find('[') != std::string_view::npos || authority.find(']') != std::string_view::npos) {
+    return false;
+  }
+  const size_t colon = authority.find(':');
+  std::string_view host = (colon == std::string_view::npos) ? authority : authority.substr(0, colon);
+  if (host.empty()) return false;
+  for (unsigned char c : host) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~';
+    if (!ok) return false;
+  }
+  if (colon != std::string_view::npos) {
+    return is_valid_port(authority.substr(colon + 1));
+  }
+  return true;
+}
+
+static bool normalize_request_target(std::string_view target, std::string& path_out, std::string& query_out,
+                                     std::string* authority_out = nullptr) {
+  if (authority_out) authority_out->clear();
+  if (target.empty()) return false;
+  if (target == "*") {
+    path_out.assign("*");
+    query_out.clear();
+    return true;
+  }
+  size_t qm = target.find('?');
+  std::string_view raw_path = (qm == std::string_view::npos) ? target : target.substr(0, qm);
+  std::string_view raw_query = (qm == std::string_view::npos) ? std::string_view{} : target.substr(qm + 1);
+  if (raw_path.empty()) return false;
+  if (raw_path[0] == '/') {
+    path_out.assign(raw_path);
+    query_out.assign(raw_query);
+    return true;
+  }
+  size_t auth_start = 0;
+  if (raw_path.size() >= 7 && iequals_ascii(raw_path.substr(0, 7), "http://")) {
+    auth_start = 7;
+  } else if (raw_path.size() >= 8 && iequals_ascii(raw_path.substr(0, 8), "https://")) {
+    auth_start = 8;
+  } else {
+    return false;
+  }
+  std::string_view rest = raw_path.substr(auth_start);
+  size_t slash = rest.find('/');
+  std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+  if (!is_valid_authority(authority)) return false;
+  if (authority_out) authority_out->assign(authority);
+  if (slash == std::string_view::npos) {
+    path_out.assign("/");
+  } else {
+    path_out.assign(rest.substr(slash));
+  }
+  query_out.assign(raw_query);
+  return true;
+}
+
 bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
                   int* http_status, size_t max_header_bytes, size_t max_header_count,
                   size_t max_request_line_bytes, ReadTimeouts timeouts, ReadError* err_kind) {
@@ -297,9 +405,10 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   }
   rq.method.assign(method);
   rq.version.assign(version);
-  size_t qm = target.find('?');
-  rq.path.assign(qm == std::string_view::npos ? target : target.substr(0, qm));
-  if (qm != std::string_view::npos) rq.query.assign(target.substr(qm + 1));
+  std::string target_authority;
+  if (!normalize_request_target(target, rq.path, rq.query, &target_authority)) {
+    return fail(400, ReadError::BadRequest, "invalid request target");
+  }
 
   size_t pos = (le == std::string_view::npos) ? head.size() : le + 2;
   size_t header_count = 0;
@@ -334,6 +443,11 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
       te_count++;
     }
     rq.headers[std::move(name)] = std::move(val);
+  }
+  // RFC 9112 §3.2.2: when an absolute-form request-target is received, ignore the received
+  // Host header (if any) and use the validated authority from the request-target instead.
+  if (!target_authority.empty()) {
+    rq.headers["host"] = std::move(target_authority);
   }
   if (cl_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Content-Length header");
@@ -605,11 +719,27 @@ class SseWriter {
         cors_hdrs;
     if (chunked_) h += "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    if (!send_str(fd_, h, timeout_ms_)) {
+    try {
+      writer_thr_ = std::thread([this] { writer_loop(); });
+    } catch (const std::system_error& e) {
+      fprintf(stderr, "macseek: failed to start SSE writer thread: %s\n", e.what());
       failed_.store(true, std::memory_order_release);
       return false;
     }
-    writer_thr_ = std::thread([this] { writer_loop(); });
+    if (!send_str(fd_, h, timeout_ms_)) {
+      failed_.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        abort_ = true;
+      }
+      cv_.notify_one();
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      started_ = true;
+    }
+    cv_.notify_one();
     return true;
   }
 
@@ -678,6 +808,11 @@ class SseWriter {
   }
 
   void writer_loop() {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return abort_ || started_; });
+      if (abort_) return;
+    }
     const auto ka_interval = std::chrono::milliseconds(keepalive_ms_);
     auto last_send = std::chrono::steady_clock::now();
     while (true) {
@@ -739,6 +874,7 @@ class SseWriter {
   std::condition_variable cv_;
   std::deque<std::string> q_;
   size_t queued_bytes_ = 0;
+  bool started_ = false;
   bool eof_ = false;
   bool abort_ = false;
   bool chunked_ = true;
@@ -1069,7 +1205,13 @@ void Server::worker_loop() {
       fd = pending_fds_.front();
       pending_fds_.pop_front();
     }
-    serve_conn(fd);
+    try {
+      serve_conn(fd);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "http: uncaught exception in worker: %s\n", e.what());
+    } catch (...) {
+      fprintf(stderr, "http: uncaught unknown exception in worker\n");
+    }
     close_client_fd(fd);
   }
 }
@@ -1730,11 +1872,13 @@ struct TextStream {
     size_t from = emitted > hold ? emitted - hold : 0;
     size_t best = std::string::npos;
     for (auto& s : stop) {
+      if (s.empty()) continue;
       size_t p = text.find(s, from);
       if (p < best) best = p;
     }
     if (best != std::string::npos) {
       text.resize(best);
+      emitted = std::min(emitted, text.size());
       stopped = true;
       return false;
     }
@@ -1749,12 +1893,17 @@ struct TextStream {
   // releasable prefix length: everything except a tail that could still become a stop string
   size_t safe_end(bool final) const {
     if (final || stopped) return text.size();
+    size_t from = emitted > hold ? emitted - hold : 0;
     size_t h = 0;
-    for (auto& s : stop) h = std::max(h, partial_suffix(text, emitted, s));
+    for (auto& s : stop) {
+      if (s.empty()) continue;
+      h = std::max(h, partial_suffix(text, from, s));
+    }
     return utf8_floor(text, text.size() - h, emitted);
   }
   // longest k < pat.size() such that text[from..] ends with pat[0..k)
   static size_t partial_suffix(const std::string& text, size_t from, const std::string& pat) {
+    if (pat.empty()) return 0;
     size_t avail = text.size() - std::min(from, text.size());
     for (size_t k = std::min(pat.size() - 1, avail); k > 0; k--)
       if (text.compare(text.size() - k, k, pat, 0, k) == 0) return k;
@@ -1765,6 +1914,26 @@ struct TextStream {
     return std::max(e, lo);
   }
 };
+
+constexpr size_t kHttpJsonMaxNodes = 65536;
+constexpr size_t kHttpJsonMaxCompletionNodes = 300000;
+constexpr size_t kHttpJsonMaxObjectKeys = 4096;
+
+json::ParseOptions http_json_parse_options(size_t max_nodes = kHttpJsonMaxNodes) {
+  json::ParseOptions opt;
+  opt.max_nodes = max_nodes;
+  opt.max_object_keys = kHttpJsonMaxObjectKeys;
+  return opt;
+}
+
+size_t completion_json_max_nodes(int max_ctx) {
+  size_t budget = kHttpJsonMaxNodes;
+  if (max_ctx > 0) {
+    const size_t ctx_nodes = static_cast<size_t>(max_ctx) + 4096;
+    if (ctx_nodes > budget) budget = ctx_nodes;
+  }
+  return std::min(budget, kHttpJsonMaxCompletionNodes);
+}
 
 }  // namespace
 
@@ -1778,7 +1947,7 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
 
   const Value* msgs = body.find("messages");
@@ -1853,7 +2022,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
   chat::Options opt;
   std::string prompt;
@@ -1906,6 +2075,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = thinking ? 0 : 1;
+  bool has_think_end = false;
+  size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
   int n_gen = 0;
   SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_),
@@ -1935,18 +2106,41 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   auto pump = [&](bool final) {
     size_t end = ts.safe_end(final);
     if (phase == 0) {
-      if (end > ts.emitted) { send_delta("reasoning_content", ts.text.substr(ts.emitted, end - ts.emitted)); ts.emitted = end; }
+      const size_t reason_end = has_think_end ? std::min(end, think_end_pos) : end;
+      if (reason_end > ts.emitted) {
+        send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+        ts.emitted = reason_end;
+      }
       return;
     }
     if (phase == 1) {
+      if (has_think_end) {
+        // Flush any reasoning tail that was held back for a stop string spanning </think>,
+        // without emitting the </think> marker itself or advancing past it while a spanning
+        // stop prefix could still match.
+        const size_t reason_end = std::min(end, think_end_pos);
+        if (reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+          ts.emitted = reason_end;
+        }
+        if (end < content_start) return;
+        if (ts.emitted < content_start) ts.emitted = content_start;
+      }
       // hold back anything that could start the tool-call marker
+      content_start = std::min(content_start, ts.text.size());
       const size_t scan_from =
           std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
       size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
-        if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
-        ts.emitted = m;
-        phase = 2;
+        const size_t emit_end = std::min(m, end);
+        if (emit_end > ts.emitted) {
+          send_delta("content", ts.text.substr(ts.emitted, emit_end - ts.emitted));
+          ts.emitted = emit_end;
+        }
+        if (m <= end || final) {
+          ts.emitted = std::max(ts.emitted, m);
+          phase = 2;
+        }
         return;
       }
       if (!final) {  // hold back a tail that could still become the tool-call marker
@@ -1967,32 +2161,48 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
     if (!sse.event(chunk_json(d, Value()))) return sse.end();
   }
 
-  Finish fin;
+  bool skipped = false;
+  Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    fin = be_.generate(ids, gp, [&](int32_t tok) {
-      if (stopping_.load(std::memory_order_relaxed)) return false;
-      if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
-      n_gen++;
-      if (thinking && phase == 0 && tok == think_end_id) {
-        // close the reasoning part: everything before </think> is reasoning
-        ts.text += ts.dec.flush();
-        if (stream) pump(true);      // release the rest of the reasoning
-        ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-        ts.emitted = content_start = ts.text.size();
-        phase = 1;
-        return !stream || sse.ok();
-      }
-      bool go = ts.push(tok);
-      if (stream) pump(false);
-      if (stream && !sse.ok()) return false;
-      return go;
-    });
-    stats = be_.last_stats();
-    if (fin == Finish::Error) gen_err = be_.last_error();
+    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+      skipped = true;
+    } else {
+      fin = be_.generate(ids, gp, [&](int32_t tok) {
+        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
+        n_gen++;
+        if (thinking && phase == 0 && tok == think_end_id) {
+          // close the reasoning part: everything before </think> is reasoning
+          ts.text += ts.dec.flush();
+          if (!ts.check()) {
+            if (stream) pump(true);
+            return false;
+          }
+          has_think_end = true;
+          think_end_pos = ts.text.size();
+          ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
+          content_start = ts.text.size();
+          if (!ts.check()) {
+            if (stream) pump(true);
+            return false;
+          }
+          phase = 1;
+          if (stream) pump(false);
+          return !stream || sse.ok();
+        }
+        bool go = ts.push(tok);
+        if (stream) pump(false);
+        if (stream && !sse.ok()) return false;
+        return go;
+      });
+      stats = be_.last_stats();
+      if (fin == Finish::Error) gen_err = be_.last_error();
+    }
   }
+  if (skipped) return stream ? sse.end() : false;
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
@@ -2027,7 +2237,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
         Value d = Value::object();
         d.set("tool_calls", std::move(tcs));
         sse.event(chunk_json(d, Value()));
-      } else {
+      } else if (ts.emitted < ts.text.size()) {
         send_delta("content", ts.text.substr(ts.emitted));  // malformed DSML: plain content
       }
     }
@@ -2105,7 +2315,8 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options(completion_json_max_nodes(be_.max_context()))) ||
+      !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];
@@ -2191,25 +2402,31 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     if (!chunked) keep_alive = false;
     if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
   }
-  Finish fin;
+  bool skipped = false;
+  Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    fin = be_.generate(ids, gp, [&](int32_t tok) {
-      if (stopping_.load(std::memory_order_relaxed)) return false;
-      if (tok_.is_eog(tok)) return true;
-      n_gen++;
-      bool go = ts.push(tok);
-      if (stream) {
-        pump(false);
-        if (!sse.ok()) return false;
-      }
-      return go;
-    });
-    stats = be_.last_stats();
-    if (fin == Finish::Error) gen_err = be_.last_error();
+    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+      skipped = true;
+    } else {
+      fin = be_.generate(ids, gp, [&](int32_t tok) {
+        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (tok_.is_eog(tok)) return true;
+        n_gen++;
+        bool go = ts.push(tok);
+        if (stream) {
+          pump(false);
+          if (!sse.ok()) return false;
+        }
+        return go;
+      });
+      stats = be_.last_stats();
+      if (fin == Finish::Error) gen_err = be_.last_error();
+    }
   }
+  if (skipped) return stream ? sse.end() : false;
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);

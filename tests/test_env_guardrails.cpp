@@ -239,6 +239,18 @@ void test_core_roofline_flags() {
     CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 1, "MACSEEK_LAZY_KV_ALLOC=1 opt-in");
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 1, "MACSEEK_BATCH_LAYOUT_PROBES=1 opt-in");
   }
+
+  // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
+  {
+    ScopedEnv g("MACSEEK_QUANT_ALU_LUT", nullptr);
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT default 0");
+
+    ScopedEnv o1("MACSEEK_QUANT_ALU_LUT", "1");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) != 0, "MACSEEK_QUANT_ALU_LUT=1 opt-in");
+
+    ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
+  }
 }
 
 }  // namespace
