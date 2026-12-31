@@ -2,9 +2,11 @@
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -13,25 +15,15 @@
 
 namespace ms::q {
 
+using detail::kname;
+using detail::moe_routed_name;
+using detail::moe_shared_name;
+
 namespace {
 
 struct QMvArgs {  // must match quant_common.h
   uint32_t rows, cols, row_bytes, rows_per_group, x_group_stride, accumulate, ksplit, n, x_stride, y_stride;
 };
-
-const char* kname(QType t) {
-  switch (t) {
-    case QType::F32: return "f32"; case QType::F16: return "f16"; case QType::BF16: return "bf16";
-    case QType::Q4_0: return "q4_0"; case QType::Q8_0: return "q8_0";
-    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
-    case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
-    case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs"; case QType::IQ3_S: return "iq3_s";
-    case QType::MXFP4: return "mxfp4"; case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
 
 // GPU block geometry (dense types use a virtual 256-element block)
 int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
@@ -87,17 +79,6 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
 }
 
 }  // namespace
-
-bool matvec_supported(QType t) { return kname(t) != nullptr; }
-bool matvec_exact_supported(QType t) {
-  switch (t) {
-    case QType::F32: case QType::F16: case QType::BF16: case QType::Q8_0:
-    case QType::Q2_K: case QType::Q3_K: case QType::Q4_K: case QType::Q5_K: case QType::Q6_K:
-    case QType::MXFP4: return true;
-    default: return false;
-  }
-}
-bool matmul_supported(QType t) { return kname(t) != nullptr && t != QType::Q4_0; }
 
 void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& x, const Buffer& y,
                    bool accumulate, int groups, MvCfg cfg) {
@@ -431,32 +412,6 @@ namespace {
 struct QMoeArgs {  // must match quant_moe.metal
   uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles, overwrite, pad;
 };
-const char* moe_routed_name(QType r) {
-  switch (r) {
-    case QType::IQ1_S: return "iq1_s";
-    case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs";
-    case QType::IQ2_XS: return "iq2_xs";
-    case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs";
-    case QType::IQ3_S: return "iq3_s";
-    case QType::Q2_K: return "q2_k";
-    case QType::Q3_K: return "q3_k";
-    case QType::Q4_K: return "q4_k";
-    case QType::MXFP4: return "mxfp4";
-    case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
-const char* moe_shared_name(QType s) {
-  switch (s) {
-    case QType::Q5_K: return "q5_k";
-    case QType::Q6_K: return "q6_k";
-    case QType::Q8_0: return "q8_0";
-    case QType::BF16: return "bf16";
-    default: return nullptr;
-  }
-}
 }  // namespace
 
 size_t moe_decode_scratch_bytes() { return sizeof(float) * (kMaxRouted + 1) * kExpertInter; }
@@ -862,53 +817,68 @@ const Buffer& moe_tables() {
   }();
   return b;
 }
-const char* mm_moe_name(QType t) {
-  switch (t) {
-    case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs"; case QType::IQ3_S: return "iq3_s";
-    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
-    case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k"; case QType::Q8_0: return "q8_0";
-    case QType::BF16: return "bf16"; case QType::MXFP4: return "mxfp4"; case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
 size_t moe_header_bytes(int total, int n, int n_exp) {
   const size_t tiles = (size_t)n_exp + total / 16 + n / 16 + 4;  // token tiles of >= 16
   return align256(24 * (size_t)(n_exp + 1) + 4 * (size_t)(n_exp + 2) + 8 * tiles);
 }
+std::atomic<int> g_moe_layout_mismatches{-1};
+std::mutex g_moe_layout_mu;
+
+MoeLayoutProbe encode_moe_prefill_layout_probe_impl(Enc& e, bool respect_env_path) {
+  if (g_moe_layout_mismatches.load(std::memory_order_acquire) >= 0) return {};
+  if (respect_env_path && (moe_env_path() != 1 || !moe_layout_check_enabled())) return {};
+  auto& d = Device::get();
+  MoeLayoutProbe p;
+  p.x = d.alloc(64 * 64 * 2, "quant.chk");
+  p.z = d.alloc(64 * 64 * 4, "quant.chk");
+  p.r = d.alloc(32 * 4, "quant.chk");
+  e.set_pipeline("q_moe_layout_check");
+  e.set_buffer(0, p.x);
+  e.set_buffer(1, p.z);
+  e.set_buffer(2, p.r);
+  e.dispatch_groups(1, 1, 1, 32);
+  p.active = true;
+  return p;
+}
+
 int probe_moe_prefill_layout_mismatches() {
-  static const int bad = [] {
-    auto& d = Device::get();
-    Buffer x = d.alloc(64 * 64 * 2, "quant.chk");
-    Buffer z = d.alloc(64 * 64 * 4, "quant.chk");
-    Buffer r = d.alloc(32 * 4, "quant.chk");
-    {
-      Enc e;
-      e.set_pipeline("q_moe_layout_check");
-      e.set_buffer(0, x);
-      e.set_buffer(1, z);
-      e.set_buffer(2, r);
-      e.dispatch_groups(1, 1, 1, 32);
-      e.wait();
-    }
-    int mismatches = 0;
-    for (int i = 0; i < 32; i++) mismatches += ((const int*)r.cpu())[i];
-    if (mismatches)
-      fprintf(stderr,
-              "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
-              mismatches);
-    d.release(x);
-    d.release(z);
-    d.release(r);
-    return mismatches;
-  }();
-  return bad;
+  int cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  std::lock_guard<std::mutex> g(g_moe_layout_mu);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  MoeLayoutProbe p;
+  {
+    Enc e;
+    p = encode_moe_prefill_layout_probe_impl(e, false);
+    if (p.active) e.wait();
+    else e.discard();
+  }
+  finish_moe_prefill_layout_probe(p);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  return cached >= 0 ? cached : 0;
 }
 }  // namespace
 
-bool moe_routed_supported(QType t) { return moe_routed_name(t) != nullptr && mm_moe_name(t) != nullptr; }
-bool moe_shared_supported(QType t) { return moe_shared_name(t) != nullptr && mm_moe_name(t) != nullptr; }
+MoeLayoutProbe encode_moe_prefill_layout_probe(Enc& e) {
+  return encode_moe_prefill_layout_probe_impl(e, true);
+}
+
+void finish_moe_prefill_layout_probe(MoeLayoutProbe& p) {
+  if (!p.active) return;
+  auto& d = Device::get();
+  int mismatches = 0;
+  for (int i = 0; i < 32; i++) mismatches += ((const int*)p.r.cpu())[i];
+  if (mismatches)
+    fprintf(stderr,
+            "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
+            mismatches);
+  d.release(p.x);
+  d.release(p.z);
+  d.release(p.r);
+  p.active = false;
+  g_moe_layout_mismatches.store(mismatches, std::memory_order_release);
+}
 
 size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
   const size_t rows = (size_t)total + n;
