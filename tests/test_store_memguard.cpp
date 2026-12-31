@@ -341,6 +341,66 @@ void test_expert_layout_working_set() {
   CHECK(coal_ws > exact_ws);
 }
 
+void test_adaptive_settle() {
+  // Default SettleConfig enables adaptive settling (MACSEEK_SETTLE_ADAPTIVE=1 default).
+  SettleConfig def;
+  CHECK(def.adaptive);
+
+  // Stable clamped 64 GB host settles in 2 x 50 ms = 100 ms (vs 4 x 250 ms = 1,000 ms legacy).
+  {
+    MemStatus m0;
+    m0.total = gib(64.0);
+    m0.self_footprint = gib(9.0);
+    m0.available = gib(44.0);  // below 50.5 GiB target
+    int probes = 0;
+    int total_us = 0;
+    MemStatus res = settle_memory(
+        m0, def, [&]() { return m0; }, [&](int us) { total_us += us; }, &probes);
+    CHECK(probes == 2);
+    CHECK(total_us == 100000);  // 100 ms
+    CHECK(res.available == m0.available);
+
+    // Legacy rollback (MACSEEK_SETTLE_ADAPTIVE=0) takes 4 x 250 ms = 1,000 ms.
+    SettleConfig legacy = def;
+    legacy.adaptive = false;
+    int legacy_probes = 0;
+    int legacy_us = 0;
+    (void)settle_memory(
+        m0, legacy, [&]() { return m0; }, [&](int us) { legacy_us += us; }, &legacy_probes);
+    CHECK(legacy_probes == 4);
+    CHECK(legacy_us == 1000000);  // 1,000 ms
+  }
+
+  // Rising available memory (reclaimed RAM from exiting process) continues waiting until stabilized.
+  {
+    MemStatus m0;
+    m0.total = gib(64.0);
+    m0.self_footprint = gib(9.0);
+    m0.available = gib(32.0);
+    const std::vector<uint64_t> seq = {
+        gib(35.0),               // +3 GiB -> rising
+        gib(38.0),               // +3 GiB -> rising
+        gib(41.0),               // +3 GiB -> rising
+        gib(41.0) + mib(16.0),   // +16 MiB < 64 MiB -> stable 1
+        gib(41.0) + mib(16.0),   // +0 MiB -> stable 2 -> exit
+    };
+    size_t idx = 0;
+    int probes = 0;
+    int total_us = 0;
+    MemStatus res = settle_memory(
+        m0, def,
+        [&]() {
+          MemStatus m = m0;
+          m.available = seq[idx++];
+          return m;
+        },
+        [&](int us) { total_us += us; }, &probes);
+    CHECK(probes == 5);
+    CHECK(total_us == 250000);  // 250 ms
+    CHECK(res.available == gib(41.0) + mib(16.0));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +410,7 @@ int main() {
   test_legacy_mode();
   test_flag_precedence();
   test_expert_layout_working_set();
+  test_adaptive_settle();
   printf("test_store_memguard: ALL PASSED\n");
   return 0;
 }

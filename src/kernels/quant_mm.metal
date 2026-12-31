@@ -73,8 +73,9 @@ struct QMmArgs {
   uint cols;       // K
   uint row_bytes;  // bytes per weight row
   uint x_stride;   // halves between token rows of X16
-  uint y_stride;   // floats between token rows of Y
+  uint y_stride;   // elements (floats or halves) between token rows of Y
   uint accumulate;
+  uint y_f16;      // 0: device float* Y, 1: device half* Y (FP32 accumulate, half() RNE on store)
 };
 
 // X F32 -> half (activations for the tensor-API matmuls); n4 = count / 4
@@ -92,15 +93,28 @@ kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buf
   const uint r0 = tg.x * TN, t0 = tg.y * TM;
   tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)X, dextents<int32_t, 2>(a.cols, a.n),
                                                               array<int32_t, 2>{1, (int32_t)a.x_stride});
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
-                                                               array<int32_t, 2>{1, (int32_t)a.y_stride});
   constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(tiles, dextents<int32_t, 2>(TK, TN));
   auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW0), float>();
-  auto ty = tY.slice(r0, t0);
-  if (a.accumulate) cT.load(ty);
-  else for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+  if (a.accumulate) {
+    if (a.y_f16) {
+      device const half* yh = (device const half*)Y;
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto idx = cT.get_multidimensional_index(i);
+        const uint r = r0 + idx[0], t = t0 + idx[1];
+        cT[i] = (r < a.rows && t < a.n) ? float(yh[(ulong)t * a.y_stride + r]) : 0.0f;
+      }
+    } else {
+      tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
+                                                                   array<int32_t, 2>{1, (int32_t)a.y_stride});
+      auto ty = tY.slice(r0, t0);
+      cT.load(ty);
+    }
+  } else {
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+  }
   uint it = 0;
   for (uint k0 = 0; k0 < a.cols; k0 += TK, it++) {
     threadgroup half* tile = tiles + (NBUF > 1 ? (it & 1) : 0) * (TN * TKP);
@@ -111,7 +125,20 @@ kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buf
     op.run(xs, tW, cT);
     if (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  cT.store(ty);
+  if (a.y_f16) {
+    device half* yh = (device half*)Y;
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+      if (!cT.is_valid_element(i)) continue;
+      auto idx = cT.get_multidimensional_index(i);
+      const uint r = r0 + idx[0], t = t0 + idx[1];
+      if (r < a.rows && t < a.n) yh[(ulong)t * a.y_stride + r] = half(cT[i]);
+    }
+  } else {
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
+                                                                 array<int32_t, 2>{1, (int32_t)a.y_stride});
+    auto ty = tY.slice(r0, t0);
+    cT.store(ty);
+  }
 }
 
 // dense weights (F16 / BF16 / F32): right operand straight from device memory
@@ -122,20 +149,46 @@ kernel void q_mm_dense(device const WT* W [[buffer(0)]], device const half* X [[
   tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)X, dextents<int32_t, 2>(a.cols, a.n),
                                                               array<int32_t, 2>{1, (int32_t)a.x_stride});
   tensor<device WT, dextents<int32_t, 2>, tensor_inline> tW((device WT*)W, dextents<int32_t, 2>(a.cols, a.rows));
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
-                                                               array<int32_t, 2>{1, (int32_t)a.y_stride});
   constexpr auto desc = matmul2d_descriptor(TM, TN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-  auto ty = tY.slice(r0, t0);
-  if (a.accumulate) cT.load(ty);
-  else for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+  if (a.accumulate) {
+    if (a.y_f16) {
+      device const half* yh = (device const half*)Y;
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto idx = cT.get_multidimensional_index(i);
+        const uint r = r0 + idx[0], t = t0 + idx[1];
+        cT[i] = (r < a.rows && t < a.n) ? float(yh[(ulong)t * a.y_stride + r]) : 0.0f;
+      }
+    } else {
+      tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
+                                                                   array<int32_t, 2>{1, (int32_t)a.y_stride});
+      auto ty = tY.slice(r0, t0);
+      cT.load(ty);
+    }
+  } else {
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+  }
   for (uint k0 = 0; k0 < a.cols; k0 += 64) {
     auto xs = tX.slice(k0, t0);
     auto ws = tW.slice(k0, r0);
     op.run(xs, ws, cT);
   }
-  cT.store(ty);
+  if (a.y_f16) {
+    device half* yh = (device half*)Y;
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+      if (!cT.is_valid_element(i)) continue;
+      auto idx = cT.get_multidimensional_index(i);
+      const uint r = r0 + idx[0], t = t0 + idx[1];
+      if (r < a.rows && t < a.n) yh[(ulong)t * a.y_stride + r] = half(cT[i]);
+    }
+  } else {
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
+                                                                 array<int32_t, 2>{1, (int32_t)a.y_stride});
+    auto ty = tY.slice(r0, t0);
+    cT.store(ty);
+  }
 }
 
 // Whole-matrix dequantization to half (prefill with large n: dequant once, then the dense tensor-API GEMM).

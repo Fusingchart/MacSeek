@@ -44,7 +44,7 @@ struct Device::Impl {
 
 Device& Device::get() { static Device d; return d; }
 
-Device::Device() : p(new Impl) {
+Device::Device() : p(std::make_unique<Impl>()) {
   p->dev = MTLCreateSystemDefaultDevice();
   if (!p->dev) { fprintf(stderr, "macseek: no Metal device\n"); abort(); }
   p->q = [p->dev newCommandQueueWithMaxCommandBufferCount:64];
@@ -129,8 +129,11 @@ Device::Device() : p(new Impl) {
       ad.url = nil;
       p->archive = [p->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
     }
-    if (p->archive) atexit([] { Device::get().flush_shader_cache(); });
   }
+}
+
+Device::~Device() {
+  if (p) flush_shader_cache();
 }
 
 void Device::flush_shader_cache() {
@@ -206,7 +209,11 @@ void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, i
     NSError* err = nil;
     id<MTLFunction> f;
     if (consts.empty()) {
-      f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
+      NSString* nsn = [NSString stringWithUTF8String:fn.c_str()];
+      f = [p->lib newFunctionWithName:nsn];
+      if (!f || f.functionConstantsDictionary.count > 0) {
+        f = [p->lib newFunctionWithName:nsn constantValues:[MTLFunctionConstantValues new] error:&err];
+      }
     } else {
       MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
       for (auto& c : consts) { int v = c.second; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:c.first]; }
@@ -270,20 +277,20 @@ struct Enc::Impl {
 EncStats& enc_stats() { static EncStats s; return s; }
 static bool g_enc_dirty = false;
 
-Enc::Enc() : p(new Impl) {
+Enc::Enc() : p(std::make_unique<Impl>()) {
   id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)Device::get().queue();
   p->cb = [q commandBufferWithUnretainedReferences];
   p->ce = [p->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
   enc_stats().encoders++;
 }
-Enc::Enc(bool open_encoder) : p(new Impl) {
+Enc::Enc(bool open_encoder) : p(std::make_unique<Impl>()) {
   id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)Device::get().queue();
   p->cb = [q commandBufferWithUnretainedReferences];
   p->ce = open_encoder ? [p->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : nil;
   if (open_encoder) enc_stats().encoders++;
 }
 void Enc::enqueue() { [p->cb enqueue]; }
-Enc::~Enc() { if (!p->waited) wait(); delete p; }
+Enc::~Enc() { if (p && !p->waited) wait(); }
 void Enc::set_pipeline(const char* fn) { set_pipeline(Device::get().pipeline(fn)); }
 void Enc::set_pipeline(void* pso) { [p->ce setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso]; }
 void Enc::set_buffer(int i, const Buffer& b) { [p->ce setBuffer:(__bridge id<MTLBuffer>)b.buf offset:b.off atIndex:i]; }
