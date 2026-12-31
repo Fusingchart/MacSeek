@@ -131,28 +131,34 @@ class MockBackend : public server::Backend {
     last_prompt = prompt;
     last_params = p;
     call_count++;
+    server::Finish ret = finish_code;
     if (custom_gen) {
-      last_return = custom_gen(prompt, p, emit);
-      return last_return;
+      ret = custom_gen(prompt, p, emit);
+    } else {
+      int emitted = 0;
+      for (int32_t tok : next_tokens) {
+        if (p.max_tokens >= 0 && emitted >= p.max_tokens) {
+          ret = server::Finish::Length;
+          break;
+        }
+        if (!emit(tok)) {
+          ret = server::Finish::Cancelled;
+          break;
+        }
+        emitted++;
+        if (tk_.is_eog(tok)) {
+          ret = finish_code;
+          break;
+        }
+      }
     }
-    int emitted = 0;
-    for (int32_t tok : next_tokens) {
-      if (p.max_tokens >= 0 && emitted >= p.max_tokens) {
-        last_return = server::Finish::Length;
-        return last_return;
-      }
-      if (!emit(tok)) {
-        last_return = server::Finish::Cancelled;
-        return last_return;
-      }
-      emitted++;
-      if (tk_.is_eog(tok)) {
-        last_return = finish_code;
-        return last_return;
-      }
+    {
+      std::lock_guard<std::mutex> lk(gen_mu);
+      last_return = ret;
+      completed_calls++;
+      gen_cv.notify_all();
     }
-    last_return = finish_code;
-    return last_return;
+    return ret;
   }
 
   // Configurable behavior
@@ -168,6 +174,9 @@ class MockBackend : public server::Backend {
   std::vector<int32_t> last_prompt;
   server::GenParams last_params;
   int call_count = 0;
+  std::mutex gen_mu;
+  std::condition_variable gen_cv;
+  int completed_calls = 0;
   server::Finish last_return = server::Finish::Stop;
 
  private:
@@ -1433,22 +1442,26 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     std::condition_variable cv;
     bool started = false;
     bool client_closed = false;
-    bool gen_done = false;
     const int32_t tok_a = tk.encode("A", true, false)[0];
+    int prev_completed = 0;
+    {
+      std::lock_guard<std::mutex> lk(be.gen_mu);
+      prev_completed = be.completed_calls;
+    }
 
     be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
                         const std::function<bool(int32_t)>& emit) -> server::Finish {
       if (!emit(tok_a)) {
         std::lock_guard<std::mutex> lk(mu);
-        gen_done = true;
+        started = true;
         cv.notify_all();
         return server::Finish::Cancelled;
       }
       {
         std::lock_guard<std::mutex> lk(mu);
         started = true;
+        cv.notify_all();
       }
-      cv.notify_all();
       {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait_for(lk, std::chrono::seconds(5), [&] { return client_closed; });
@@ -1462,11 +1475,6 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
         }
         if ((i & 63) == 63) std::this_thread::yield();
       }
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        gen_done = true;
-      }
-      cv.notify_all();
       return ret;
     };
 
@@ -1490,14 +1498,15 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     {
       std::lock_guard<std::mutex> lk(mu);
       client_closed = true;
+      cv.notify_all();
     }
-    cv.notify_all();
 
     {
-      std::unique_lock<std::mutex> lk(mu);
-      CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return gen_done; }));
+      std::unique_lock<std::mutex> lk(be.gen_mu);
+      CHECK(be.gen_cv.wait_for(lk, std::chrono::seconds(5),
+                               [&] { return be.completed_calls > prev_completed; }));
+      CHECK(be.last_return == server::Finish::Cancelled);
     }
-    CHECK(be.last_return == server::Finish::Cancelled);
     be.custom_gen = nullptr;
   }
 

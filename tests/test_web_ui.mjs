@@ -1276,6 +1276,9 @@ test("refreshStats renders live telemetry and handles empty EchoBackend payload 
   }));
   await h.api.refreshStats();
   assert.equal(h.byId.get("phase").textContent, "DECODE 14.3 TOK/S");
+  assert.equal(h.byId.get("ctx").textContent, "1,200");
+  assert.equal(h.byId.get("ctxmax").textContent, "204,800");
+  assert.equal(h.byId.get("e-ctx").textContent, "1,200 / 204,800");
   assert.equal(h.byId.get("e-kv").textContent, "80.0% REUSED");
   assert.equal(h.byId.get("e-hit-rate").textContent, "90.0%");
   assert.equal(h.byId.get("e-hit-bar").style.width, "90.0%");
@@ -1289,9 +1292,54 @@ test("refreshStats renders live telemetry and handles empty EchoBackend payload 
   await h.api.refreshStats();
   assert.equal(h.byId.get("phase").textContent, "IDLE");
   assert.equal(h.byId.get("dot").className, "dot");
+  assert.equal(h.byId.get("ctx").textContent, "—");
+  assert.equal(h.byId.get("ctxmax").textContent, "—");
   assert.equal(h.byId.get("e-hit-rate").textContent, "—");
   assert.equal(h.byId.get("e-residency").textContent, "—");
   assert.equal(h.byId.get("e-spec-status").textContent, "—");
+});
+
+test("draft typing and runBudget update composer #budget-text without mutating header #ctx or #ctxmax", async () => {
+  const h = createHarness();
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 32768, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/stats")) {
+      return {
+        ok: true,
+        json: async () => ({
+          model: "ds41",
+          phase: "idle",
+          context_used: 12345,
+          context_max: 32768,
+          requests: 2,
+          last: {},
+        }),
+      };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: true, json: async () => ({ count: 42, context_max: 32768, remaining: 32726 }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("ctx").textContent, "12,345");
+  assert.equal(h.byId.get("ctxmax").textContent, "32,768");
+  assert.equal(h.byId.get("e-ctx").textContent, "12,345 / 32,768");
+
+  const budgetBefore = h.byId.get("budget-text").textContent;
+  const input = h.byId.get("input");
+  input.value = "Draft message that should only affect the composer budget bar";
+  input.dispatchEvent({ type: "input" });
+  await h.api.runBudget();
+
+  assert.notEqual(h.byId.get("budget-text").textContent, budgetBefore);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 42"));
+  assert.equal(h.byId.get("ctx").textContent, "12,345");
+  assert.equal(h.byId.get("ctxmax").textContent, "32,768");
 });
 
 test("retry and trim-retry truncate from index i onward to preserve turn order on non-final errors", async () => {
