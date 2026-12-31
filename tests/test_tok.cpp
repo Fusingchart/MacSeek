@@ -3244,6 +3244,61 @@ static void test_read_gguf_vocab_synth() {
   }
 }
 
+static void test_tokenizer_special_id_bounds() {
+  const tok::VocabData base = make_test_vocab();
+  const int32_t n = (int32_t)base.tokens.size();
+  CHECK(n > 0);
+
+  // Valid: -1 (unset) for all three, and valid in-range IDs (0 and n - 1)
+  {
+    tok::VocabData vd = base;
+    vd.bos = -1;
+    vd.eos = -1;
+    vd.pad = -1;
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(tk.init(std::move(vd), &err));
+  }
+  {
+    tok::VocabData vd = base;
+    vd.bos = 0;
+    vd.eos = n - 1;
+    vd.pad = 1;
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(tk.init(std::move(vd), &err));
+  }
+
+  // Invalid: < -1 or >= vocab size for bos, eos, and pad
+  const int32_t bad_ids[] = {-2, INT32_MIN, n, n + 100};
+  for (int32_t bad : bad_ids) {
+    {
+      tok::VocabData vd = base;
+      vd.bos = bad;
+      tok::Tokenizer tk;
+      std::string err;
+      CHECK(!tk.init(std::move(vd), &err));
+      CHECK(err.find("bos") != std::string::npos);
+    }
+    {
+      tok::VocabData vd = base;
+      vd.eos = bad;
+      tok::Tokenizer tk;
+      std::string err;
+      CHECK(!tk.init(std::move(vd), &err));
+      CHECK(err.find("eos") != std::string::npos);
+    }
+    {
+      tok::VocabData vd = base;
+      vd.pad = bad;
+      tok::Tokenizer tk;
+      std::string err;
+      CHECK(!tk.init(std::move(vd), &err));
+      CHECK(err.find("pad") != std::string::npos);
+    }
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
@@ -3254,6 +3309,7 @@ int main() {
   test_gguf_vocab_hardening();
   test_server_validation();
   test_read_gguf_vocab_synth();
+  test_tokenizer_special_id_bounds();
   if (auto syn = make_synthetic_tokenizer()) {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);

@@ -415,8 +415,14 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
     std::vector<const void*> layer_srcs((size_t)cfg_.n_layers, nullptr);
     std::vector<uint8_t> layer_bf16((size_t)cfg_.n_layers, 0);
     for (int l = 0; l < cfg_.n_layers; l++) {
-      layer_srcs[l] = P.L[l].gate_inp.b.cpu();
-      layer_bf16[l] = P.L[l].gate_inp.t == QType::BF16 ? 1 : 0;
+      const W& gi = P.L[l].gate_inp;
+      if (gi.rows != R || gi.cols != C || (gi.t != QType::F32 && gi.t != QType::BF16)) {
+        fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d] or type %s on layer %d\n",
+                gi.rows, gi.cols, q::type_name(gi.t), l);
+        abort();
+      }
+      layer_srcs[l] = gi.b.cpu();
+      layer_bf16[l] = gi.t == QType::BF16 ? 1 : 0;
     }
     router_quantize_pred_mixed(layer_srcs.data(), layer_bf16.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4,
                                parallel_router_init);
@@ -427,10 +433,16 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   }
 
   // engram hashing
+  const TensorInfo& pe = (engram_g_ ? *engram_g_ : *g_).at("per_layer_token_embd.weight");
+  if (pe.n_dims != 2 || pe.ne[1] <= 0) {
+    fprintf(stderr, "macseek: invalid per_layer_token_embd.weight shape (%dD [%lld, %lld])\n",
+            pe.n_dims, (long long)pe.ne[0], (long long)pe.ne[1]);
+    abort();
+  }
   ehp_ = std::make_unique<EngramHashParams>();
   if (!ehp_->init(g_->get_arr_i64("deepseek41.engram.token_map"), g_->get_i64("deepseek41.engram.pad_token_id", 2),
                   g_->get_arr_i64("deepseek41.ple.layer_multipliers"), g_->get_arr_i64("deepseek41.ple.head_vocab_sizes"),
-                  g_->get_arr_i64("deepseek41.ple.head_offsets"))) {
+                  g_->get_arr_i64("deepseek41.ple.head_offsets"), (uint64_t)pe.ne[1], (uint64_t)cfg_.vocab)) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());

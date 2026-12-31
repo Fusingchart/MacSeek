@@ -633,6 +633,16 @@ bool Tokenizer::init(VocabData data, std::string* err) {
   if (d.v.pre != "joyai-llm" && d.v.pre != "deepseek-v3" && d.v.pre != "hunyuan-dense")
     return fail("unsupported pre-tokenizer '" + d.v.pre + "'");
   const size_t n = d.v.tokens.size();
+  auto check_special_id = [&](const char* name, int32_t id) -> bool {
+    if (id < -1 || (id >= 0 && (size_t)id >= n)) {
+      return fail("invalid " + std::string(name) + " token id " + std::to_string(id) +
+                  " (vocab size " + std::to_string(n) + ")");
+    }
+    return true;
+  };
+  if (!check_special_id("bos", d.v.bos) || !check_special_id("eos", d.v.eos) || !check_special_id("pad", d.v.pad)) {
+    return false;
+  }
   if (d.v.types.size() != n) d.v.types.assign(n, kTokNormal);
   d.text_to_id.clear();
   d.text_to_id.reserve(n * 2);

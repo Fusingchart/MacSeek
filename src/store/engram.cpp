@@ -57,11 +57,20 @@ EngramFetcher::EngramFetcher(int fd, uint64_t base, uint32_t rb, uint64_t nr, co
 
 void EngramFetcher::init() {
   if (row_bytes_ == 0) throw std::runtime_error("engram: row_bytes must be > 0");
+  const size_t scratch_bytes = (size_t)std::max<uint32_t>(o_.max_merge, 32768) + 16384;
+  const uint64_t align = o_.mode == EngramReadMode::Exact ? 1 : o_.mode == EngramReadMode::Page4K ? 4096 : 16384;
+  const uint64_t max_single_read =
+      align == 1 ? (uint64_t)row_bytes_ : (((uint64_t)row_bytes_ + 2 * align - 2) / align) * align;
+  if (max_single_read > scratch_bytes) {
+    throw std::runtime_error("engram: row_bytes " + std::to_string(row_bytes_) + " (max aligned read " +
+                             std::to_string(max_single_read) + ") exceeds IoPool scratch " +
+                             std::to_string(scratch_bytes));
+  }
   if (file_size_ == 0 && fd_ >= 0) {
     struct stat st;
     if (fstat(fd_, &st) == 0 && st.st_size > 0) file_size_ = (uint64_t)st.st_size;
   }
-  pool_ = std::make_unique<IoPool>(o_.threads, std::max<uint32_t>(o_.max_merge, 32768) + 16384);
+  pool_ = std::make_unique<IoPool>(o_.threads, scratch_bytes);
   if (o_.cache_bytes >= (size_t)kWays * row_bytes_) {
     uint64_t sets = o_.cache_bytes / ((uint64_t)kWays * row_bytes_);
     if (o_.cache_opt) {

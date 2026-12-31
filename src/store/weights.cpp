@@ -11,7 +11,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace ms {
@@ -169,6 +172,9 @@ size_t Weights::repack(const RepackFn& fn, bool release_src) {
 TokenEmbd::TokenEmbd(const Gguf& g, const Weights* w, int threads) {
   t_ = &g.at("token_embd.weight");
   row_bytes_ = t_->row_bytes(); n_rows_ = t_->ne[1]; type_ = t_->type;
+  if (row_bytes_ == 0 || row_bytes_ > std::numeric_limits<uint32_t>::max()) {
+    throw std::runtime_error("token_embd: invalid row_bytes (" + std::to_string(row_bytes_) + ")");
+  }
   resident_ = w ? w->find("token_embd.weight") : nullptr;
   fd_ = g.fd(t_->split);
   if (!resident_) pool_ = std::make_unique<IoPool>(threads, kPage);
@@ -184,7 +190,14 @@ void TokenEmbd::fetch(const int32_t* toks, size_t n, void* dst) {
     return;
   }
   if (n <= 2) {
-    for (size_t i = 0; i < n; i++) pread_full(fd_, d + i * row_bytes_, row_bytes_, t_->offset + (uint64_t)toks[i] * row_bytes_);
+    for (size_t i = 0; i < n; i++) {
+      long long got = pread_full(fd_, d + i * row_bytes_, row_bytes_, t_->offset + (uint64_t)toks[i] * row_bytes_);
+      if (got != (long long)row_bytes_) {
+        fprintf(stderr, "token_embd: short/failed read for token %d (got %lld, expected %llu)\n",
+                toks[i], got, (unsigned long long)row_bytes_);
+        abort();
+      }
+    }
     return;
   }
   auto req = std::make_shared<IoRequest>();
@@ -195,6 +208,10 @@ void TokenEmbd::fetch(const int32_t* toks, size_t n, void* dst) {
   pool_->submit(req);
   std::unique_lock<std::mutex> lk(mu);
   cv.wait(lk, [&] { return done; });
+  if (req->errors.load() != 0) {
+    fprintf(stderr, "token_embd: io read failed (%d errors)\n", req->errors.load());
+    abort();
+  }
 }
 
 }  // namespace ms

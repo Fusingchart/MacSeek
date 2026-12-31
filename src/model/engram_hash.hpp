@@ -21,9 +21,12 @@ struct EngramHashParams {
   uint64_t mult[kLayers][kMaxNgram] = {};
   uint64_t prime[kLayers * kCols] = {};
   uint64_t offset[kLayers * kCols] = {};
-  // Builds from the raw metadata arrays (as stored in the GGUF). Returns false on a size mismatch.
+  // Builds from the raw metadata arrays (as stored in the GGUF). Returns false on a size/bounds mismatch.
+  // When n_rows > 0, verifies offset[i] + prime[i] <= n_rows for all heads; when vocab_size > 0, verifies
+  // token_map.size() >= vocab_size.
   bool init(const std::vector<int64_t>& token_map, int64_t pad_token_id, const std::vector<int64_t>& layer_multipliers,
-            const std::vector<int64_t>& head_vocab_sizes, const std::vector<int64_t>& head_offsets);
+            const std::vector<int64_t>& head_vocab_sizes, const std::vector<int64_t>& head_offsets,
+            uint64_t n_rows = 0, uint64_t vocab_size = 0);
 };
 
 class EngramHasher {
