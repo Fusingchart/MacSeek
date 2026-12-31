@@ -380,6 +380,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
+  byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
   byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
@@ -402,7 +403,11 @@ function createHarness(initialMsgs = [], opts = {}) {
     body: new MockElement("body"),
     activeElement: null,
     execCommand: () => false,
-    createElement: (tag) => new MockElement(tag),
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      el._ownerDocument = document;
+      return el;
+    },
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
@@ -455,7 +460,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: opts.matchMedia || (() => ({ matches: false, addEventListener: () => {} })),
+    matchMedia: opts.matchMedia || ((q) => ({ matches: Boolean(opts.mobile && String(q).includes("max-width: 860px")), addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -486,7 +491,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -2258,4 +2263,93 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
   assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
+});
+
+test("restoreFocus skips hidden, disabled, and detached controls and banner dismissals restore focus without background theft", () => {
+  const h = createHarness();
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  const attach = h.byId.get("attach");
+  const exportJson = h.byId.get("export-json");
+
+  // Hidden ancestor (#storage-bar.hidden === true), disabled, and disconnected candidates are skipped.
+  attach.disabled = true;
+  const detached = { isConnected: false, focus() { throw new Error("must not focus detached"); } };
+  const focused = h.api.restoreFocus([detached, "#export-json", "#attach", "#input"]);
+  assert.equal(focused, input);
+  assert.equal(h.document.activeElement, input);
+  attach.disabled = false;
+
+  // Background clearTextNotice() / setAttachError("") must NOT steal focus from another control.
+  send.focus();
+  h.api.clearTextNotice();
+  h.api.setAttachError("");
+  assert.equal(h.document.activeElement, send);
+
+  // Explicit banner dismiss clicks move focus to #input or #export-json.
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  send.focus();
+  h.byId.get("text-attach-notice-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  // Dismissing #storage-warn reveals #storage-bar and focuses #export-json.
+  h.api.enterStorageFallback(new Error("IndexedDB unavailable"));
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.equal(h.document.activeElement, exportJson);
+});
+
+test("mobile Escape closes the settings drawer and focuses #togglesettings while native #zoom-modal dialog retains higher priority", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile settings drawer.
+  toggle.click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Start an in-flight generation so we also verify Escape does not abort generation while #zoom-modal is open.
+  let aborted = false;
+  h.setFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+  }));
+  const genPromise = h.api.generate();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation should be busy");
+
+  // If native <dialog> #zoom-modal is open via showModal(), Escape closes it first without closing drawer or aborting generation.
+  zoomModal.showModal();
+  assert.equal(zoomModal.open, true);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(zoomModal.closeCalls, 1);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(aborted, false, "Escape while #zoom-modal is open must not abort generation");
+
+  // Next Escape closes the mobile settings drawer and returns focus to #togglesettings without aborting generation.
+  let prevented = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+  assert.equal(aborted, false, "Escape closing mobile drawer must not abort generation");
+
+  // Final Escape aborts the in-flight generation cleanly.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  await genPromise;
+  assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });

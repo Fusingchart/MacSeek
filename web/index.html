@@ -998,6 +998,52 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
 const $ = (s) => document.querySelector(s);
 const BASE = location.origin;
 
+function isFocusableControl(el) {
+  if (!el || typeof el.focus !== "function") return false;
+  if (el.isConnected === false) return false;
+  if (el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) return false;
+  for (let cur = el; cur; cur = cur.parentNode) {
+    if (cur.hidden) return false;
+    if (cur.getAttribute && (cur.getAttribute("hidden") !== null || cur.getAttribute("inert") !== null)) return false;
+  }
+  if (typeof getComputedStyle === "function") {
+    try {
+      const cs = getComputedStyle(el);
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return false;
+    } catch {}
+  }
+  if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+  return true;
+}
+function restoreFocus(candidates) {
+  if (!Array.isArray(candidates)) return null;
+  for (const cand of candidates) {
+    let el = null;
+    try {
+      el = typeof cand === "function" ? cand() : (typeof cand === "string" ? $(cand) : cand);
+    } catch {}
+    if (isFocusableControl(el)) {
+      el.focus();
+      return el;
+    }
+  }
+  return null;
+}
+function findMsgEl(id) {
+  const log = $("#log");
+  if (!log || !id) return null;
+  for (const el of log.querySelectorAll(".msg")) {
+    if ((el.dataset && el.dataset.id === id) || (el.getAttribute && el.getAttribute("data-id") === id)) {
+      return el;
+    }
+  }
+  return null;
+}
+function findMsgControl(id, selector) {
+  const msg = findMsgEl(id);
+  return msg ? msg.querySelector(selector) : null;
+}
+
 // ---------- settings ----------
 const FIELDS = [
   ["temperature", "Temperature", "0 = greedy", 0.6, 0.05],
@@ -1148,7 +1194,10 @@ function clearTextNotice() {
   if (txt) txt.textContent = "";
   if (el) el.classList.remove("visible");
 }
-if ($("#text-attach-notice-close")) $("#text-attach-notice-close").addEventListener("click", clearTextNotice);
+if ($("#text-attach-notice-close")) $("#text-attach-notice-close").addEventListener("click", () => {
+  clearTextNotice();
+  restoreFocus(["#input"]);
+});
 
 // ---------- IndexedDB transcript storage ----------
 const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
@@ -1374,7 +1423,11 @@ for (const id of ["#export-json", "#warn-export", "#sidebar-export-json"]) {
   if (btn) btn.addEventListener("click", exportTranscript);
 }
 const warnDismissBtn = $("#warn-dismiss");
-if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => { storageState.warningDismissed = true; renderStorageBar(); });
+if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => {
+  storageState.warningDismissed = true;
+  renderStorageBar();
+  restoreFocus(["#export-json", "#input"]);
+});
 const warnTrimBtn = $("#warn-trim");
 if (warnTrimBtn) warnTrimBtn.addEventListener("click", () => {
   if (busy || !getActivePath().length) return;
@@ -3003,14 +3056,19 @@ function commitInlineEdit(nodeId, sendAfter) {
   if (hasImgs) fields.images = node.images.slice();
   if (hasAtts) fields.attachments = node.attachments.slice();
   if (node.role === "assistant" && node.reasoning) fields.reasoning = node.reasoning;
-  addNode(node.parentId, fields);
+  const created = addNode(node.parentId, fields);
   editingId = null;
   save();
   render();
   renderTray();
   updateCurl();
   scheduleBudget(true);
-  if (sendAfter && node.role === "user") generate();
+  if (sendAfter && node.role === "user") {
+    generate();
+    restoreFocus(["#send", "#input"]);
+  } else {
+    restoreFocus([() => findMsgControl(created.id, 'button[data-act="edit"]'), "#input"]);
+  }
 }
 
 function updateBatchState(msgKey) {
@@ -3050,7 +3108,14 @@ $("#log").addEventListener("input", (e) => {
 $("#log").addEventListener("keydown", (e) => {
   const inlineTa = e.target.closest && e.target.closest(".inline-edit");
   if (inlineTa && !busy) {
-    if (e.key === "Escape") { e.preventDefault(); editingId = null; render(); return; }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      const id = inlineTa.dataset.editId || editingId;
+      editingId = null;
+      render();
+      restoreFocus([() => findMsgControl(id, 'button[data-act="edit"]'), "#input"]);
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       const id = inlineTa.dataset.editId;
@@ -3139,16 +3204,26 @@ $("#log").addEventListener("click", async (e) => {
     const idx = sibs.indexOf(id);
     const nextIdx = act === "prev" ? idx - 1 : idx + 1;
     if (nextIdx < 0 || nextIdx >= sibs.length) return;
+    const targetId = sibs[nextIdx];
+    const opp = act === "prev" ? "next" : "prev";
     editingId = null;
-    tree.activeLeafId = descendToLeaf(sibs[nextIdx]);
+    tree.activeLeafId = descendToLeaf(targetId);
     markPathToRoot(tree.activeLeafId);
-    save(); render(); renderTray(); updateCurl(); scheduleBudget(true); return;
+    save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
+    restoreFocus([
+      () => findMsgControl(targetId, `button[data-act="${act}"]`),
+      () => findMsgControl(targetId, `button[data-act="${opp}"]`),
+      "#input",
+    ]);
+    return;
   }
   if (act === "edit") {
     editingId = id; render(); focusInlineEditor(id); return;
   }
   if (act === "cancel-edit") {
-    editingId = null; render(); return;
+    editingId = null; render();
+    restoreFocus([() => findMsgControl(id, 'button[data-act="edit"]'), "#input"]);
+    return;
   }
   if (act === "save-edit") { commitInlineEdit(id, false); return; }
   if (act === "save-send") { commitInlineEdit(id, true); return; }
@@ -3191,10 +3266,19 @@ $("#log").addEventListener("click", async (e) => {
     return;
   }
   if (act === "dismiss") {
+    const idx = path.findIndex((n) => n.id === id);
     const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
     if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
     else { delete node.error; delete node.errorOverflow; }
     save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
+    const nextPath = getActivePath();
+    const targetIdx = nextPath.length ? Math.min(idx >= 0 ? idx : 0, nextPath.length - 1) : -1;
+    restoreFocus([
+      () => findMsgControl(id, '.tools button[data-act]'),
+      () => findMsgControl(id, 'button[data-act]'),
+      () => (targetIdx >= 0 ? $(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) : null),
+      "#input",
+    ]);
     return;
   }
   if (act === "tool-save" || act === "tool-submit") {
@@ -3205,10 +3289,21 @@ $("#log").addEventListener("click", async (e) => {
     const val = ta ? ta.value : (toolDrafts[key] || "");
     if (act === "tool-submit" && (!ensureValidTools() || !validateBeforeSend())) return;
     const tail = toolChainTailNode(node, path);
-    addNode(tail.id, { role: "tool", tool_call_id: callId, content: val });
+    const added = addNode(tail.id, { role: "tool", tool_call_id: callId, content: val });
     delete toolDrafts[key];
     save(); render(); updateCurl(); scheduleBudget(true);
-    if (act === "tool-submit") generate();
+    if (act === "tool-submit") {
+      generate();
+      restoreFocus(["#send", "#input"]);
+    } else {
+      restoreFocus([
+        () => findMsgControl(id, "textarea.tc-input"),
+        () => findMsgControl(id, 'button[data-act="tool-continue-all"]'),
+        () => findMsgControl(added.id, 'button[data-act="tool-continue"]'),
+        () => $('#log button[data-act="tool-continue"]'),
+        "#input",
+      ]);
+    }
     return;
   }
   if (act === "tool-continue-all") {
@@ -3238,9 +3333,16 @@ if ($("#tray-tiles")) {
   $("#tray-tiles").addEventListener("click", (e) => {
     const rm = e.target.closest("[data-rm-staged]");
     if (rm && rm.dataset && rm.dataset.rmStaged != null) {
-      staged.splice(Number(rm.dataset.rmStaged), 1);
+      const rmIdx = Number(rm.dataset.rmStaged);
+      staged.splice(rmIdx, 1);
       setAttachError("");
       renderTray();
+      const nextIdx = staged.length ? Math.min(rmIdx, staged.length - 1) : -1;
+      restoreFocus([
+        () => (nextIdx >= 0 ? $(`#tray-tiles button.tile-rm[data-rm-staged="${nextIdx}"]`) : null),
+        "#attach",
+        "#input",
+      ]);
       return;
     }
     const z = e.target.closest("[data-zoom-staged]");
@@ -3250,7 +3352,10 @@ if ($("#tray-tiles")) {
     }
   });
 }
-if ($("#attach-err-close")) $("#attach-err-close").addEventListener("click", () => setAttachError("", { dismissed: true }));
+if ($("#attach-err-close")) $("#attach-err-close").addEventListener("click", () => {
+  setAttachError("", { dismissed: true });
+  restoreFocus(["#input"]);
+});
 if ($("#zoom-close")) $("#zoom-close").addEventListener("click", closeZoom);
 if ($("#zoom-modal")) {
   $("#zoom-modal").addEventListener("click", (e) => { if (e.target === $("#zoom-modal")) closeZoom(); });
@@ -3338,10 +3443,17 @@ if ($("#text-attachments-list")) {
     const b = e.target.closest("button[data-rm-text]");
     if (!b || !b.dataset || b.dataset.rmText == null) return;
     const id = Number(b.dataset.rmText);
+    const rmIdx = attachments.findIndex((a) => a.id === id);
     attachments = attachments.filter((a) => a.id !== id);
     renderAttachments();
     updateCurl();
     scheduleBudget(true);
+    const nextAtt = attachments.length ? attachments[Math.min(rmIdx >= 0 ? rmIdx : 0, attachments.length - 1)] : null;
+    restoreFocus([
+      () => (nextAtt ? $(`#text-attachments-list button[data-rm-text="${nextAtt.id}"]`) : null),
+      "#attach-text",
+      "#input",
+    ]);
   });
 }
 
@@ -4043,11 +4155,26 @@ input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     const zModal = $("#zoom-modal");
-    if (zModal && zModal.open) return;
+    if (zModal && (zModal.open || zModal.classList.contains("show"))) {
+      if (zModal.open) closeZoom();
+      else zModal.classList.remove("show");
+      return;
+    }
+    if (mobileMQ.matches && settingsOpen) {
+      e.preventDefault();
+      setSettingsOpen(false);
+      restoreFocus(["#togglesettings", "#input"]);
+      return;
+    }
     if (busy) ctrl && ctrl.abort();
     else {
       resetNewchatConfirm();
-      if (editingId) { editingId = null; render(); }
+      if (editingId) {
+        const prevEditId = editingId;
+        editingId = null;
+        render();
+        restoreFocus([() => findMsgControl(prevEditId, 'button[data-act="edit"]'), "#input"]);
+      }
     }
   }
   if (!busy && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key.toLowerCase() === "n" || e.code === "KeyN")) {
