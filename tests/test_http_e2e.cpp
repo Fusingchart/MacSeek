@@ -1015,6 +1015,153 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK_EQ(fin, std::string("stop"));
   }
 
+  // 5b. Thinking-mode wo_eos continuations (empty content & partial content; plain answers & DSML tool calls)
+  {
+    auto make_continue_req = [&](const std::string& reasoning, const std::string& partial_content, bool stream) {
+      json::Value rq = json::Value::object();
+      json::Value msgs = json::Value::array();
+      json::Value u = json::Value::object();
+      u.set("role", json::Value("user"));
+      u.set("content", json::Value("Solve this"));
+      msgs.push_back(std::move(u));
+      json::Value a = json::Value::object();
+      a.set("role", json::Value("assistant"));
+      a.set("reasoning_content", json::Value(reasoning));
+      a.set("content", json::Value(partial_content));
+      a.set("wo_eos", json::Value(true));
+      msgs.push_back(std::move(a));
+      rq.set("messages", std::move(msgs));
+      rq.set("stream", json::Value(stream));
+      json::Value kw = json::Value::object();
+      kw.set("thinking_mode", json::Value("thinking"));
+      kw.set("add_generation_prompt", json::Value(false));
+      rq.set("chat_template_kwargs", std::move(kw));
+      return rq;
+    };
+
+    // (a) Streaming continuation from empty-content thinking turn -> streams as delta.content
+    {
+      be.set_reply_text("Final answer: 42.");
+      Resp r = http_req(port, "POST", "/v1/chat/completions",
+                        make_continue_req("Step 1. Step 2.", "", true).dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string("Final answer: 42."));
+      CHECK_EQ(fin, std::string("stop"));
+    }
+
+    // (b) Streaming continuation from partial-content thinking turn with DSML tool call
+    {
+      const std::string dsml_cont =
+          " calling tool.\n\n<｜DSML｜ calls>\n"
+          "<｜DSML｜ invoke name=\"lookup\">\n"
+          "<｜DSML｜ parameter name=\"q\" string=\"true\">macseek</｜DSML｜ parameter>\n"
+          "</｜DSML｜ invoke>\n"
+          "</｜DSML｜ calls>";
+      be.set_reply_text(dsml_cont);
+      Resp r = http_req(port, "POST", "/v1/chat/completions",
+                        make_continue_req("Need data", "Now", true).dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      json::Value tc_delta;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (d["tool_calls"].is_array()) tc_delta = d["tool_calls"];
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string(" calling tool."));
+      CHECK(content.find("DSML") == std::string::npos);
+      CHECK(tc_delta.is_array() && tc_delta.size() == 1);
+      CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("lookup"));
+      CHECK_EQ(tc_delta[0]["function"]["arguments"].str(), std::string("{\"q\": \"macseek\"}"));
+      CHECK_EQ(fin, std::string("tool_calls"));
+    }
+
+    // (c) Streaming continuation from empty-content thinking turn with DSML tool call
+    {
+      const std::string dsml_only =
+          "\n\n<｜DSML｜ calls>\n"
+          "<｜DSML｜ invoke name=\"get_time\">\n"
+          "</｜DSML｜ invoke>\n"
+          "</｜DSML｜ calls>";
+      be.set_reply_text(dsml_only);
+      Resp r = http_req(port, "POST", "/v1/chat/completions",
+                        make_continue_req("Check clock", "", true).dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      json::Value tc_delta;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (d["tool_calls"].is_array()) tc_delta = d["tool_calls"];
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string(""));
+      CHECK(tc_delta.is_array() && tc_delta.size() == 1);
+      CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("get_time"));
+      CHECK_EQ(tc_delta[0]["function"]["arguments"].str(), std::string("{}"));
+      CHECK_EQ(fin, std::string("tool_calls"));
+    }
+
+    // (d) Non-streaming continuation: plain answer
+    {
+      be.set_reply_text("Plain continued reply");
+      Resp r = http_req(port, "POST", "/v1/chat/completions",
+                        make_continue_req("Prior thought", "", false).dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j = json::parse_or_null(r.body);
+      CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("Plain continued reply"));
+      CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].str(), std::string(""));
+      CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+    }
+
+    // (e) Non-streaming continuation: DSML tool call
+    {
+      const std::string dsml_reply =
+          "Fetching...\n\n<｜DSML｜ calls>\n"
+          "<｜DSML｜ invoke name=\"search\">\n"
+          "<｜DSML｜ parameter name=\"term\" string=\"true\">deepseek</｜DSML｜ parameter>\n"
+          "</｜DSML｜ invoke>\n"
+          "</｜DSML｜ calls>";
+      be.set_reply_text(dsml_reply);
+      Resp r = http_req(port, "POST", "/v1/chat/completions",
+                        make_continue_req("Need search", "", false).dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j = json::parse_or_null(r.body);
+      CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("tool_calls"));
+      CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("Fetching..."));
+      CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].str(), std::string(""));
+      CHECK_EQ(j["choices"][0]["message"]["tool_calls"].size(), (size_t)1);
+      CHECK_EQ(j["choices"][0]["message"]["tool_calls"][0]["function"]["name"].str(), std::string("search"));
+      CHECK_EQ(j["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].str(),
+               std::string("{\"term\": \"deepseek\"}"));
+    }
+  }
+
   // 6. Finish::Error (streaming SSE error event and non-streaming HTTP 500 JSON error)
   {
     be.set_reply_text("partial", server::Finish::Error, /*append_eos=*/false);
