@@ -163,6 +163,11 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_GROUP_SMALL_MAX` | `0` | `src/model/ds41.mm` | Maximum prefill chunk token count for `MACSEEK_MOE_GROUP_SMALL`. |
 | `MACSEEK_MATVEC_N_MAX` | `16` | `src/model/ds41.mm` | Maximum batch size `n` using the small-`n` `matvec_n` path instead of GEMM. |
 | `MACSEEK_PF_X16` | `1` | `src/model/ds41.mm` | Convert `P.x`/`P.qrn` to F16 once per prefill layer for reuse across projections. |
+| `MACSEEK_PF_FUSE` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Master switch for prefill (`n > mvn_max`) DRAM-reduction fusions (`wo_a` strided F16, HC/RMSNorm F16, shared router F16, MoE group-0 overwrite). |
+| `MACSEEK_PF_FUSE_WOA` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Write `wo_a` directly to strided F16 `oa_use`, skipping `P.otmp`, `m_ungroup`, and `L.o_b` F32→F16 conversion. |
+| `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
+| `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
+| `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
 | `MACSEEK_PF_CANCEL` | `1` | `src/model/ds41.mm` | Cancel stale pending prefetches when moving to the next layer. |
 | `MACSEEK_PF_GPU_WAIT` | `0` (CPU waits) | `src/model/ds41.mm` | Use GPU `MTLSharedEvent` waits for prefill expert I/O (`0` = CPU waits before commit). |
@@ -242,6 +247,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MVN_SG` | `0` (auto) | `src/kernels/quant.mm` | `matvec_n` simdgroups per threadgroup override (`0` = auto). |
 | `MACSEEK_MVB_NR` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` rows per thread override (`0` = auto). |
 | `MACSEEK_MVB_NSG` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` simdgroups per threadgroup override (`0` = auto). |
+| `MACSEEK_MVB_KQUANT_EXACT` | `1` | `src/kernels/quant.mm` | Enable single-unpack `dot_b` reuse in `q_mv_b` for `Q4_K`, `Q3_K`, and `Q2_K` (`0` = fall back to per-token `Q::dot`). |
+| `MACSEEK_QUANT_ALU_LUT` | `0` | `src/kernels/quant.mm`, `src/kernels/quant_blocks.h` | Opt-in branchless ALU sign/grid computation for `Q1_0`, `IQ2_XXS`, and `IQ2_XS` (`0` = baseline constant-memory LUTs, `1` = branchless ALU). |
 | `MACSEEK_MM_TILE` | `""` (auto by `n`) | `src/kernels/quant.mm` | Fused matmul tile override (`TMxTN_bNB[_sNSG]`, e.g. `128x64_b2_s4`). |
 | `MACSEEK_MM_PREDEQ_N` | `512` | `src/kernels/quant.mm` | Minimum `n` to pre-dequantize weights to F16 for dense GEMM (`0` = never). |
 | `MACSEEK_MOE_GU_NR` | `2` | `src/kernels/quant.mm` | Decode routed MoE gate+up rows per thread. |
@@ -262,14 +269,15 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
+| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations) and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline kernels and `TK=32` down shapes, `1` = optimized). |
 | `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
 | `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD64` | `64x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD48` | `48x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD` | `32x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD16` | `16x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
 
 ---
 

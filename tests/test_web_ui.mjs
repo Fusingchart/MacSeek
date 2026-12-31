@@ -344,7 +344,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
     "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
     "text-attachments-bar", "text-attachments-list",
-    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
@@ -359,7 +359,11 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
-    "f-api-key", "api-base", "api-curl",
+    "sidebar-export-md", "sidebar-import-json", "import-json-input",
+    "storage-import-notice", "storage-import-notice-text", "storage-import-notice-close",
+    "storage-import-confirm", "storage-import-confirm-text",
+    "storage-import-confirm-ok", "storage-import-confirm-cancel",
+    "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -380,7 +384,11 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
+  byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-confirm").hidden = true;
+  byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -388,6 +396,9 @@ function createHarness(initialMsgs = [], opts = {}) {
   const storage = new Map();
   if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
+  }
+  if (opts.prefs !== undefined) {
+    storage.set("macseek.prefs", typeof opts.prefs === "string" ? opts.prefs : JSON.stringify(opts.prefs));
   }
 
   const rafQueue = [];
@@ -401,7 +412,11 @@ function createHarness(initialMsgs = [], opts = {}) {
     body: new MockElement("body"),
     activeElement: null,
     execCommand: () => false,
-    createElement: (tag) => new MockElement(tag),
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      el._ownerDocument = document;
+      return el;
+    },
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
@@ -440,11 +455,37 @@ function createHarness(initialMsgs = [], opts = {}) {
   });
 
   const copied = [];
+  const downloads = [];
+  const blobUrls = new Map();
+  let nextBlobId = 1;
   let clipboardImpl = async (t) => copied.push(t);
+  const origCreateEl = document.createElement;
+  document.createElement = (tag) => {
+    const el = origCreateEl(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const origClick = el.click.bind(el);
+      el.click = () => {
+        if (el.download && el.href && blobUrls.has(el.href)) {
+          downloads.push({ download: el.download, blob: blobUrls.get(el.href) });
+        }
+        origClick();
+      };
+    }
+    return el;
+  };
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
-    innerHeight: 900,
+    innerHeight: opts.innerHeight ?? 900,
+    Blob,
+    URL: {
+      createObjectURL: (blob) => {
+        const u = `blob:mock/${nextBlobId++}`;
+        blobUrls.set(u, blob);
+        return u;
+      },
+      revokeObjectURL: (u) => { blobUrls.delete(u); },
+    },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -454,7 +495,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    matchMedia: opts.matchMedia || ((q) => ({ matches: Boolean(opts.mobile && String(q).includes("max-width: 860px")), addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -478,6 +519,27 @@ function createHarness(initialMsgs = [], opts = {}) {
     AbortController,
     TextDecoder,
     TextEncoder,
+    FileReader: opts.FileReader || class MockFileReader {
+      readAsDataURL(file) {
+        this.result = (file && file.dataUrl) || `data:${(file && file.type) || "application/octet-stream"};base64,AA==`;
+        queueMicrotask(() => { if (this.onload) this.onload(); });
+      }
+    },
+    Image: opts.Image || class MockImage {
+      set src(url) {
+        this._src = url;
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        queueMicrotask(() => {
+          if (String(url).startsWith("data:image/")) {
+            if (this.onload) this.onload();
+          } else if (this.onerror) {
+            this.onerror(new Error("invalid image"));
+          }
+        });
+      }
+      get src() { return this._src || ""; }
+    },
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -485,7 +547,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -493,6 +555,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     byId,
     document,
     copied,
+    downloads,
     setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
@@ -1287,6 +1350,121 @@ test("error responses parse JSON error.message, promote finish_reason=error, and
   });
   await h.api.generate();
   assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+
+  // Dismiss failed message before testing mid-stream SSE error frames
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // HTTP 400 with structured error.code === "context_length_exceeded" and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "Input rejected by backend", type: "invalid_request_error", code: "context_length_exceeded" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const codeErrMsg = h.api.getMsgs()[1];
+  assert.equal(codeErrMsg.error, "Input rejected by backend");
+  assert.equal(codeErrMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes("TRIM OLDEST"));
+
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Mid-stream SSE j.error frame (no choices array) with structured code and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Prefill rejected", type: "invalid_request_error", code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const sseOverflowMsg = h.api.getMsgs()[1];
+  assert.equal(sseOverflowMsg.error, "Prefill rejected");
+  assert.equal(sseOverflowMsg.errorOverflow, true);
+  const sseOverflowHtml = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(sseOverflowHtml.includes("ERROR · Prefill rejected"));
+  assert.ok(sseOverflowHtml.includes('data-act="trim-retry"'));
+  assert.ok(sseOverflowHtml.includes("TRIM OLDEST"));
+
+  // Continue on a node with stale errorOverflow clears errorOverflow when subsequent stream succeeds
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate({ continueNode: sseOverflowMsg });
+  assert.equal(sseOverflowMsg.error, undefined);
+  assert.equal(sseOverflowMsg.errorOverflow, undefined);
+  assert.equal(sseOverflowMsg.content, "Recovered");
+
+  // Mid-stream SSE j.error after partial reasoning and content preserves partial output above error banner
+  const h2 = createHarness([{ role: "user", content: "explain" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking step 1" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Partial reply" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Vision span slice failed", type: "server_error" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const partialMsg = h2.api.getMsgs()[1];
+  assert.equal(partialMsg.reasoning, "Thinking step 1");
+  assert.equal(partialMsg.content, "Partial reply");
+  assert.equal(partialMsg.error, "Vision span slice failed");
+  assert.equal(partialMsg.errorOverflow, false);
+  const partialErrHtml = h2.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(partialErrHtml.includes("ERROR · Vision span slice failed"));
+  assert.ok(partialErrHtml.includes('data-act="retry"'));
+  assert.ok(partialErrHtml.includes('data-act="dismiss"'));
+  assert.equal(partialErrHtml.includes('data-act="trim-retry"'), false);
+
+  // Mid-stream SSE j.error edge cases: plain string and object missing message
+  const h3 = createHarness([{ role: "user", content: "edge 1" }]);
+  h3.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: "plain string backend failure" })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h3.api.generate();
+  assert.equal(h3.api.getMsgs()[1].error, "plain string backend failure");
+  assert.equal(h3.api.getMsgs()[1].errorOverflow, false);
+
+  const h4 = createHarness([{ role: "user", content: "edge 2" }]);
+  h4.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: { code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h4.api.generate();
+  assert.equal(h4.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+  assert.equal(h4.api.getMsgs()[1].errorOverflow, true);
 });
 
 test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
@@ -1509,9 +1687,10 @@ test("vision props load from /props without overwriting #hint-left or rerenderin
   assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
 });
 
-test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+test("image dataUrl validation rejects non-raster/malformed data URLs and escapes attribute values", () => {
   const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
   const badUrl = "javascript:alert(1)";
+  const validUrl = "data:image/png;base64,iVBORw0KGgo=";
   const h = createHarness([
     {
       role: "user",
@@ -1519,25 +1698,32 @@ test("image dataUrl validation rejects non-data:image URLs and escapes attribute
       images: [
         { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
         { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+        { id: 3, name: 'ok"name.png', bytes: 30, width: 10, height: 10, dataUrl: validUrl },
       ],
     },
   ]);
 
   assert.equal(h.api.safeImageUrl(badUrl), "");
   assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
-  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+  assert.equal(h.api.safeImageUrl(xssUrl), "");
+  assert.equal(h.api.safeImageUrl(validUrl), validUrl);
 
   const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
   assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
-  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
-  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!bodyHtml.includes("onload="), "Malformed base64 dataUrl must be rejected");
+  assert.ok(bodyHtml.includes(validUrl), "Valid raster dataUrl must be preserved");
+  assert.ok(bodyHtml.includes("ok&quot;name.png"), "Image name attributes must be HTML-escaped");
 
-  // Tray tiles also escape dataUrl.
-  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  // Tray tiles also reject malformed dataUrl and escape names.
+  h.api.setStaged([
+    { id: 4, name: 't"x.png', bytes: 10, width: 8, height: 8, dataUrl: xssUrl },
+    { id: 5, name: "good.png", bytes: 10, width: 8, height: 8, dataUrl: validUrl },
+  ]);
   h.api.renderTray();
   const trayHtml = h.byId.get("tray-tiles").innerHTML;
-  assert.ok(!trayHtml.includes('" onload="'));
-  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!trayHtml.includes("onload="));
+  assert.ok(trayHtml.includes(validUrl));
+  assert.ok(trayHtml.includes("t&quot;x.png"));
 
   // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
   const html = fs.readFileSync(HTML_PATH, "utf8");
@@ -1710,30 +1896,132 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
   await new Promise((r) => setImmediate(r));
 });
 
-test("text attachment drop ignores images when vision_loaded is true and never reports image as binary", async () => {
-  const h = createHarness();
-  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-  const imgFile = { name: "shot.png", type: "image/png", size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer };
+test("unified #chat drop router handles text drops, image drops, mixed drops, and vision-disabled errors", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes(">DROP FILES OR IMAGES TO ATTACH</div>"), "Drop overlay should advertise both files and images");
 
-  // When vision_loaded=true, drop handler ignores image-only drop and does not call preventDefault or show binary notice.
+  const h = createHarness();
+  const enc = new TextEncoder();
+  const makeTextFile = (name, content, type = "text/plain") => {
+    const bytes = enc.encode(content);
+    return { name, type, size: bytes.length, arrayBuffer: async () => bytes.buffer };
+  };
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const makeImgFile = (name) => ({
+    name,
+    type: "image/png",
+    size: pngBytes.length,
+    arrayBuffer: async () => pngBytes.buffer,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  });
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // #composer should not own a separate drop listener now that #chat handles drops once.
+  assert.equal((h.byId.get("composer").listeners.get("drop") || []).length, 0);
+
+  // 1. Text drop on #chat attaches text file without triggering image attach error.
   h.api.setServerProps({ capabilities: { vision_loaded: true }, vision_loaded: true });
+  h.api.applyVisionProps({ modalities: { vision: true }, vision_loaded: true });
+  const chatEl = h.byId.get("chat");
+  chatEl.dispatchEvent({ type: "dragenter", preventDefault() {}, dataTransfer: { types: ["Files"] } });
+  assert.equal(chatEl.classList.contains("dragover"), true);
+
   let prevented = false;
-  h.byId.get("composer").dispatchEvent({
+  chatEl.dispatchEvent({
     type: "drop",
     preventDefault() { prevented = true; },
-    dataTransfer: { types: ["Files"], files: [imgFile] },
+    dataTransfer: { types: ["Files"], files: [makeTextFile("readme.txt", "hello world")] },
   });
-  await new Promise((r) => setImmediate(r));
-  assert.equal(prevented, false, "Image-only drop must not be intercepted when vision_loaded is true");
+  await flushAsync();
+  assert.equal(prevented, true);
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, 1);
+  assert.equal(h.api.getAttachments()[0].name, "readme.txt");
+  assert.ok(h.byId.get("text-attachments-list").innerHTML.includes("readme.txt"));
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 2. Image-only drop on #chat stages image when vision_loaded is true and never reports binary notice.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeImgFile("shot.png")] },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].name, "shot.png");
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 3. Mixed image + text drop on #chat attaches both without discarding either.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("diagram.png"), makeTextFile("notes.md", "# Notes")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[1].name, "diagram.png");
+  assert.equal(h.api.getAttachments().length, 2);
+  assert.equal(h.api.getAttachments()[1].name, "notes.md");
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 4. When vision_loaded=false, dropped images route to addImageFiles for the vision-disabled notice (not binary error),
+  //    while text files in the same drop still attach.
+  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
+  h.api.applyVisionProps({ modalities: { vision: false }, vision_loaded: false });
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("blocked.png"), makeTextFile("extra.js", "export const x = 1;")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2, "Blocked image must not be staged when vision is disabled");
+  assert.equal(h.api.getAttachments().length, 3, "Text file in mixed drop must still attach when vision is disabled");
+  assert.equal(h.api.getAttachments()[2].name, "extra.js");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
 
-  // When vision_loaded=false, image gets a clear text-only notice (not "is binary (not supported)").
-  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
-  await h.api.addTextFiles([imgFile], { fromDrop: false });
+  // 5. Click-to-attach image via addTextFiles(fromDrop: false) still shows image-specific notice (not binary error).
+  await h.api.addTextFiles([makeImgFile("picked.png")], { fromDrop: false });
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   const notice = h.byId.get("text-attach-notice-text").textContent;
   assert.ok(notice.includes("image file"), `Expected image-specific notice, got: ${notice}`);
   assert.ok(!notice.includes("is binary (not supported)"));
+
+  // 6. Drop while busy clears .dragover state and does not attach files.
+  h.api.setStaged([]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return { ok: true, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return { ok: true, json: async () => ({ count: 2, context_max: 4096 }) };
+  });
+  h.byId.get("input").value = "hold busy";
+  h.byId.get("composer").requestSubmit();
+  await flushAsync();
+  assert.equal(h.api.getBusy(), true);
+  const prevAttCount = h.api.getAttachments().length;
+  const prevStagedCount = h.api.getStaged().length;
+  chatEl.classList.add("dragover");
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeTextFile("ignored.txt", "nope"), makeImgFile("ignored.png")] },
+  });
+  await flushAsync();
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, prevAttCount);
+  assert.equal(h.api.getStaged().length, prevStagedCount);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await flushAsync();
 });
 
 test("save() handles IndexedDB QuotaExceededError by stripping raw attachment text and surfacing warning", async () => {
@@ -1820,6 +2108,608 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
 
+test("JSON export and import round-trip restores branching tree, sibling branches, and activeLeafId", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  // Build a branching tree: u1 -> a1 -> u2, plus sibling branch u1 -> a2 (active)
+  const u1 = h.api.addNode(null, { role: "user", content: "First question" });
+  const a1 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 1" });
+  h.api.addNode(a1.id, { role: "user", content: "Follow-up on branch 1" });
+  const a2 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 2", reasoning: "Branch 2 thought" });
+
+  h.byId.get("sidebar-export-json").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.json");
+  const exportedJson = await h.downloads[0].blob.text();
+
+  // Clear chat via two-step NEW button.
+  h.byId.get("newchat").click();
+  h.byId.get("newchat").click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length, 0);
+
+  // Import exported JSON into empty chat (applies immediately without confirmation).
+  await h.api.importTranscriptFile({ size: exportedJson.length, text: async () => exportedJson });
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  const restoredTree = h.api.getTree();
+  assert.equal(Object.keys(restoredTree.nodes).length, 4);
+  assert.equal(restoredTree.activeLeafId, a2.id);
+  assert.equal(restoredTree.nodes[u1.id].children.length, 2);
+  const activePath = h.api.getMsgs();
+  assert.equal(activePath.length, 2);
+  assert.equal(activePath[0].content, "First question");
+  assert.equal(activePath[1].content, "Answer branch 2");
+  // Persisted to IndexedDB
+  const stored = idb.stores.get("transcripts").get("active");
+  assert.equal(stored.activeLeafId, a2.id);
+  assert.equal(Object.keys(stored.nodes).length, 4);
+});
+
+test("JSON import rejects malformed, empty, or oversized payloads without altering active conversation", async () => {
+  const h = createHarness([{ role: "user", content: "Keep me" }]);
+  const beforeId = h.api.getMsgs()[0].id;
+
+  // Malformed JSON
+  await h.api.importTranscriptFile({ size: 12, text: async () => "{not valid!!" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("INVALID JSON"));
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.api.getMsgs()[0].id, beforeId);
+
+  // Empty object {}
+  await h.api.importTranscriptFile({ size: 2, text: async () => "{}" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("UNRECOGNIZED"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Tree with zero valid nodes
+  const zeroNodes = JSON.stringify({ version: 2, nodes: { bad: { role: "bogus" } }, rootIds: [], activeLeafId: null });
+  await h.api.importTranscriptFile({ size: zeroNodes.length, text: async () => zeroNodes });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("NO VALID MESSAGES"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Oversized file (> 32 MB)
+  await h.api.importTranscriptFile({ size: 40 * 1024 * 1024, text: async () => "[]" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("EXCEEDS"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Dismiss notice
+  h.byId.get("storage-import-notice-close").click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+});
+
+test("JSON import on non-empty chat requires confirmation, cancels on Escape/Cancel, and blocks while busy", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Existing message" }], { indexedDB: idb.indexedDB });
+  h.api.toolDrafts.call_1 = "unsaved draft";
+  h.api.setStaged([{ id: 1, name: "a.png", type: "image/png", bytes: 10, width: 1, height: 1, dataUrl: "data:image/png;base64,AA==" }]);
+
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported prompt" },
+    { role: "assistant", content: "Imported answer" },
+  ]);
+
+  // Blocked while busy
+  h.api.setBusy(true);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, true);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+  h.api.setBusy(false);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, false);
+
+  // Non-empty chat shows confirmation first
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Escape cancels cleanly
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and cancel via Cancel button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  h.byId.get("storage-import-confirm-cancel").click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and confirm via Replace button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs().length, 2);
+  assert.equal(h.api.getMsgs()[0].content, "Imported prompt");
+  assert.equal(h.api.getMsgs()[1].content, "Imported answer");
+  assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+  assert.equal(h.api.getStaged().length, 0);
+});
+
+test("exportMarkdown downloads macseek-transcript.md for active branch only with dynamic fences and attachment status", async () => {
+  const h = createHarness();
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Check these files",
+    attachments: [
+      { name: "snippet.md", size: 42, text: "Here is ```js\ncode()\n``` inside\n", tokens: 12, exact: true },
+      { name: "omitted.log", size: 1500000, textOmitted: true, tokens: 38420, exact: false },
+    ],
+  });
+  // Inactive sibling branch (must NOT appear in Markdown export)
+  h.api.addNode(u1.id, { role: "assistant", content: "INACTIVE BRANCH REPLY" });
+  // Active branch with reasoning, tool call, tool result, and final answer
+  const a2 = h.api.addNode(u1.id, {
+    role: "assistant",
+    reasoning: "Thinking with ```triple``` backticks",
+    content: "Running tool now.",
+    tool_calls: [{ id: "call_42", type: "function", function: { name: "get_stats", arguments: '{"detail":"```full```"}' } }],
+  });
+  const t1 = h.api.addNode(a2.id, { role: "tool", tool_call_id: "call_42", content: '{"ok":true,"note":"```done```"}' });
+  h.api.addNode(t1.id, { role: "assistant", content: "All checks passed." });
+
+  h.byId.get("sidebar-export-md").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.md");
+  const mdText = await h.downloads[0].blob.text();
+
+  assert.ok(mdText.includes("# MacSeek Transcript"));
+  assert.ok(mdText.includes("## 01 · User"));
+  assert.ok(mdText.includes("### Attachment: snippet.md"));
+  assert.ok(mdText.includes("````md\nHere is ```js\ncode()\n``` inside\n````"), "Attachment with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Attachment: omitted.log"));
+  assert.ok(mdText.includes("> [Attachment content omitted from saved storage]"));
+  assert.ok(!mdText.includes("INACTIVE BRANCH REPLY"), "Inactive sibling branches must be excluded from Markdown export");
+  assert.ok(mdText.includes("### Reasoning"));
+  assert.ok(mdText.includes("````text\nThinking with ```triple``` backticks\n````"), "Reasoning with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Tool Call: get_stats (`call_42`)"));
+  assert.ok(mdText.includes("## 03 · Tool Result · get_stats (`call_42`)"));
+  assert.ok(mdText.includes("All checks passed."));
+});
+
+test("reloaded attachment chips with textOmitted render OMITTED badge and accessible title", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  h1.api.addNode(null, {
+    role: "user",
+    content: "Summarize trace",
+    attachments: [{ name: "bench_200k_trace.log", size: 1468006, text: "x".repeat(5000), tokens: 38420, exact: false }],
+  });
+  await h1.api.save();
+
+  // Simulate reload from IndexedDB where textOmitted: true was stored.
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const h2 = createHarness(storedTree);
+  const firstMsgHtml = h2.log.children[0].innerHTML;
+  assert.ok(firstMsgHtml.includes('class="msg-text-att-chip omitted"'), "Omitted attachment chip should have omitted class");
+  assert.ok(firstMsgHtml.includes('title="Attachment content was omitted from saved storage after quota fallback"'), "Omitted chip must have accessible title");
+  assert.ok(firstMsgHtml.includes('<span class="msg-text-att-badge">OMITTED</span>'), "Omitted chip must render OMITTED badge");
+
+  // Non-omitted attachment chip should NOT render the OMITTED badge.
+  const h3 = createHarness([{
+    role: "user",
+    content: "Normal file",
+    attachments: [{ name: "notes.txt", size: 120, text: "hello", tokens: 5, exact: true }],
+  }]);
+  const normalHtml = h3.log.children[0].innerHTML;
+  assert.ok(normalHtml.includes('class="msg-text-att-chip"'));
+  assert.ok(!normalHtml.includes("msg-text-att-badge"));
+  assert.ok(!normalHtml.includes("OMITTED"));
+});
+
+test("JSON import sanitizes crafted meta XSS payloads, drops unsafe SVG/AVIF images, and resets composer draft", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const svgUrl = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+  const avifUrl = "data:image/avif;base64,AAAAIGZ0eXBhdmlm";
+  const h = createHarness([{ role: "user", content: "Old chat" }]);
+  h.byId.get("input").value = "Unsent composer draft";
+
+  const craftedPayload = JSON.stringify({
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: {
+        id: "n1",
+        parentId: null,
+        role: "user",
+        content: "Imported prompt",
+        children: ["n2"],
+        lastChildId: "n2",
+        images: [
+          { id: 1, name: "evil.svg", type: "image/svg+xml", bytes: 40, width: 10, height: 10, dataUrl: svgUrl },
+          { id: 2, name: "bad.avif", type: "image/avif", bytes: 40, width: 10, height: 10, dataUrl: avifUrl },
+          { id: 3, name: "safe.png", type: "image/png", bytes: 40, width: 10, height: 10, dataUrl: validPng },
+        ],
+      },
+      n2: {
+        id: "n2",
+        parentId: "n1",
+        role: "assistant",
+        content: "Imported reply",
+        children: [],
+        lastChildId: null,
+        meta: {
+          ttft: "<img src=x onerror=alert(1)>",
+          t: {
+            prompt_n: "<svg/onload=alert(2)>",
+            cache_n: 4,
+            predicted_n: 7,
+            prompt_per_second: "bad",
+            predicted_per_second: 12.5,
+          },
+          finish: "<img src=x onerror=alert(3)>",
+        },
+      },
+    },
+  });
+
+  await h.api.importTranscriptFile({ size: craftedPayload.length, text: async () => craftedPayload });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.byId.get("input").value, "", "Composer draft must be cleared on import");
+
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].images.length, 1, "Unsafe SVG and AVIF images must be stripped during JSON import");
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[1].meta.ttft, undefined);
+  assert.equal(msgs[1].meta.t.prompt_n, undefined);
+  assert.equal(msgs[1].meta.t.cache_n, 4);
+  assert.equal(msgs[1].meta.t.predicted_n, 7);
+  assert.equal(msgs[1].meta.t.prompt_per_second, undefined);
+  assert.equal(msgs[1].meta.t.predicted_per_second, 12.5);
+
+  const metaDom = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!metaDom.includes("<img"), "Imported meta.finish must not inject raw HTML");
+  assert.ok(!metaDom.includes("<svg"), "Imported meta.t.prompt_n must not inject raw HTML");
+  assert.ok(metaDom.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"), "Imported meta.finish must be HTML-escaped");
+});
+
+test("crafted meta fields are sanitized in sanitizeNodeData, SSE chunks, and metaHtml", async () => {
+  const craftedMeta = {
+    ttft: "<img src=x onerror=alert(1)>",
+    t: {
+      prompt_n: "<svg/onload=alert(1)>",
+      cache_n: "<script>alert(2)</script>",
+      predicted_n: "<b>bad</b>",
+      prompt_per_second: "Infinity",
+      predicted_per_second: NaN,
+      extra: "ignored",
+    },
+    finish: "<img src=x onerror=alert(3)>",
+    evil: "<script>alert(4)</script>",
+  };
+
+  // Persisted storage with crafted meta should strip invalid numeric fields and keep only safe values.
+  const h = createHarness([
+    { role: "user", content: "Hi" },
+    { role: "assistant", content: "Hello", meta: craftedMeta },
+  ]);
+
+  const sanitized = h.api.sanitizeNodeData({ role: "assistant", content: "x", meta: craftedMeta });
+  assert.deepEqual(JSON.parse(JSON.stringify(sanitized.meta)), { finish: "<img src=x onerror=alert(3)>" });
+
+  // Valid numeric fields survive sanitizeNodeData while malformed ones are dropped.
+  const mixed = h.api.sanitizeNodeData({
+    role: "assistant",
+    content: "ok",
+    meta: {
+      ttft: 450,
+      t: { prompt_n: 12, cache_n: "<b>1</b>", predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+      finish: "length",
+    },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(mixed.meta)), {
+    ttft: 450,
+    t: { prompt_n: 12, predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+    finish: "length",
+  });
+
+  // Direct metaHtml() call coerces numeric fields and escapes finish.
+  const directHtml = h.api.metaHtml(craftedMeta);
+  assert.ok(!directHtml.includes("<img"), "Raw HTML in finish must be escaped");
+  assert.ok(!directHtml.includes("<svg"), "Crafted prompt_n must not be rendered");
+  assert.ok(!directHtml.includes("<script"), "Crafted cache_n must not be rendered");
+  assert.ok(!directHtml.includes("NaN"), "Invalid numbers must not render NaN");
+  assert.ok(directHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"), "Escaped finish text should be rendered");
+
+  // Rendered DOM node for persisted message must not contain raw HTML tags from meta.
+  const persistedMetaHtml = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!persistedMetaHtml.includes("<img"));
+  assert.ok(persistedMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"));
+
+  // SSE stream with crafted timings and finish_reason must be sanitized before rendering.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [{ delta: {}, finish_reason: "<img src=x onerror=alert(9)>" }],
+          timings: { prompt_n: "<svg/onload=1>", cache_n: 5, predicted_n: 3, prompt_per_second: 50, predicted_per_second: "bad" },
+        })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Trigger SSE";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+
+  const msgs = h.api.getMsgs();
+  const lastMsg = msgs[msgs.length - 1];
+  assert.equal(lastMsg.meta.t.prompt_n, undefined);
+  assert.equal(lastMsg.meta.t.cache_n, 5);
+  assert.equal(lastMsg.meta.t.predicted_n, 3);
+  assert.equal(lastMsg.meta.t.predicted_per_second, undefined);
+  const sseMetaHtml = h.log.children[h.log.children.length - 1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!sseMetaHtml.includes("<svg"));
+  assert.ok(!sseMetaHtml.includes("<img"));
+  assert.ok(sseMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(9)&gt;"));
+});
+
+test("tampered macseek.prefs values fall back to INITIAL_PREFS and renderFields escapes attribute values", () => {
+  const h = createHarness([], {
+    prefs: {
+      temperature: '0.6" onfocus="alert(1)',
+      top_p: 0.85,
+      max_tokens: '" onload="alert(2)',
+      seed: "",
+      top_k: null,
+      min_p: "Infinity",
+    },
+  });
+
+  // Tampered numeric fields revert to INITIAL_PREFS; valid finite numbers and blank seed are preserved.
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.85);
+  assert.equal(h.api.prefs.max_tokens, 4096);
+  assert.equal(h.api.prefs.seed, "");
+  assert.equal(h.api.prefs.top_k, 0);
+  assert.equal(h.api.prefs.min_p, 0);
+
+  const initialFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!initialFieldsHtml.includes("onfocus="));
+  assert.ok(!initialFieldsHtml.includes("onload="));
+
+  // Even if prefs is mutated directly before renderFields(), HTML attributes are escaped.
+  h.api.prefs.temperature = '1" onfocus="alert(1)';
+  h.api.renderFields();
+  const escapedFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!escapedFieldsHtml.includes('" onfocus="'), "Unescaped attribute injection must be prevented");
+  assert.ok(escapedFieldsHtml.includes('value="1&quot; onfocus=&quot;alert(1)"'));
+});
+
+test("raster image allowlist rejects SVG/AVIF and accepts HEIC across safeImageUrl, sanitizeNodeData, and addImageFiles", async () => {
+  const svgDataUrl = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+  const svgRawUrl = "data:image/svg+xml,<svg onload=alert(1)>";
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const validJpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const validWebp = "data:image/webp;base64,UklGRh4AAABXRUJQ";
+  const validGif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+  const validHeic = "data:image/heic;base64,AAAAIGZ0eXBoZWlj";
+  const validBmp = "data:image/bmp;base64,Qk0=";
+  const rejectedAvif = "data:image/avif;base64,AAAAIGZ0eXBhdmlm";
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(v) {
+      this._src = v;
+      queueMicrotask(() => {
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Legacy transcript",
+      images: [
+        { id: 1, name: "evil.svg", bytes: 100, width: 10, height: 10, dataUrl: svgDataUrl },
+        { id: 2, name: "unsupported.avif", bytes: 100, width: 10, height: 10, dataUrl: rejectedAvif },
+        { id: 3, name: "good.png", bytes: 100, width: 10, height: 10, dataUrl: validPng },
+        { id: 4, name: "good.heic", bytes: 100, width: 10, height: 10, dataUrl: validHeic },
+      ],
+    },
+  ], { FileReader: MockFileReader, Image: MockImage });
+
+  // safeImageUrl accepts only the six backend-supported raster MIME types with valid base64 payloads.
+  assert.equal(h.api.safeImageUrl(svgDataUrl), "");
+  assert.equal(h.api.safeImageUrl(svgRawUrl), "");
+  assert.equal(h.api.safeImageUrl(rejectedAvif), "");
+  assert.equal(h.api.safeImageUrl("data:image/tiff;base64,AAAA"), "");
+  assert.equal(h.api.safeImageUrl("data:image/png;base64,"), "");
+  assert.equal(h.api.safeImageUrl(validPng), validPng);
+  assert.equal(h.api.safeImageUrl(validJpeg), validJpeg);
+  assert.equal(h.api.safeImageUrl(validWebp), validWebp);
+  assert.equal(h.api.safeImageUrl(validGif), validGif);
+  assert.equal(h.api.safeImageUrl(validHeic), validHeic);
+  assert.equal(h.api.safeImageUrl(validBmp), validBmp);
+
+  // sanitizeNodeData drops legacy SVG and AVIF data URLs while preserving PNG and HEIC.
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].images.length, 2);
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[0].images[1].dataUrl, validHeic);
+
+  // isImageFile routes SVG and AVIF as image files (for explicit rejection rather than text attachment).
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "image/svg+xml" }), true);
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.avif", type: "image/avif" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.heic", type: "image/heic" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.png", type: "image/png" }), true);
+
+  // addImageFiles rejects image/svg+xml and image/avif, and accepts image/png and image/heic.
+  await h.api.addImageFiles([
+    { name: "evil.svg", type: "image/svg+xml", size: 64, _dataUrl: svgDataUrl },
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+    { name: "ok.png", type: "image/png", size: 64, _dataUrl: validPng },
+    { name: "ok.heic", type: "image/heic", size: 64, _dataUrl: validHeic },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[0].name, "ok.png");
+  assert.equal(h.api.getStaged()[1].name, "ok.heic");
+  const attachErrText = h.byId.get("attach-err-msg").textContent;
+  assert.ok(attachErrText.includes("UNSUPPORTED IMAGE FORMAT: evil.svg"));
+  assert.ok(attachErrText.includes("(+1 MORE)"));
+
+  await h.api.addImageFiles([
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("UNSUPPORTED IMAGE FORMAT: unsupported.avif"));
+});
+
+test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const fileInputMatch = html.match(/<input id="file-input"[^>]*accept="([^"]+)"/);
+  assert.ok(fileInputMatch, "Expected #file-input accept attribute");
+  assert.equal(
+    fileInputMatch[1],
+    "image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp"
+  );
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl || "data:application/octet-stream;base64,iVBORw0KGgo=";
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(val) {
+      this._src = val;
+      queueMicrotask(() => {
+        if (/^data:image\//i.test(val)) {
+          this.naturalWidth = 16;
+          this.naturalHeight = 12;
+          if (this.onload) this.onload();
+        } else if (this.onerror) {
+          this.onerror();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: MockImage });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: true, modalities: { vision: true } }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+
+  // Unsupported formats must be rejected with allowed-formats error and never staged.
+  for (const bad of [
+    { name: "diagram.svg", type: "image/svg+xml", size: 64 },
+    { name: "photo.avif", type: "image/avif", size: 64 },
+    { name: "scan.tiff", type: "image/tiff", size: 64 },
+    { name: "photo.heif", type: "image/heif", size: 64 },
+    { name: "photo.avif", type: "", size: 64 },
+  ]) {
+    assert.equal(h.api.isImageFile(bad), true, `${bad.name} should route as an image file`);
+    await h.api.addImageFiles([bad]);
+    assert.equal(h.api.getStaged().length, 0, `${bad.name} must not be staged`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+    const errText = h.byId.get("attach-err-msg").textContent;
+    for (const fmt of ["PNG", "JPEG", "WebP", "GIF", "HEIC", "BMP"]) {
+      assert.ok(errText.includes(fmt), `Expected ${fmt} in error message: ${errText}`);
+    }
+  }
+
+  // Valid PNG with empty file.type resolves image/png, normalizes data URL, and stages one tile.
+  const emptyMimePng = {
+    name: "photo.png",
+    type: "",
+    size: 128,
+    _dataUrl: "data:application/octet-stream;base64,iVBORw0KGgo=",
+  };
+  assert.equal(h.api.isImageFile(emptyMimePng), true);
+  assert.equal(h.api.resolveAllowedImageMime(emptyMimePng), "image/png");
+  await h.api.addImageFiles([emptyMimePng]);
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].type, "image/png");
+  assert.equal(h.api.getStaged()[0].dataUrl, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.api.safeImageUrl(h.api.getStaged()[0].dataUrl), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("saved vision chat blocks submit when vision_loaded is false and clears on new text-only chat", async () => {
+  const savedImg = {
+    id: 1,
+    name: "photo.png",
+    type: "image/png",
+    bytes: 68,
+    width: 1,
+    height: 1,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Describe this", images: [savedImg] },
+    { role: "assistant", content: "A tiny pixel." },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  assert.equal(h.byId.get("send").disabled, true, "#send must be disabled when history has images and vision is off");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true, "#attach-err must show vision-disabled notice");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // Attempting to submit must NOT append a user message or call /v1/chat/completions.
+  h.byId.get("input").value = "Follow-up question";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "Blocked submit must not add a user message");
+  assert.equal(chatCalls, 0, "Blocked submit must not call /v1/chat/completions");
+  assert.equal(h.byId.get("send").disabled, true);
+
+  // Starting a fresh text-only chat clears the alert and re-enables #send even with vision_loaded=false.
+  h.byId.get("newchat").click(); // arm confirmation
+  h.byId.get("newchat").click(); // confirm clear
+  assert.equal(h.api.getMsgs().length, 0);
+  assert.equal(h.byId.get("send").disabled, false, "#send must be enabled in a fresh text-only chat");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false, "#attach-err must clear on fresh chat");
+});
+
 test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
@@ -1849,9 +2739,10 @@ test("mobile header reflows status onto a full-width second row at <= 560px with
   );
   assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
 
-  // Preserve 860px single-row tablet rules and 44px touch targets.
+  // Preserve 860px single-row tablet rules and 44px touch targets via global --target-min token.
   assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
-  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?:root\s*\{\s*--target-min:\s*44px;\s*\}/);
 });
 
 test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
@@ -1926,7 +2817,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
   assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
-  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?--target-min:\s*44px/);
 });
 
 test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
@@ -2008,4 +2899,341 @@ test("composer uses rem container query to stack actions and wraps #text-attachm
   // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
   assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Static markup checks (Requirements 1-5)
+  assert.match(html, /id="attach-text"[^>]*aria-label="Attach local text or code files"/);
+  assert.match(html, /id="attach"[^>]*aria-label="Attach images"/);
+  assert.match(html, /class="budget-track"[^>]*role="progressbar"[^>]*aria-label="Token budget usage"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"[^>]*aria-valuetext=/);
+  assert.match(html, /id="schema-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /id="tools-err"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /id="api-key-err"[^>]*role="alert"[^>]*hidden/);
+
+  const h = createHarness();
+
+  // Requirement 1: renderBudget updates aria-valuenow and aria-valuetext on #budget-track
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 10000, default_max_tokens: 2000 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 10000, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  const trackEl = h.byId.get("budget-track");
+  assert.equal(trackEl.getAttribute("aria-valuenow"), "20");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("2,000"));
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("8,000 REMAINING"));
+
+  // Requirement 2: renderToolsStatus toggles aria-invalid and aria-describedby on #tools-json
+  const toolsEl = h.byId.get("tools-json");
+  h.api.prefs.tools = "{bad json";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), "true");
+  assert.equal(toolsEl.getAttribute("aria-describedby"), "tools-err");
+  assert.equal(h.byId.get("tools-err").hidden, false);
+
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"get_weather"}}]';
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+  assert.equal(h.byId.get("tools-err").hidden, true);
+
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 3: updateSchemaUI toggles aria-invalid and aria-describedby on #schema-body
+  const schemaEl = h.byId.get("schema-body");
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  assert.equal(schemaEl.getAttribute("aria-describedby"), "schema-status");
+
+  h.api.prefs.schema_body = '{"type":"object"}';
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  h.api.prefs.output_format = "text";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 4: HTTP 401 from /props, /v1/stats, and /v1/chat/completions links #f-api-key to #api-key-err
+  const apiKeyEl = h.byId.get("f-api-key");
+  const apiKeyErrEl = h.byId.get("api-key-err");
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+  assert.ok(apiKeyErrEl.textContent.length > 0);
+
+  // Successful /props clears auth error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/stats sets error; 200 from /v1/stats clears it
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/chat/completions sets error (and finally's refreshStats also sees 401 until key is fixed)
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 2, context_max: 4096, remaining: 4094 }) };
+  });
+  h.byId.get("input").value = "hi";
+  h.byId.get("composer").requestSubmit();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  // Subsequent 200 from /props clears error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // Requirement 6: toolCallsHtml includes fnName in textarea and button aria-labels (single & multi-pending)
+  const singleMsg = {
+    id: "m1",
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"NYC"}' } }],
+  };
+  const singleHtml = h.api.toolCallsHtml(singleMsg, 0, false, [singleMsg]);
+  assert.ok(singleHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(singleHtml.includes('aria-label="Submit tool result for get_weather and continue"'));
+  assert.ok(singleHtml.includes('aria-label="Save tool result for get_weather"'));
+
+  const multiMsg = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "lookup_time", arguments: "{}" } },
+    ],
+  };
+  const multiHtml = h.api.toolCallsHtml(multiMsg, 0, false, [multiMsg]);
+  assert.ok(multiHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
+});
+
+test("web/index.html enforces global --target-min CSS tokens for buttons across desktop and coarse-pointer viewports", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Default --target-min in :root and global button base rule
+  assert.match(css, /:root\s*\{[^}]*--target-min:\s*24px;/, "Expected --target-min: 24px in :root");
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/, "Expected base button rule using --target-min");
+
+  // .tile-rm uses --target-min instead of hardcoded 20px dimensions
+  const tileRmMatch = css.match(/\.tile-rm\s*\{[^}]*\}/);
+  assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
+  assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
+  assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
+  const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
+  const coarseBlock = coarseMatch[1];
+  assert.match(coarseBlock, /:root\s*\{\s*--target-min:\s*44px;\s*\}/, "Expected --target-min: 44px in coarse-pointer media query");
+  assert.ok(coarseBlock.includes(".msg .tools .branch-pos"));
+  assert.ok(coarseBlock.includes("details.think summary"));
+  assert.ok(coarseBlock.includes("details.diag summary"));
+  assert.ok(coarseBlock.includes(".field input"));
+  assert.ok(coarseBlock.includes("min-height: var(--target-min)"));
+  assert.ok(!coarseBlock.includes("header .acts button"), "Redundant button selectors should be removed from coarse-pointer allowlist");
+
+  // On coarse/mobile viewports, .tile-rm sits beside .tile-thumb instead of overlapping it.
+  assert.match(coarseBlock, /\.tile-box\s*\{[^}]*display:\s*flex/, "Coarse/mobile .tile-box should lay out thumbnail and remove button side-by-side");
+  assert.match(coarseBlock, /\.tile-rm\s*\{[^}]*position:\s*static/, "Coarse/mobile .tile-rm must not overlay .tile-thumb");
+});
+
+test("mobile dock caps #input autosize, condenses #budget-bar, and preserves desktop and short-viewport rules", async () => {
+  const mkMatchMedia = ({ mobile = false, short = false } = {}) => {
+    const listeners = [];
+    const mq = (q) => ({
+      get matches() {
+        if (q.includes("max-width: 860px")) return mobile;
+        if (q.includes("max-height: 450px")) return short;
+        return false;
+      },
+      addEventListener: (_ev, fn) => listeners.push(fn),
+    });
+    return {
+      matchMedia: mq,
+      setState(next) {
+        if (next.mobile !== undefined) mobile = next.mobile;
+        if (next.short !== undefined) short = next.short;
+        for (const fn of listeners) fn();
+      },
+    };
+  };
+
+  // Mobile viewport (360x640): autosize caps at min(640*0.22, 96) = 96px and budget text is condensed.
+  const mm = mkMatchMedia({ mobile: true, short: false });
+  const h = createHarness([], { innerHeight: 640, matchMedia: mm.matchMedia });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 32768, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: true, json: async () => ({ count: 2480, context_max: 32768, remaining: 26192 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  const input = h.byId.get("input");
+  input.scrollHeight = 400;
+  h.api.autosize();
+  assert.equal(input.style.height, "96px", "Mobile autosize must cap #input at 96px");
+
+  // Short-viewport fallback (max-height: 450px) caps at min(innerHeight * 0.25, 88).
+  mm.setState({ mobile: true, short: true });
+  assert.equal(input.style.height, "88px", "Short viewport autosize must cap #input at 88px");
+
+  // Desktop viewport (> 860px) caps at innerHeight * 0.4 and restores full budget text.
+  mm.setState({ mobile: false, short: false });
+  assert.equal(input.style.height, `${640 * 0.4}px`, "Desktop autosize must cap #input at 40% of innerHeight");
+  assert.ok(h.byId.get("budget-text").textContent.includes("REPLY MAX"), "Desktop budget text must show full REPLY MAX label");
+  assert.ok(h.byId.get("budget-rem").textContent.includes("REMAINING"), "Desktop budget remainder must show REMAINING");
+
+  // Switch back to mobile: budget bar condenses into single-line summary while #budget-track keeps full ARIA values.
+  mm.setState({ mobile: true, short: false });
+  assert.ok(h.byId.get("budget-text").textContent.includes("/ 32K TOK"), `Expected condensed 32K TOK label, got: ${h.byId.get("budget-text").textContent}`);
+  assert.ok(h.byId.get("budget-rem").textContent.endsWith("REM"), `Expected condensed REM label, got: ${h.byId.get("budget-rem").textContent}`);
+  const trackEl = h.byId.get("budget-track");
+  assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
+
+  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
+  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
+  assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
+  assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
+  assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
+});
+
+test("restoreFocus skips hidden, disabled, and detached controls and banner dismissals restore focus without background theft", () => {
+  const h = createHarness();
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  const attach = h.byId.get("attach");
+  const exportJson = h.byId.get("export-json");
+
+  // Hidden ancestor (#storage-bar.hidden === true), disabled, and disconnected candidates are skipped.
+  attach.disabled = true;
+  const detached = { isConnected: false, focus() { throw new Error("must not focus detached"); } };
+  const focused = h.api.restoreFocus([detached, "#export-json", "#attach", "#input"]);
+  assert.equal(focused, input);
+  assert.equal(h.document.activeElement, input);
+  attach.disabled = false;
+
+  // Background clearTextNotice() / setAttachError("") must NOT steal focus from another control.
+  send.focus();
+  h.api.clearTextNotice();
+  h.api.setAttachError("");
+  assert.equal(h.document.activeElement, send);
+
+  // Explicit banner dismiss clicks move focus to #input or #export-json.
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  send.focus();
+  h.byId.get("text-attach-notice-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  // Dismissing #storage-warn reveals #storage-bar and focuses #export-json.
+  h.api.enterStorageFallback(new Error("IndexedDB unavailable"));
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.equal(h.document.activeElement, exportJson);
+});
+
+test("mobile Escape closes the settings drawer and focuses #togglesettings while native #zoom-modal dialog retains higher priority", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile settings drawer.
+  toggle.click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Start an in-flight generation so we also verify Escape does not abort generation while #zoom-modal is open.
+  let aborted = false;
+  h.setFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+  }));
+  const genPromise = h.api.generate();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation should be busy");
+
+  // If native <dialog> #zoom-modal is open via showModal(), Escape closes it first without closing drawer or aborting generation.
+  zoomModal.showModal();
+  assert.equal(zoomModal.open, true);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(zoomModal.closeCalls, 1);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(aborted, false, "Escape while #zoom-modal is open must not abort generation");
+
+  // Next Escape closes the mobile settings drawer and returns focus to #togglesettings without aborting generation.
+  let prevented = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+  assert.equal(aborted, false, "Escape closing mobile drawer must not abort generation");
+
+  // Final Escape aborts the in-flight generation cleanly.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  await genPromise;
+  assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
