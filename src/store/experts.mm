@@ -41,7 +41,7 @@ ExpertLayout ExpertLayout::from_gguf(const Gguf& g, bool nocache) {
   ExpertLayout L;
   int64_t n_layers = g.get_i64("deepseek41.block_count", 0);
   int64_t n_experts = g.get_i64("deepseek41.expert_count", 0);
-  if (n_layers < 0 || n_layers > std::numeric_limits<int>::max() ||
+  if (n_layers <= 0 || n_layers > std::numeric_limits<int>::max() ||
       n_experts <= 0 || n_experts > std::numeric_limits<int>::max()) {
     throw std::runtime_error("experts: invalid layout (n_layers=" + std::to_string(n_layers) +
                              ", n_experts=" + std::to_string(n_experts) + ")");
@@ -55,9 +55,13 @@ ExpertLayout ExpertLayout::from_gguf(const Gguf& g, bool nocache) {
       const TensorInfo& t = g.at("blk." + std::to_string(l) + "." + names[k] + ".weight");
       if (t.ne[2] != L.n_experts || t.nbytes % (uint64_t)L.n_experts != 0)
         throw std::runtime_error("experts: bad tensor " + t.name);
+      uint64_t stride = t.nbytes / (uint64_t)L.n_experts;
+      if (stride == 0 || stride > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("experts: invalid stride for " + t.name + " (" + std::to_string(stride) + ")");
+      }
       ExpertMat& m = ll.mat[k];
       m.fd = nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-      m.base = t.offset; m.stride = t.nbytes / (uint64_t)L.n_experts; m.len = (uint32_t)m.stride; m.type = t.type;
+      m.base = t.offset; m.stride = stride; m.len = (uint32_t)stride; m.type = t.type;
       m.file_size = g.file_size(t.split);
     }
     L.layers.push_back(ll);
@@ -112,7 +116,7 @@ struct ExpertCache::Impl {
   std::thread feeder;
 };
 
-ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(new Impl) {
+ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(std::make_unique<Impl>()) {
   if (o_.align == 0) o_.align = 1;
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
@@ -208,11 +212,11 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   p_->io_ev.signaledValue = 0;
   // ---- policy ----
   if (o_.custom_policy) p_->policy = o_.custom_policy;
-  else p_->policy = std::shared_ptr<EvictionPolicy>(make_policy(o_.policy, o_.lfu_decay, o_.lfu_period, o_.lfu_sample).release());
+  else p_->policy = make_policy(o_.policy, o_.lfu_decay, o_.lfu_period, o_.lfu_sample);
   std::vector<int> sc(slots_.size());
   for (size_t s = 0; s < slots_.size(); s++) sc[s] = slots_[s].cls;
-  slot_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
-  slot_gu_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
+  slot_ready_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
+  slot_gu_ready_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
   for (size_t s = 0; s < slots_.size(); s++) {
     slot_ready_[s].store(0, std::memory_order_relaxed);
     slot_gu_ready_[s].store(0, std::memory_order_relaxed);
@@ -603,19 +607,6 @@ int ExpertCache::pin(int layer, const int* ids, int n) {
   return pinned;
 }
 
-void ExpertCache::unpin(int layer, const int* ids, int n) {
-  std::lock_guard<std::mutex> g(mu_);
-  for (int i = 0; i < n; i++) {
-    int s = map_[key(layer, ids[i])];
-    if (s >= 0 && slots_[s].pinned) {
-      slots_[s].pinned = false;
-      p_->policy->on_insert(s, slots_[s].key);
-      if (!p_->pin_count.empty()) p_->pin_count[slots_[s].cls]--;
-    }
-  }
-  cv_.notify_all();
-}
-
 int ExpertCache::pin_resident(int keep_unpinned) {
   std::lock_guard<std::mutex> g(mu_);
   int total = 0;
@@ -817,7 +808,7 @@ void ExpertLease::encode_wait(void* cmdbuf) const {
 // ---------------- bulk stream ----------------
 std::unique_ptr<ExpertStream> ExpertCache::stream(int layer, const int* ids, int n) {
   if (!p_->K) { fprintf(stderr, "experts: stream() needs ring_slots > 0\n"); abort(); }
-  auto st = std::unique_ptr<ExpertStream>(new ExpertStream);
+  auto st = std::make_unique<ExpertStream>();
   st->cache_ = this; st->layer_ = layer;
   std::vector<int> cached, miss;
   {
@@ -941,9 +932,6 @@ void ExpertStream::encode_consumed(void* cb, size_t i) const {
   if (it.cached) return;
   [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:cache_->p_->consume_ev value:it.seq + 1];
 }
-
-void* ExpertStream::ready_event() const { return (__bridge void*)cache_->p_->ready_ev; }
-void* ExpertStream::consume_event() const { return (__bridge void*)cache_->p_->consume_ev; }
 
 // ---------------- stats ----------------
 LayerStats ExpertCache::layer_stats(int l) const { std::lock_guard<std::mutex> g(mu_); return stats_[l]; }

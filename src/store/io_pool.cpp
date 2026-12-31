@@ -1,5 +1,6 @@
 #include "store/io_pool.hpp"
 
+#include "core/env.hpp"
 #include "gguf/gguf.hpp"
 
 #include <pthread.h>
@@ -13,8 +14,7 @@ namespace ms {
 
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
-  const char* bs = getenv("MACSEEK_IOPOOL_BATCH_SCOPE");
-  batch_scope_ = bs && atoi(bs) != 0;
+  batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", false);
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 
@@ -206,7 +206,7 @@ void IoPool::run(int id) {
   char* scratch = (char*)mmap(nullptr, sb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   if (scratch == MAP_FAILED) { perror("io scratch"); abort(); }
   // MACSEEK_IO_BOUNCE=1 (diagnostic): DMA into a private bounce buffer, then CPU-copy into the destination
-  static const bool bounce = getenv("MACSEEK_IO_BOUNCE") && atoi(getenv("MACSEEK_IO_BOUNCE")) != 0;
+  static const bool bounce = env_bool("MACSEEK_IO_BOUNCE", false);
   char* bb = nullptr; size_t bbn = 0;
   for (;;) {
     IoRequestPtr r; size_t idx; bool wake;
@@ -221,7 +221,7 @@ void IoPool::run(int id) {
       // Global gate+up-first priority within demand queue q_[0]: issue all tag==0 (gate+up) chunks across all miss
       // experts in the layer before any expert's tag==1 (down) chunks, so wait_gu() fires as early as possible!
       // (Keep FIFO on q_[1] prefetches so highest-ranked prefetch finishes completely before cancel.)
-      static const bool pf_gu2 = getenv("MACSEEK_IO_PF_GU2") && atoi(getenv("MACSEEK_IO_PF_GU2")) != 0;
+      static const bool pf_gu2 = env_bool("MACSEEK_IO_PF_GU2", false);
       if (!q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
         const uint64_t head_batch = q[0]->batch_id;
         for (size_t i = 1; i < q.size(); i++) {

@@ -45,7 +45,7 @@ struct SettleConfig {
   uint64_t headroom = 3ull << 30;
   uint64_t cap = (uint64_t)(45.5 * 1073741824.0);
   uint64_t gpu_budget = 60ull << 30;
-  bool adaptive = false;                        // MACSEEK_SETTLE_ADAPTIVE (0 = legacy 250 ms loop [default], 1 = adaptive)
+  bool adaptive = true;                         // MACSEEK_SETTLE_ADAPTIVE (1 = adaptive [default], 0 = legacy 250 ms loop)
   int adaptive_max_probes = 200;                // up to 200 * 50 ms = 10.0 s ceiling
   int adaptive_interval_us = 50000;             // 50 ms probe interval
   uint64_t adaptive_delta_bytes = 64ull << 20;  // 64 MiB stability threshold
@@ -102,8 +102,8 @@ struct ArenaBudgetResult {
 // Pure C++ startup arena sizing from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set.
 ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req);
 
-// Populate an ArenaBudgetRequest from MACSEEK_* environment variables (MACSEEK_AUTO_ARENA defaults to 1;
-// set MACSEEK_AUTO_ARENA=0 to roll back to legacy 45.5 GiB cap / 60.0 GiB GPU budget).
+// Populate an ArenaBudgetRequest from MACSEEK_* environment variables (MACSEEK_AUTO_ARENA defaults to 0,
+// preserving the legacy 45.5 GiB cap / 60.0 GiB GPU budget; set MACSEEK_AUTO_ARENA=1 to opt in to portable sizing).
 ArenaBudgetRequest arena_budget_request_from_env(const MemStatus& mem, uint64_t recommended_working_set,
                                                  uint64_t model_working_set, double cli_arena_gb = 0.0);
 

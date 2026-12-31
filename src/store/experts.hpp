@@ -283,8 +283,6 @@ class ExpertStream {
   void consumed(size_t i);                                     // CPU: ring slot of item i may be reused
   void encode_wait_ready(void* cmdbuf, size_t i) const;
   void encode_consumed(void* cmdbuf, size_t i) const;
-  void* ready_event() const;    // id<MTLSharedEvent>: value seq+1 => item ready
-  void* consume_event() const;  // id<MTLSharedEvent>: value seq+1 => item consumed
  private:
   friend class ExpertCache;
   ExpertCache* cache_ = nullptr;
@@ -316,9 +314,8 @@ class ExpertCache {
   int cancel_unused_prefetches(int layer);
   // Adjust eviction policy's per-layer access weight (stall-weighted LFU).
   void set_layer_weight(int layer, double w);
-  // Pin/unpin: pinned slots are never evicted (pin loads absent experts at low priority). Returns slots pinned.
+  // Pin: pinned slots are never evicted (pin loads absent experts at low priority). Returns slots pinned.
   int pin(int layer, const int* ids, int n);
-  void unpin(int layer, const int* ids, int n);
   // Scan-resistant multi-chunk prefill: pin resident (Ready, unpinned) experts, most-accessed first, leaving at least
   // keep_unpinned slots per class for streaming. Returns slots pinned. unpin_resident() releases them all.
   int pin_resident(int keep_unpinned);

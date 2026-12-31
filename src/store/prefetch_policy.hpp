@@ -1,10 +1,10 @@
 #pragma once
 // Slot-aware decode/verify prefetch policy.
 //
-// Default mode (MACSEEK_PF_SLOT_AUTO=1) enables slot-aware decode/verify prefetch caps when a layer's active slot size
-// exceeds MACSEEK_PF_LARGE_SLOT_MB (default 12 MiB), e.g. 18.00 MiB MXFP4 slots, selecting tighter prefetch caps and
-// early two-phase dispatch unless explicitly overridden by the corresponding MACSEEK_* environment variable.
-// Set MACSEEK_PF_SLOT_AUTO=0 to roll back to legacy IQ1_S-tuned values for all slot sizes.
+// Default mode (MACSEEK_PF_SLOT_AUTO=0) keeps legacy IQ1_S-tuned values unchanged.
+// When MACSEEK_PF_SLOT_AUTO=1 and a layer's active slot size exceeds MACSEEK_PF_LARGE_SLOT_MB (default 12 MiB),
+// e.g. 18.00 MiB MXFP4 slots, selects tighter prefetch caps and early two-phase dispatch unless explicitly
+// overridden by the corresponding MACSEEK_* environment variable.
 #include "core/env.hpp"
 
 #include <algorithm>
@@ -16,8 +16,8 @@
 namespace ms {
 
 struct PrefetchEnvConfig {
-  bool slot_auto = true;
-  bool count_inflight = true;
+  bool slot_auto = false;
+  bool count_inflight = false;
   uint64_t large_slot_bytes = 12ull << 20;
   std::optional<int> pred_k;
   std::optional<int> pred_max_miss;
@@ -39,8 +39,8 @@ struct PrefetchEnvConfig {
 
   static PrefetchEnvConfig from_env() {
     PrefetchEnvConfig c;
-    c.slot_auto = env_int("MACSEEK_PF_SLOT_AUTO", 1) != 0;
-    c.count_inflight = env_int("MACSEEK_PF_COUNT_INFLIGHT", 1) != 0;
+    c.slot_auto = env_int("MACSEEK_PF_SLOT_AUTO", 0) != 0;
+    c.count_inflight = env_int("MACSEEK_PF_COUNT_INFLIGHT", 0) != 0;
     const double mb = env_f("MACSEEK_PF_LARGE_SLOT_MB", 12.0);
     c.large_slot_bytes = mb > 0.0 ? (uint64_t)(mb * (1024.0 * 1024.0)) : 0ull;
     c.pred_k = opt_env_int("MACSEEK_PRED_K");

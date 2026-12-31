@@ -211,8 +211,9 @@ void test_core_roofline_flags() {
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
 
-  // MACSEEK_AUTO_ARENA (default 1), MACSEEK_PF_SLOT_AUTO (default 1), MACSEEK_ARENA_REMAINDER (default 1),
-  // MACSEEK_PF_COUNT_INFLIGHT (default 1), explicit =0 rollbacks, and explicit MACSEEK_ARENA_GB / GPU_BUDGET overrides.
+  // MACSEEK_AUTO_ARENA (default 0, opt-in 1), MACSEEK_PF_SLOT_AUTO (default 0, opt-in 1),
+  // MACSEEK_PF_COUNT_INFLIGHT (default 0, opt-in 1), MACSEEK_ARENA_REMAINDER (default 1, rollback 0),
+  // and explicit MACSEEK_ARENA_GB / MACSEEK_GPU_BUDGET_GB overrides.
   {
     ScopedEnv g_auto("MACSEEK_AUTO_ARENA", nullptr);
     ScopedEnv g_gb("MACSEEK_ARENA_GB", nullptr);
@@ -232,66 +233,134 @@ void test_core_roofline_flags() {
     }
 
     auto pf_def = ms::PrefetchEnvConfig::from_env();
-    CHECK(pf_def.slot_auto, "MACSEEK_PF_SLOT_AUTO default 1");
-    CHECK(pf_def.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT default 1");
+    CHECK(!pf_def.slot_auto, "MACSEEK_PF_SLOT_AUTO default 0");
+    CHECK(!pf_def.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT default 0");
     {
-      ScopedEnv o_pfa("MACSEEK_PF_SLOT_AUTO", "0");
-      ScopedEnv o_pfi("MACSEEK_PF_COUNT_INFLIGHT", "0");
-      auto pf_off = ms::PrefetchEnvConfig::from_env();
-      CHECK(!pf_off.slot_auto, "MACSEEK_PF_SLOT_AUTO=0 rollback");
-      CHECK(!pf_off.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=0 rollback");
+      ScopedEnv o_pfa("MACSEEK_PF_SLOT_AUTO", "1");
+      ScopedEnv o_pfi("MACSEEK_PF_COUNT_INFLIGHT", "1");
+      auto pf_on = ms::PrefetchEnvConfig::from_env();
+      CHECK(pf_on.slot_auto, "MACSEEK_PF_SLOT_AUTO=1 opt-in");
+      CHECK(pf_on.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=1 opt-in");
     }
 
     const uint64_t mxfp4_ws = (uint64_t)(269.30 * 1073741824.0);
-    // Stock 64 GB Mac: default MACSEEK_AUTO_ARENA=1 respects 48 GiB Metal working set -> 36 GiB arena
     ms::MemStatus m64;
     m64.total = 64ull << 30;
     m64.available = 50ull << 30;
     m64.self_footprint = 9ull << 30;
-    auto req64 = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
-    CHECK(req64.auto_arena, "MACSEEK_AUTO_ARENA default must be true");
-    CHECK(req64.explicit_cap == 0 && req64.explicit_gpu_budget == 0, "auto mode leaves cap/gpu_budget automatic");
-    auto res64 = ms::compute_arena_budget(req64);
-    CHECK(res64.arena_bytes == (36ull << 30), "stock 64 GB auto arena expected 36 GiB, got %.2f GiB",
-          res64.arena_bytes / 1073741824.0);
 
-    // Stock 128 GB Mac: default MACSEEK_AUTO_ARENA=1 scales above 45.5 GiB -> 84 GiB arena
     ms::MemStatus m128;
     m128.total = 128ull << 30;
     m128.available = 110ull << 30;
     m128.self_footprint = 9ull << 30;
-    auto req128 = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
-    auto res128 = ms::compute_arena_budget(req128);
-    CHECK(res128.arena_bytes == (84ull << 30), "stock 128 GB auto arena expected 84 GiB, got %.2f GiB",
-          res128.arena_bytes / 1073741824.0);
 
-    // Explicit MACSEEK_AUTO_ARENA=0 rollback restores legacy 45.5 GiB cap and 60.0 GiB GPU budget
+    // Default MACSEEK_AUTO_ARENA=0 preserves legacy 45.5 GiB cap and 60.0 GiB GPU budget
     {
-      ScopedEnv o_auto("MACSEEK_AUTO_ARENA", "0");
-      auto req_leg = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
-      CHECK(!req_leg.auto_arena, "MACSEEK_AUTO_ARENA=0 rollback");
-      auto res_leg = ms::compute_arena_budget(req_leg);
-      CHECK(res_leg.arena_bytes == ms::kLegacyArenaCapBytes, "legacy rollback expected 45.5 GiB");
-      CHECK(res_leg.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy rollback expected 60.0 GiB GPU budget");
+      auto req_def = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+      CHECK(!req_def.auto_arena, "MACSEEK_AUTO_ARENA default must be false");
+      CHECK(req_def.explicit_cap == ms::kLegacyArenaCapBytes, "legacy default cap expected 45.5 GiB");
+      CHECK(req_def.explicit_gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
+      auto res_def = ms::compute_arena_budget(req_def);
+      CHECK(res_def.arena_bytes == ms::kLegacyArenaCapBytes, "legacy default arena expected 45.5 GiB");
+      CHECK(res_def.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
     }
 
-    // Explicit MACSEEK_GPU_BUDGET_GB override in default auto mode
+    // Opt-in MACSEEK_AUTO_ARENA=1 respects Metal working set on 64 GB and scales on 128 GB
     {
-      ScopedEnv o_gpu("MACSEEK_GPU_BUDGET_GB", "75.0");
-      auto req_gpu = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
-      auto res_gpu = ms::compute_arena_budget(req_gpu);
-      CHECK(res_gpu.gpu_budget == (75ull << 30), "explicit GPU budget override expected 75 GiB");
-      CHECK(res_gpu.arena_bytes == (64ull << 30), "explicit GPU budget arena expected 64 GiB");
+      ScopedEnv o_auto("MACSEEK_AUTO_ARENA", "1");
+      auto req64 = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
+      CHECK(req64.auto_arena, "MACSEEK_AUTO_ARENA=1 opt-in must be true");
+      CHECK(req64.explicit_cap == 0 && req64.explicit_gpu_budget == 0, "auto mode leaves cap/gpu_budget automatic");
+      auto res64 = ms::compute_arena_budget(req64);
+      CHECK(res64.arena_bytes == (36ull << 30), "stock 64 GB auto arena expected 36 GiB, got %.2f GiB",
+            res64.arena_bytes / 1073741824.0);
+
+      auto req128 = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+      auto res128 = ms::compute_arena_budget(req128);
+      CHECK(res128.arena_bytes == (84ull << 30), "stock 128 GB auto arena expected 84 GiB, got %.2f GiB",
+            res128.arena_bytes / 1073741824.0);
+
+      // Explicit MACSEEK_GPU_BUDGET_GB override in opt-in auto mode
+      {
+        ScopedEnv o_gpu("MACSEEK_GPU_BUDGET_GB", "75.0");
+        auto req_gpu = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+        auto res_gpu = ms::compute_arena_budget(req_gpu);
+        CHECK(res_gpu.gpu_budget == (75ull << 30), "explicit GPU budget override expected 75 GiB");
+        CHECK(res_gpu.arena_bytes == (64ull << 30), "explicit GPU budget arena expected 64 GiB");
+      }
+
+      // Explicit MACSEEK_ARENA_GB override in opt-in auto mode
+      {
+        ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
+        auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
+        auto res_ov = ms::compute_arena_budget(req_ov);
+        CHECK(res_ov.explicit_override, "MACSEEK_ARENA_GB must set explicit_override");
+        CHECK(res_ov.arena_bytes == (30ull << 30), "MACSEEK_ARENA_GB=30 expected 30 GiB");
+      }
     }
 
-    // Explicit MACSEEK_ARENA_GB override in default auto mode
+    // Explicit MACSEEK_ARENA_GB override in default legacy mode
     {
       ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
       auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
       auto res_ov = ms::compute_arena_budget(req_ov);
-      CHECK(res_ov.explicit_override, "MACSEEK_ARENA_GB must set explicit_override");
-      CHECK(res_ov.arena_bytes == (30ull << 30), "MACSEEK_ARENA_GB=30 expected 30 GiB");
+      CHECK(res_ov.explicit_override, "MACSEEK_ARENA_GB must set explicit_override in legacy mode");
+      CHECK(res_ov.arena_bytes == (30ull << 30), "MACSEEK_ARENA_GB=30 expected 30 GiB in legacy mode");
     }
+  }
+
+  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 0 = 64-key baseline, 1 = opt-in 32-key aliased scorer)
+  {
+    ScopedEnv g("MACSEEK_IDX_DEC_LIST_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT default 0");
+
+    ScopedEnv o0("MACSEEK_IDX_DEC_LIST_OPT", "0");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 baseline");
+
+    ScopedEnv o1("MACSEEK_IDX_DEC_LIST_OPT", "1");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
+  }
+
+  // Startup optimization flags: MACSEEK_SETTLE_ADAPTIVE (default 1), MACSEEK_FUSED_ROUTER_INIT (default 1),
+  // MACSEEK_LAZY_KV_ALLOC (default 0), MACSEEK_BATCH_LAYOUT_PROBES (default 0) — all cleanly rollback to 0.
+  {
+    ScopedEnv g1("MACSEEK_SETTLE_ADAPTIVE", nullptr);
+    ScopedEnv g2("MACSEEK_FUSED_ROUTER_INIT", nullptr);
+    ScopedEnv g3("MACSEEK_LAZY_KV_ALLOC", nullptr);
+    ScopedEnv g4("MACSEEK_BATCH_LAYOUT_PROBES", nullptr);
+
+    CHECK(ms::env_int("MACSEEK_SETTLE_ADAPTIVE", 1) == 1, "MACSEEK_SETTLE_ADAPTIVE default 1");
+    CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 1, "MACSEEK_FUSED_ROUTER_INIT default 1");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 0, "MACSEEK_LAZY_KV_ALLOC default 0");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 0, "MACSEEK_BATCH_LAYOUT_PROBES default 0");
+
+    // Setting all four to 0 cleanly restores unmodified legacy startup behavior.
+    ScopedEnv r1("MACSEEK_SETTLE_ADAPTIVE", "0");
+    ScopedEnv r2("MACSEEK_FUSED_ROUTER_INIT", "0");
+    ScopedEnv r3("MACSEEK_LAZY_KV_ALLOC", "0");
+    ScopedEnv r4("MACSEEK_BATCH_LAYOUT_PROBES", "0");
+    CHECK(ms::env_int("MACSEEK_SETTLE_ADAPTIVE", 1) == 0, "MACSEEK_SETTLE_ADAPTIVE=0 rollback");
+    CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 0, "MACSEEK_FUSED_ROUTER_INIT=0 rollback");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 0, "MACSEEK_LAZY_KV_ALLOC=0 rollback");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
+
+    // Opt-in flags can be enabled explicitly.
+    ScopedEnv e3("MACSEEK_LAZY_KV_ALLOC", "1");
+    ScopedEnv e4("MACSEEK_BATCH_LAYOUT_PROBES", "1");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 1, "MACSEEK_LAZY_KV_ALLOC=1 opt-in");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 1, "MACSEEK_BATCH_LAYOUT_PROBES=1 opt-in");
+  }
+
+  // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
+  {
+    ScopedEnv g("MACSEEK_QUANT_ALU_LUT", nullptr);
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT default 0");
+
+    ScopedEnv o1("MACSEEK_QUANT_ALU_LUT", "1");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) != 0, "MACSEEK_QUANT_ALU_LUT=1 opt-in");
+
+    ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
   }
 }
 

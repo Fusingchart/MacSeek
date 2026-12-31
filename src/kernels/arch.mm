@@ -11,12 +11,12 @@
 namespace ms::arch {
 namespace {
 
-struct HcParams { uint32_t n_groups, has_post, has_mixes, n_tokens; float norm_eps, hc_eps; int32_t iters; uint32_t fused, has_pre, inplace, row_splits; };
+struct HcParams { uint32_t n_groups, has_post, has_mixes, n_tokens; float norm_eps, hc_eps; int32_t iters; uint32_t fused, has_pre, inplace, row_splits, has_pre16; };
 struct RouterParams { uint32_t n_tokens, n_groups; float route_scale; uint32_t pad; };
 struct EngramParams { uint32_t n_tokens; float eps, clamp; uint32_t pad; };
 struct EmbedParams { uint32_t n_tokens, row_stride, copies, dim; };
 struct SampleParams { uint32_t V, n_groups, chunk; float inv_temp; uint32_t seed_lo, seed_hi, gumbel, k; };
-struct NormParams { uint32_t n_rows, dim; float eps; uint32_t has_weight, in_stride, out_stride; };
+struct NormParams { uint32_t n_rows, dim; float eps; uint32_t has_weight, in_stride, out_stride, out_f16, pad; };
 
 constexpr int kCounterHc = 0, kCounterRouter = 8, kCounterRows = 64;
 constexpr int kHcMaxGroups = 64;
@@ -84,12 +84,13 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   ARCH_PSO(p_step, "arch_hc_step");
   ARCH_PSO(p_fin, "arch_hc_step_finalize");
   ARCH_PSO(p_pp, "arch_hc_post_pre_n");
+  ARCH_PSO(p_pp_f16, "arch_hc_post_pre_n_f16");
   ARCH_PSO(p_mma, "arch_hc_mixes_mma");
   ARCH_PSO(p_rows, "arch_hc_mixes_rows");
   ARCH_PSO(p_mma32, "arch_hc_mixes_mma32");
-  const bool has_post = (bool)a.x_sub, has_mixes = (bool)a.fn, has_pre = (bool)a.x_out;
+  const bool has_post = (bool)a.x_sub, has_mixes = (bool)a.fn, has_pre = (bool)a.x_out, has_pre16 = (bool)a.x_out16;
   HcParams P{0, has_post ? 1u : 0u, has_mixes ? 1u : 0u, (uint32_t)a.n, kNormEps, kHcEps, kSinkhornIters, 1,
-             has_pre ? 1u : 0u, 0u, 1u};
+             has_pre ? 1u : 0u, 0u, 1u, has_pre16 ? 1u : 0u};
   const Buffer h_new = has_post ? a.h_out : a.h_in;
   HcMode mode = hc_mode();
   if ((a.n == 1 || (a.exact_verify && a.n <= 8)) && mode != HcMode::Rows) {
@@ -138,7 +139,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
     return;
   }
   if (a.n > s.max_tokens) { fprintf(stderr, "arch: hc_step n=%d > scratch max_tokens %d\n", a.n, s.max_tokens); abort(); }
-  e.set_pipeline(p_pp);
+  e.set_pipeline(has_pre16 ? p_pp_f16 : p_pp);
   e.set_buffer(0, a.h_in);
   e.set_buffer(1, has_post ? a.h_out : s.dummy);
   e.set_buffer(2, or_dummy(a.x_sub, s));
@@ -147,6 +148,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   e.set_buffer(5, or_dummy(a.x_out, s));
   e.set_buffer(6, s.rstd);
   e.set_value(7, P);
+  if (has_pre16) e.set_buffer(8, a.x_out16);
   e.dispatch_groups(a.n, 1, 1, 512);
   if (!has_mixes) return;
   e.barrier();
@@ -281,11 +283,6 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
   e.dispatch_groups(n, 1, 1, 1024);
 }
 
-bool engram_row_supported(int gtype) {
-  return gtype == 20 || gtype == 12 || gtype == 11 || gtype == 10 || gtype == 13 || gtype == 14 || gtype == 8 ||
-         gtype == 30 || gtype == 43;
-}
-
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   ARCH_PSO(p_iq4, "arch_iq4nl_rows");
   ARCH_PSO(p_q4k, "arch_q4k_rows");
@@ -319,10 +316,6 @@ void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buff
 
 void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   encode_engram_rows(e, 20, src, row_stride, dst, n_rows);
-}
-
-bool embed_supported(int gtype) {
-  return gtype == 14 || gtype == 13 || gtype == 8 || gtype == 30 || gtype == 1;
 }
 
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
@@ -434,11 +427,11 @@ uint32_t sample_top_p(const float* vals, const uint32_t* ids, int k, float lse, 
 }
 
 void encode_rmsnorm(Enc& e, Buffer x, Buffer w, Buffer y, int rows, int dim, float eps, int in_stride,
-                    int out_stride) {
+                    int out_stride, bool out_f16) {
   ARCH_PSO(p_tg, "arch_rmsnorm");
   ARCH_PSO(p_sg, "arch_rmsnorm_sg");
   NormParams P{(uint32_t)rows, (uint32_t)dim, eps, w ? 1u : 0u, (uint32_t)(in_stride ? in_stride : dim),
-               (uint32_t)(out_stride ? out_stride : dim)};
+               (uint32_t)(out_stride ? out_stride : dim), out_f16 ? 1u : 0u, 0u};
   // one simdgroup per row only pays off with many rows (or tiny rows); a single row uses the whole threadgroup
   bool small = dim <= 128 || (dim <= 1024 && rows >= 16);
   e.set_pipeline(small ? p_sg : p_tg);
