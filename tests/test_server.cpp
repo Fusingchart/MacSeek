@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "server/http.hpp"
@@ -623,6 +624,133 @@ static void test_completion_timings_isolation(int port, ControlledBackend& be, i
   CHECK(ta["predicted_ms"].as_double() == stats_a.predicted_ms);
 }
 
+static bool is_valid_api_id(const std::string& id, const std::string& prefix) {
+  if (id.size() <= prefix.size() || id.size() > 40) return false;
+  if (id.rfind(prefix, 0) != 0) return false;
+  for (char c : id) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+static bool is_lowercase_hex(const std::string& s) {
+  if (s.empty()) return false;
+  for (char c : s) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+static void test_restart_id_uniqueness(const tok::Tokenizer& tk) {
+  struct RunIds {
+    std::string chat_id;
+    std::vector<std::string> chat_call_ids;
+    std::string stream_chat_id;
+    std::vector<std::string> stream_call_ids;
+    std::string cmpl_id;
+    std::string nonce;
+  };
+
+  auto run_instance = [&]() -> RunIds {
+    RunIds out;
+    ControlledBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+    CHECK(port > 0);
+
+    server::GenStats s{10, 0, 1.0, 5, 2.0};
+    be.configure_next(make_tool_reply(), s, false);
+    be.configure_next(make_tool_reply(), s, false);
+    be.configure_next("completion reply", s, false);
+
+    // 1. Non-streaming chat with tool calls
+    Resp r1 = http(port, "POST", "/v1/chat/completions", make_chat_body("restart non-stream", false));
+    CHECK_EQ(r1.status, 200);
+    json::Value j1 = json::parse_or_null(r1.body);
+    out.chat_id = j1["id"].as_string();
+    CHECK(is_valid_api_id(out.chat_id, "chatcmpl-"));
+    std::string suffix1 = extract_seq_num(out.chat_id, "chatcmpl-");
+    CHECK_EQ(suffix1.size(), (size_t)18);  // 16 hex + "_" + "1"
+    out.nonce = suffix1.substr(0, 16);
+    CHECK(is_lowercase_hex(out.nonce));
+    CHECK_EQ(suffix1.substr(16), std::string("_1"));
+    const json::Value& tcs1 = j1["choices"][0]["message"]["tool_calls"];
+    CHECK_EQ(tcs1.size(), (size_t)2);
+    for (size_t i = 0; i < tcs1.size(); i++) {
+      std::string cid = tcs1[i]["id"].as_string();
+      CHECK(is_valid_api_id(cid, "call_"));
+      CHECK_EQ(cid, "call_" + suffix1 + "_" + std::to_string(i));
+      out.chat_call_ids.push_back(std::move(cid));
+    }
+
+    // 2. Streaming chat with tool calls
+    Resp r2 = http(port, "POST", "/v1/chat/completions", make_chat_body("restart stream", true));
+    CHECK_EQ(r2.status, 200);
+    bool done = false;
+    auto ev2 = sse_events(r2.body, &done);
+    CHECK(done);
+    for (const auto& e : ev2) {
+      std::string eid = e["id"].as_string();
+      if (out.stream_chat_id.empty()) out.stream_chat_id = eid;
+      else CHECK_EQ(eid, out.stream_chat_id);
+      const json::Value& dtc = e["choices"][0]["delta"]["tool_calls"];
+      if (dtc.is_array()) {
+        for (const auto& tc : dtc.arr()) out.stream_call_ids.push_back(tc["id"].as_string());
+      }
+    }
+    CHECK(is_valid_api_id(out.stream_chat_id, "chatcmpl-"));
+    std::string suffix2 = extract_seq_num(out.stream_chat_id, "chatcmpl-");
+    CHECK_EQ(suffix2, out.nonce + "_2");
+    CHECK_EQ(out.stream_call_ids.size(), (size_t)2);
+    for (size_t i = 0; i < out.stream_call_ids.size(); i++) {
+      CHECK(is_valid_api_id(out.stream_call_ids[i], "call_"));
+      CHECK_EQ(out.stream_call_ids[i], "call_" + suffix2 + "_" + std::to_string(i));
+    }
+
+    // 3. Text completion
+    json::Value cr = json::Value::object();
+    cr.set("prompt", json::Value("restart completion"));
+    cr.set("stream", json::Value(false));
+    Resp r3 = http(port, "POST", "/v1/completions", cr.dump());
+    CHECK_EQ(r3.status, 200);
+    json::Value j3 = json::parse_or_null(r3.body);
+    out.cmpl_id = j3["id"].as_string();
+    CHECK(is_valid_api_id(out.cmpl_id, "cmpl-"));
+    CHECK_EQ(extract_seq_num(out.cmpl_id, "cmpl-"), out.nonce + "_3");
+
+    srv.stop();
+    return out;
+  };
+
+  RunIds run1 = run_instance();
+  RunIds run2 = run_instance();
+
+  CHECK(run1.nonce != run2.nonce);
+
+  std::unordered_set<std::string> seen;
+  auto record = [&](const std::string& id) {
+    CHECK(seen.insert(id).second);
+  };
+  record(run1.chat_id);
+  record(run1.stream_chat_id);
+  record(run1.cmpl_id);
+  for (const auto& cid : run1.chat_call_ids) record(cid);
+  for (const auto& cid : run1.stream_call_ids) record(cid);
+
+  record(run2.chat_id);
+  record(run2.stream_chat_id);
+  record(run2.cmpl_id);
+  for (const auto& cid : run2.chat_call_ids) record(cid);
+  for (const auto& cid : run2.stream_call_ids) record(cid);
+
+  CHECK_EQ(seen.size(), (size_t)14);
+}
+
 int main() {
   tok::Tokenizer tk;
   std::string err;
@@ -647,6 +775,7 @@ int main() {
   test_completion_timings_isolation(port, be, call_count);
 
   srv.stop();
+  test_restart_id_uniqueness(tk);
   fprintf(stderr, "test_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

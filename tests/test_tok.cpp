@@ -11,10 +11,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -27,6 +29,25 @@
 #include "tok/tokenizer.hpp"
 
 using namespace ms;
+
+static thread_local bool g_track_allocs = false;
+static thread_local uint64_t g_alloc_calls = 0;
+static thread_local uint64_t g_alloc_bytes = 0;
+
+void* operator new(std::size_t n) {
+  if (g_track_allocs) {
+    g_alloc_calls++;
+    g_alloc_bytes += n;
+  }
+  void* p = std::malloc(n ? n : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(c)                                                          \
@@ -535,6 +556,207 @@ static void test_chat_misc() {
     CHECK_EQ(rg.tool_calls[0]["function"]["arguments"].str(),
              std::string("{\"obj\": {\"x\": 1, \"y\": [true, null]}}"));
   }
+
+  // Tool result sorting correctness: out-of-order, non-tool_result position preservation,
+  // duplicate tool_calls IDs (last-wins), unmatched tool_use_id fallback (key 0, stable),
+  // and assistant with empty/missing tool_calls preserving previous order map.
+  {
+    // 1. Out-of-order tool_results with interleaved text blocks preserved in place
+    json::Value req;
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c2","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c3","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"user","content_blocks":[
+            {"type":"text","text":"PREFIX"},
+            {"type":"tool_result","tool_use_id":"c3","content":"RES_3"},
+            {"type":"text","text":"MIDDLE"},
+            {"type":"tool_result","tool_use_id":"c1","content":"RES_1"},
+            {"type":"tool_result","tool_use_id":"c2","content":"RES_2"},
+            {"type":"text","text":"SUFFIX"}
+          ]}
+        ]})",
+        req));
+    std::string rout, rerr;
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_pre = rout.find("PREFIX");
+    size_t p_r1 = rout.find("RES_1");
+    size_t p_mid = rout.find("MIDDLE");
+    size_t p_r2 = rout.find("RES_2");
+    size_t p_r3 = rout.find("RES_3");
+    size_t p_suf = rout.find("SUFFIX");
+    CHECK(p_pre != std::string::npos && p_r1 != std::string::npos && p_mid != std::string::npos &&
+          p_r2 != std::string::npos && p_r3 != std::string::npos && p_suf != std::string::npos);
+    CHECK(p_pre < p_r1 && p_r1 < p_mid && p_mid < p_r2 && p_r2 < p_r3 && p_r3 < p_suf);
+
+    // 2. Duplicate tool_calls IDs: last-wins (matches encoding.py dict semantics)
+    // tool_calls: [dup (0), mid (1), dup (2)] -> order["dup"] = 2, order["mid"] = 1
+    // Results [dup, mid] should sort to [mid (1), dup (2)].
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"dup","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"mid","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"dup","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"tool","tool_call_id":"dup","content":"DUP_RES"},
+          {"role":"tool","tool_call_id":"mid","content":"MID_RES"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_mid_res = rout.find("MID_RES");
+    size_t p_dup_res = rout.find("DUP_RES");
+    CHECK(p_mid_res != std::string::npos && p_dup_res != std::string::npos && p_mid_res < p_dup_res);
+
+    // 3. Unmatched tool_use_id fallback to key 0 with stable relative ordering
+    // tool_calls: [c0 (0), c1 (1), c2 (2)]
+    // Results: [c2 (2), unkA (0), c0 (0), unkB (0), c1 (1)]
+    // Stable sort by key -> [unkA (0), c0 (0), unkB (0), c1 (1), c2 (2)]
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"c0","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c2","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"tool","tool_call_id":"c2","content":"RES_C2"},
+          {"role":"tool","tool_call_id":"unkA","content":"RES_UNKA"},
+          {"role":"tool","tool_call_id":"c0","content":"RES_C0"},
+          {"role":"tool","tool_call_id":"unkB","content":"RES_UNKB"},
+          {"role":"tool","tool_call_id":"c1","content":"RES_C1"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_ua = rout.find("RES_UNKA");
+    size_t p_c0 = rout.find("RES_C0");
+    size_t p_ub = rout.find("RES_UNKB");
+    size_t p_c1 = rout.find("RES_C1");
+    size_t p_c2 = rout.find("RES_C2");
+    CHECK(p_ua != std::string::npos && p_c0 != std::string::npos && p_ub != std::string::npos &&
+          p_c1 != std::string::npos && p_c2 != std::string::npos);
+    CHECK(p_ua < p_c0 && p_c0 < p_ub && p_ub < p_c1 && p_c1 < p_c2);
+
+    // 4. Intermediate assistant message with empty/missing tool_calls leaves prior order intact
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"a1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"a2","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"assistant","content":"thinking","tool_calls":[]},
+          {"role":"tool","tool_call_id":"a2","content":"RES_A2"},
+          {"role":"tool","tool_call_id":"a1","content":"RES_A1"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_a1 = rout.find("RES_A1");
+    size_t p_a2 = rout.find("RES_A2");
+    CHECK(p_a1 != std::string::npos && p_a2 != std::string::npos && p_a1 < p_a2);
+
+    // 5. Large adversarial tool_calls and reversed tool_results (O(M + K log K), not O(K log K * M))
+    {
+      constexpr int kN = 10000;
+      json::Value tcs = json::Value::array();
+      tcs.arr().reserve(kN);
+      for (int i = 0; i < kN; i++) {
+        json::Value fn = json::Value::object();
+        fn.set("name", json::Value("f"));
+        fn.set("arguments", json::Value("{}"));
+        json::Value tc = json::Value::object();
+        tc.set("id", json::Value("id_" + std::to_string(i)));
+        tc.set("type", json::Value("function"));
+        tc.set("function", std::move(fn));
+        tcs.push_back(std::move(tc));
+      }
+      json::Value asst = json::Value::object();
+      asst.set("role", json::Value("assistant"));
+      asst.set("content", json::Value(""));
+      asst.set("tool_calls", std::move(tcs));
+
+      json::Value msgs_arr = json::Value::array();
+      msgs_arr.arr().reserve(kN + 1);
+      msgs_arr.push_back(std::move(asst));
+      for (int i = kN - 1; i >= 0; i--) {
+        json::Value tm = json::Value::object();
+        tm.set("role", json::Value("tool"));
+        tm.set("tool_call_id", json::Value("id_" + std::to_string(i)));
+        tm.set("content", json::Value("R_" + std::to_string(i) + "_E"));
+        msgs_arr.push_back(std::move(tm));
+      }
+      json::Value big_req = json::Value::object();
+      big_req.set("messages", std::move(msgs_arr));
+
+      Timer timer;
+      CHECK(chat::format_request(big_req, rout, &rerr));
+      double ms_elapsed = timer.ms();
+      // Verify first, middle, and last tool results are sorted in ascending order
+      size_t p_first = rout.find("R_0_E");
+      size_t p_mid2 = rout.find("R_5000_E");
+      size_t p_last = rout.find("R_9999_E");
+      CHECK(p_first != std::string::npos && p_mid2 != std::string::npos && p_last != std::string::npos);
+      CHECK(p_first < p_mid2 && p_mid2 < p_last);
+      CHECK(ms_elapsed < 5000.0);
+    }
+
+    // 6. Merging many tool messages into a user message with many extra keys (O(T + U), not O(T * U))
+    {
+      constexpr int kKeys = 5000;
+      constexpr int kTools = 5000;
+      json::Value u = json::Value::object();
+      u.set("role", json::Value("user"));
+      u.set("content", json::Value("BASE_USER"));
+      for (int i = 0; i < kKeys; i++) u.set("k" + std::to_string(i), json::Value(i));
+
+      json::Value msgs_arr = json::Value::array();
+      msgs_arr.arr().reserve(kTools + 1);
+      msgs_arr.push_back(std::move(u));
+      for (int i = 0; i < kTools; i++) {
+        json::Value tm = json::Value::object();
+        tm.set("role", json::Value("tool"));
+        tm.set("tool_call_id", json::Value("t" + std::to_string(i)));
+        tm.set("content", json::Value("TM_" + std::to_string(i) + "_Z"));
+        msgs_arr.push_back(std::move(tm));
+      }
+      json::Value merge_req = json::Value::object();
+      merge_req.set("messages", std::move(msgs_arr));
+
+      Timer timer;
+      CHECK(chat::format_request(merge_req, rout, &rerr));
+      double ms_elapsed = timer.ms();
+      size_t p_u = rout.find("BASE_USER");
+      size_t p_t0 = rout.find("TM_0_Z");
+      size_t p_tlast = rout.find("TM_4999_Z");
+      CHECK(p_u != std::string::npos && p_t0 != std::string::npos && p_tlast != std::string::npos);
+      CHECK(p_u < p_t0 && p_t0 < p_tlast);
+      // All tool messages merged into the single user turn (only one <｜User｜> header)
+      size_t first_user_hdr = rout.find("<｜User｜>");
+      CHECK(first_user_hdr != std::string::npos);
+      CHECK(rout.find("<｜User｜>", first_user_hdr + 1) == std::string::npos);
+      CHECK(ms_elapsed < 5000.0);
+    }
+
+    // 7. User message with task prevents subsequent user merge, but allows tool merge
+    {
+      CHECK(json::parse(
+          R"({"messages":[
+            {"role":"user","content":"TASK_U","task":"my_task"},
+            {"role":"tool","tool_call_id":"x","content":"TOOL_MERGED"},
+            {"role":"user","content":"NEXT_U"}
+          ]})",
+          req));
+      CHECK(chat::format_request(req, rout, &rerr));
+      size_t u1 = rout.find("<｜User｜>");
+      size_t u2 = rout.find("<｜User｜>", u1 + 1);
+      CHECK(u1 != std::string::npos && u2 != std::string::npos);
+      size_t p_tm = rout.find("TOOL_MERGED");
+      size_t p_nu = rout.find("NEXT_U");
+      CHECK(p_tm != std::string::npos && p_nu != std::string::npos);
+      CHECK(u1 < p_tm && p_tm < u2 && u2 < p_nu);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -787,6 +1009,49 @@ static void test_server(const tok::Tokenizer& tk) {
   for (auto& e : ev) ctext += e["choices"][0]["text"].as_string();
   CHECK(done && ctext == "raw prompt text");
 
+  // n parameter validation on both /v1/chat/completions and /v1/completions
+  {
+    json::Value chat_base = json::Value::object();
+    chat_base.set("messages", msgs);
+    chat_base.set("thinking_mode", json::Value("chat"));
+    json::Value comp_base = json::Value::object();
+    comp_base.set("prompt", json::Value("raw prompt text"));
+
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      const json::Value& base = (std::string(path) == "/v1/chat/completions") ? chat_base : comp_base;
+
+      // omitted n, n: null, n: 1 -> HTTP 200
+      CHECK_EQ(http(port, "POST", path, base.dump()).status, 200);
+      {
+        json::Value r = base;
+        r.set("n", json::Value());
+        CHECK_EQ(http(port, "POST", path, r.dump()).status, 200);
+      }
+      {
+        json::Value r = base;
+        r.set("n", json::Value(1));
+        CHECK_EQ(http(port, "POST", path, r.dump()).status, 200);
+      }
+
+      // invalid n values -> HTTP 400 invalid_request_error
+      std::vector<json::Value> bad_ns;
+      bad_ns.push_back(json::Value(0));
+      bad_ns.push_back(json::Value(-1));
+      bad_ns.push_back(json::Value(2));
+      bad_ns.push_back(json::Value(1.5));
+      bad_ns.push_back(json::Value("two"));
+      bad_ns.push_back(json::Value(true));
+      for (const json::Value& bn : bad_ns) {
+        json::Value r = base;
+        r.set("n", bn);
+        Resp resp = http(port, "POST", path, r.dump());
+        CHECK_EQ(resp.status, 400);
+        json::Value err_j = json::parse_or_null(resp.body);
+        CHECK(err_j["error"]["type"].str() == "invalid_request_error");
+      }
+    }
+  }
+
   // keep-alive: two requests on one connection
   int fd = connect_to(port);
   std::string req = "GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -940,10 +1205,12 @@ static void test_server_hardening() {
     CHECK_EQ(http(port, "GET", "/").status, 404);
     CHECK_EQ(http(port, "GET", "/index.html").status, 404);
 
-    // OPTIONS without allowlist omits ACAO and never sends '*'
+    // OPTIONS without allowlist omits ACAO, Content-Length, and never sends '*'
     Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://evil.example"}});
     CHECK_EQ(opt.status, 204);
-    CHECK(lower_str(opt.headers).find("access-control-allow-origin") == std::string::npos);
+    std::string opt_lh = lower_str(opt.headers);
+    CHECK(opt_lh.find("access-control-allow-origin") == std::string::npos);
+    CHECK(opt_lh.find("content-length") == std::string::npos);
     CHECK(opt.headers.find('*') == std::string::npos);
 
     // Protected routes return 401 with WWW-Authenticate: Bearer and authentication_error JSON
@@ -1008,8 +1275,9 @@ static void test_server_hardening() {
     Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://app.example"}});
     CHECK_EQ(opt.status, 204);
     CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example") != std::string::npos);
-    CHECK(opt.headers.find("Vary: Origin") != std::string::npos);
+    CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers") != std::string::npos);
     CHECK(opt.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type") != std::string::npos);
+    CHECK(lower_str(opt.headers).find("content-length") == std::string::npos);
     CHECK(opt.headers.find('*') == std::string::npos);
 
     Resp bad = http_hdr(port, "GET", "/v1/models", {{"Origin", "https://other.example"}});
@@ -1890,8 +2158,10 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": 2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": NaN})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": Infinity})");
-  check_400("/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_p": 1.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": NaN})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": Infinity})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_k": -1})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": 1.01})");
@@ -1905,6 +2175,15 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": 2.1})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"temperature":3.0})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"max_tokens":0})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"top_p":-0.01})");
+
+  // top_p == 0.0 is accepted on both completion endpoints
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+    CHECK_EQ(r.status, 200);
+    Resp r2 = http(port, "POST", "/v1/chat/completions", "{" + chat_base + R"(,"top_p":0.0})");
+    CHECK_EQ(r2.status, 200);
+  }
 
   // repeat_last_n == -1 (full-context penalty) is accepted
   {
@@ -2077,6 +2356,257 @@ static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
   }
   auto col_ids = tk.encode(colliding);
   CHECK(tk.decode(col_ids) == colliding);
+
+  // Below vs above 512-byte cache threshold: identical token IDs per unit and exact round-trip.
+  {
+    const std::string unit = " aaaaaaaa 12345 你好world!! \n";
+    auto unit_ids = tk.encode(unit, true, false);
+    CHECK(tk.decode(unit_ids) == unit);
+    for (int reps : {1, 2, 10, 15, 20, 40}) {
+      std::string s;
+      std::vector<int32_t> want;
+      for (int r = 0; r < reps; r++) {
+        s += unit;
+        want.insert(want.end(), unit_ids.begin(), unit_ids.end());
+      }
+      auto got = tk.encode(s, true, false);
+      CHECK(got == want);
+      CHECK(tk.decode(got) == s);
+    }
+    // Exact boundary lengths around 512 bytes (511, 512, 513).
+    for (size_t target_len : {(size_t)41, (size_t)511, (size_t)512, (size_t)513, (size_t)2048}) {
+      std::string s;
+      while (s.size() < target_len) s += "aaaaaaaa ";
+      s.resize(target_len);
+      auto ids_b = tk.encode(s, true, false);
+      CHECK(tk.decode(ids_b) == s);
+      std::vector<int32_t> appended;
+      tk.encode_append(s, appended, true);
+      CHECK(ids_b == appended);
+    }
+  }
+
+  // Overlapping special tokens with parse_special true/false, exercising both <= 64 (vector) and > 64 (set) paths.
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    int n_extra = 0;
+    for (int b = 0; b < 256; b++) {
+      bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
+      std::string s;
+      if (cp < 0x80) s += (char)cp;
+      else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+      vd.tokens.push_back(std::move(s));
+      vd.types.push_back(tok::kTokNormal);
+    }
+    auto add_s = [&](const std::string& t, tok::TokenType ty) -> int32_t {
+      int32_t id = (int32_t)vd.tokens.size();
+      vd.tokens.push_back(t);
+      vd.types.push_back(ty);
+      return id;
+    };
+    const int32_t id_ctrl_long = add_s("<|abcd|>", tok::kTokControl);
+    const int32_t id_ctrl_l = add_s("<|ab", tok::kTokControl);
+    const int32_t id_ctrl_r = add_s("cd|>", tok::kTokControl);
+    const int32_t id_ud_mid = add_s("|abcd|", tok::kTokUserDefined);
+    const int32_t id_ud_bc = add_s("bc", tok::kTokUserDefined);
+    const int32_t id_unk_ab = add_s("ab", tok::kTokUnknown);
+    (void)id_ctrl_l;
+    (void)id_ctrl_r;
+
+    tok::Tokenizer overlap_tk;
+    std::string err;
+    CHECK(overlap_tk.init(std::move(vd), &err));
+
+    const std::string pat = " x<|abcd|>y<|ab<|abcd|>cd|>z|abcd|abbc ";
+    auto ids_true_1 = overlap_tk.encode(pat, /*parse_special=*/true, false);
+    auto ids_false_1 = overlap_tk.encode(pat, /*parse_special=*/false, false);
+    CHECK(overlap_tk.decode(ids_true_1, true) == pat);
+    CHECK(overlap_tk.decode(ids_false_1, true) == pat);
+    // With parse_special=true, <|abcd|> wins over <|ab, cd|>, |abcd|, ab, bc.
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ctrl_long) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ud_mid) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_unk_ab) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ud_bc) != ids_true_1.end());
+    // With parse_special=false, control and unknown tokens are ignored while user-defined tokens still match.
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ctrl_long) == ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_unk_ab) == ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_mid) != ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_bc) != ids_false_1.end());
+
+    // Repeat 25x so occ.size() > 64 (exercises std::set sorted-interval path) and verify identical per-copy IDs.
+    std::string pat_many;
+    std::vector<int32_t> want_true_many, want_false_many;
+    const std::string sep = "\n";
+    auto sep_ids = overlap_tk.encode(sep, true, false);
+    for (int r = 0; r < 25; r++) {
+      pat_many += pat;
+      pat_many += sep;
+      want_true_many.insert(want_true_many.end(), ids_true_1.begin(), ids_true_1.end());
+      want_true_many.insert(want_true_many.end(), sep_ids.begin(), sep_ids.end());
+      want_false_many.insert(want_false_many.end(), ids_false_1.begin(), ids_false_1.end());
+      want_false_many.insert(want_false_many.end(), sep_ids.begin(), sep_ids.end());
+    }
+    CHECK(overlap_tk.encode(pat_many, true, false) == want_true_many);
+    CHECK(overlap_tk.encode(pat_many, false, false) == want_false_many);
+  }
+
+  // Invalid UTF-8 and CJK text below and above 512 bytes, mixed with special tokens.
+  {
+    std::string inv_frag("你好\xff\xc3world", 13);
+    std::string clean_frag = " aaaaaaaa 你好世界日本語テスト ";
+    std::string short_mix = inv_frag + "<think>" + clean_frag + "</think>";
+    auto short_ids = tk.encode(short_mix, true, false);
+    CHECK(tk.decode(short_ids) == "你好\xEF\xBF\xBD\xEF\xBF\xBDworld<think>" + clean_frag + "</think>");
+
+    std::string long_mix = inv_frag + "<think>";
+    for (int i = 0; i < 30; i++) long_mix += clean_frag;
+    long_mix += "</think><｜User｜>" + inv_frag;
+    CHECK(long_mix.size() >= 512);
+    auto long_ids = tk.encode(long_mix, true, false);
+    // Verify fragment-by-fragment equivalence (ensures sanitized views never poison sc.cache).
+    std::vector<int32_t> expected;
+    tk.encode_append(inv_frag, expected, true);
+    expected.push_back(tk.find_token("<think>"));
+    std::string clean_block;
+    for (int i = 0; i < 30; i++) clean_block += clean_frag;
+    tk.encode_append(clean_block, expected, true);
+    expected.push_back(tk.find_token("</think>"));
+    expected.push_back(tk.find_token("<｜User｜>"));
+    tk.encode_append(inv_frag, expected, true);
+    CHECK(long_ids == expected);
+  }
+
+  // Cross-Tokenizer reuse on the same thread: cache must never leak between instances.
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    int n_extra = 0;
+    for (int b = 0; b < 256; b++) {
+      bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
+      std::string s;
+      if (cp < 0x80) s += (char)cp;
+      else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+      vd.tokens.push_back(std::move(s));
+      vd.types.push_back(tok::kTokNormal);
+    }
+    // No merges in tk2 -> "aaaaaaaa" encodes as 8 byte tokens instead of 1 merged token.
+    tok::Tokenizer tk2;
+    std::string err;
+    CHECK(tk2.init(std::move(vd), &err));
+    std::string repeated;
+    for (int i = 0; i < 80; i++) repeated += "aaaaaaaa ";
+    CHECK(repeated.size() >= 512);
+    auto ids1_a = tk.encode(repeated, true, false);
+    auto ids2 = tk2.encode(repeated, true, false);
+    auto ids1_b = tk.encode(repeated, true, false);
+    CHECK(ids1_a == ids1_b);
+    CHECK(ids1_a.size() != ids2.size());
+    CHECK(tk.decode(ids1_a) == repeated);
+    CHECK(tk2.decode(ids2) == repeated);
+  }
+
+  // Post-large-input buffer shrinking (> 16384 vec/str cap and > 1024 frags) followed by short probe.
+  {
+    std::string huge;
+    huge.reserve(40000);
+    for (int i = 0; i < 1200; i++) {
+      huge += "aaaaaaaa ";
+      huge += (i % 10 == 0) ? "\xff<think>" : "<think>";
+    }
+    auto huge_ids = tk.encode(huge, true, false);
+    CHECK(!huge_ids.empty());
+    const std::string probe = "def compute_total(items): return sum(x)  ";
+    auto probe_ids = tk.encode(probe, false, false);
+    CHECK(tk.decode(probe_ids) == probe);
+  }
+}
+
+static void test_tokenizer_multithreaded_and_alloc(const tok::Tokenizer& tk) {
+  // 1) Multi-threaded stress test: 16 threads encoding mixed short/long/special/invalid-UTF-8 prompts.
+  struct Case {
+    std::string text;
+    bool parse_special;
+    std::vector<int32_t> want;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"def compute_total(items): return sum(x)  ", false, {}});
+  {
+    std::string s;
+    for (int i = 0; i < 80; i++) s += "aaaaaaaa 12345 ";
+    cases.push_back({std::move(s), true, {}});
+  }
+  {
+    std::string s;
+    s.reserve(24000);
+    for (int i = 0; i < 800; i++) {
+      s += "aaaaaaaa 你好 ";
+      if (i % 8 == 0) s += "<｜User｜>";
+      if (i % 12 == 0) s += std::string("\xff<think>", 8);
+    }
+    cases.push_back({std::move(s), true, {}});
+  }
+  {
+    std::string s;
+    for (int i = 0; i < 100; i++) s += "<｜User｜><think>aaaaaaaa</think> ";
+    cases.push_back({s, true, {}});
+    cases.push_back({std::move(s), false, {}});
+  }
+  for (auto& c : cases) c.want = tk.encode(c.text, c.parse_special, false);
+
+  std::atomic<int> mismatches{0};
+  std::vector<std::thread> threads;
+  constexpr int kThreads = 16;
+  constexpr int kIters = 100;
+  for (int t = 0; t < kThreads; t++) {
+    threads.emplace_back([&, t]() {
+      for (int it = 0; it < kIters; it++) {
+        const auto& c = cases[(size_t)(t + it) % cases.size()];
+        auto got = tk.encode(c.text, c.parse_special, false);
+        if (got != c.want) mismatches.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK_EQ(mismatches.load(), 0);
+
+  // 2) Allocation regression check on 41 B speculative decode probes.
+  const std::string probe41 = "def compute_total(items): return sum(x)  ";
+  CHECK_EQ(probe41.size(), (size_t)41);
+  // Warm up thread-local scratch.
+  std::vector<int32_t> out;
+  out.reserve(128);
+  for (int i = 0; i < 8; i++) {
+    out.clear();
+    tk.encode_append(probe41, out, false);
+  }
+
+  constexpr int kAllocIters = 500;
+  g_alloc_calls = 0;
+  g_alloc_bytes = 0;
+  g_track_allocs = true;
+  for (int i = 0; i < kAllocIters; i++) {
+    out.clear();
+    tk.encode_append(probe41, out, false);
+  }
+  g_track_allocs = false;
+  CHECK_EQ(g_alloc_calls, (uint64_t)0);
+  CHECK_EQ(g_alloc_bytes, (uint64_t)0);
+
+  // Also check Tokenizer::encode (which allocates only the returned output vector, << 35 KiB baseline).
+  g_alloc_calls = 0;
+  g_alloc_bytes = 0;
+  g_track_allocs = true;
+  for (int i = 0; i < kAllocIters; i++) {
+    auto ids = tk.encode(probe41, false, false);
+    if (ids.empty()) mismatches.fetch_add(1, std::memory_order_relaxed);
+  }
+  g_track_allocs = false;
+  CHECK(g_alloc_bytes / kAllocIters <= 1024);
 }
 
 class SyntheticBackend : public server::Backend {
@@ -2392,6 +2922,7 @@ int main() {
   if (auto syn = make_synthetic_tokenizer()) {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
+    test_tokenizer_multithreaded_and_alloc(*syn);
     test_synthetic_http_limits_and_streaming(*syn);
   }
   std::string path = tok::default_gguf_path(), err;
