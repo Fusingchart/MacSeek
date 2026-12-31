@@ -155,7 +155,10 @@ main.nosettings .chat { border-right: none; }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
 .msg-imgs { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
 .msg-text-atts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
-.msg-text-att-chip { border: var(--hair); padding: 2px 7px; font-size: var(--fs-xs); background: var(--code-bg); color: var(--ink); font-variant-numeric: tabular-nums; }
+.msg-text-att-chip { display: inline-flex; align-items: stretch; border: var(--hair); font-size: var(--fs-xs); background: var(--code-bg); color: var(--ink); font-variant-numeric: tabular-nums; }
+.msg-text-att-chip.omitted { background: var(--paper); }
+.msg-text-att-label { padding: 2px 7px; display: inline-flex; align-items: center; }
+.msg-text-att-badge { background: var(--ink); color: var(--paper); padding: 2px 6px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; display: inline-flex; align-items: center; border-left: var(--hair); }
 .msg-thumb {
   width: 96px; height: 96px; border: var(--hair); background: var(--code-bg); padding: 3px;
   cursor: zoom-in; display: block; flex-shrink: 0;
@@ -514,8 +517,28 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .row-btns.single { grid-template-columns: minmax(0, 1fr); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs); min-width: 0; overflow-wrap: anywhere; }
 .row-btns button + button { border-left: var(--hair); }
-.row-btns button:hover { background: var(--ink); color: var(--paper); }
-.row-btns button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.row-btns button:not(:disabled):hover { background: var(--ink); color: var(--paper); }
+.row-btns button:not(:disabled):hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.row-btns button:disabled { color: var(--mute); cursor: not-allowed; }
+.storage-notice,
+.storage-confirm { border-top: var(--hair); padding: 6px 10px; font-size: var(--fs-2xs); line-height: 1.4; text-transform: uppercase; letter-spacing: .06em; background: var(--code-bg); color: var(--ink); }
+.storage-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.storage-notice[hidden],
+.storage-confirm[hidden] { display: none; }
+.storage-notice span { min-width: 0; word-break: break-word; font-weight: 700; }
+.storage-notice button { border: var(--hair); background: var(--paper); color: var(--ink); padding: 2px 6px; font-size: var(--fs-2xs); font-weight: 700; cursor: pointer; flex-shrink: 0; }
+.storage-notice button:hover { background: var(--ink); color: var(--paper); }
+.storage-notice button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm { display: flex; flex-direction: column; gap: 6px; background: var(--paper); }
+.storage-confirm span { font-weight: 700; word-break: break-word; }
+.storage-confirm-acts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.storage-confirm-acts button { border: var(--hair); background: var(--paper); color: var(--ink); padding: 4px 8px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; cursor: pointer; }
+.storage-confirm-acts button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.storage-confirm-acts button:hover:not(:disabled):focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm-acts button.primary { background: var(--ink); color: var(--paper); }
+.storage-confirm-acts button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.storage-confirm-acts button.primary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm-acts button.primary:hover:not(:disabled):focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
 .kv { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px;
   padding: 5px 10px; border-top: var(--hair); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; }
 .kv span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -685,6 +708,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     outline-offset: -2px;
   }
   .msg.user .who,
+  .msg-text-att-badge,
   .alert,
   #budget-bar.overflow,
   .tools-bar.invalid,
@@ -793,10 +817,10 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       </div>
     </div>
     <div id="log"></div>
-    <div class="drop-overlay" aria-hidden="true">DROP IMAGES TO ATTACH</div>
+    <div class="drop-overlay" aria-hidden="true">DROP FILES OR IMAGES TO ATTACH</div>
     <div class="dock">
       <form id="composer" autocomplete="off">
-        <input id="file-input" type="file" accept="image/*" multiple hidden>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp" multiple hidden>
         <input id="text-file-input" type="file" multiple hidden>
         <div class="dock-aux">
           <div id="attach-err" role="alert">
@@ -979,7 +1003,25 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <section>
         <h2><span>06</span><em>STORAGE</em></h2>
         <div class="tkv"><span class="k">STORE</span><span class="v" id="e-storage">IDB · 0 B</span></div>
-        <div class="row-btns single"><button type="button" id="sidebar-export-json">EXPORT TRANSCRIPT JSON</button></div>
+        <div class="row-btns">
+          <button type="button" id="sidebar-export-json">EXPORT JSON</button>
+          <button type="button" id="sidebar-export-md">EXPORT MD</button>
+        </div>
+        <div class="row-btns single">
+          <button type="button" id="sidebar-import-json">IMPORT JSON</button>
+        </div>
+        <input id="import-json-input" type="file" accept=".json,application/json" hidden>
+        <div class="storage-notice" id="storage-import-notice" role="alert" hidden>
+          <span id="storage-import-notice-text"></span>
+          <button type="button" id="storage-import-notice-close" aria-label="Dismiss import notice">×</button>
+        </div>
+        <div class="storage-confirm" id="storage-import-confirm" role="alert" hidden>
+          <span id="storage-import-confirm-text">REPLACE ACTIVE TRANSCRIPT?</span>
+          <div class="storage-confirm-acts">
+            <button type="button" class="primary" id="storage-import-confirm-ok">REPLACE</button>
+            <button type="button" id="storage-import-confirm-cancel">CANCEL</button>
+          </div>
+        </div>
       </section>
     </div>
   </aside>
@@ -1103,11 +1145,16 @@ function apiFetch(path, init = {}) {
   const opts = Object.assign({}, init, { headers: authHeaders(init.headers) });
   return fetch(BASE + path, opts);
 }
-const savedPrefs = store.get("prefs", null);
-const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
+const rawSavedPrefs = store.get("prefs", null);
+const savedPrefs = rawSavedPrefs && typeof rawSavedPrefs === "object" && !Array.isArray(rawSavedPrefs) ? rawSavedPrefs : null;
+const hasSavedMaxTokens = !!(savedPrefs && typeof savedPrefs.max_tokens === "number" && Number.isFinite(savedPrefs.max_tokens));
 let userEditedMaxTokens = false;
 let serverProps = null;
 let prefs = Object.assign({}, INITIAL_PREFS, savedPrefs || {});
+for (const [k] of FIELDS) {
+  const v = prefs[k];
+  if (v !== "" && !(typeof v === "number" && Number.isFinite(v))) prefs[k] = INITIAL_PREFS[k];
+}
 if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
 if (prefs.effort === "none") prefs.mode = "chat";
 else if (prefs.mode === "chat") prefs.effort = "none";
@@ -1121,7 +1168,25 @@ const toolDrafts = Object.create(null);
 
 // ---------- text attachments & live token budget ----------
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?|svg)$/i;
+const ALLOWED_IMAGE_FORMATS = [
+  { mime: "image/png", exts: ["png"], label: "PNG" },
+  { mime: "image/jpeg", exts: ["jpg", "jpeg"], label: "JPEG" },
+  { mime: "image/webp", exts: ["webp"], label: "WebP" },
+  { mime: "image/gif", exts: ["gif"], label: "GIF" },
+  { mime: "image/heic", exts: ["heic"], label: "HEIC" },
+  { mime: "image/bmp", exts: ["bmp"], label: "BMP" },
+];
+const ALLOWED_IMAGE_MIMES = new Set(ALLOWED_IMAGE_FORMATS.map((f) => f.mime));
+const ALLOWED_IMAGE_EXT_TO_MIME = Object.fromEntries(
+  ALLOWED_IMAGE_FORMATS.flatMap((f) => f.exts.map((ext) => [ext, f.mime]))
+);
+const ALLOWED_IMAGE_LABELS = ALLOWED_IMAGE_FORMATS.map((f) => f.label).join(", ");
+const SAFE_IMAGE_DATA_URL_RE = new RegExp(
+  `^data:(?:${ALLOWED_IMAGE_FORMATS.map((f) => f.mime.replace("/", "\\/")).join("|")});base64,[A-Za-z0-9+/]+={0,2}$`,
+  "i"
+);
+const IMAGE_EXT_RE = new RegExp(`\\.(${ALLOWED_IMAGE_FORMATS.flatMap((f) => f.exts).join("|")})$`, "i");
+const UNSUPPORTED_IMAGE_EXT_RE = /\.(heif|avif|tiff?|svg|ico)$/i;
 let attachments = [];               // {id, name, size, text, tokens, pending, exact}
 let nextAttId = 1;
 let contextMax = 0;
@@ -1132,7 +1197,9 @@ let budgetTimer = null;
 let budgetCtrl = null;
 let activeBudgetPromise = null;
 let activeBudgetKey = "";
+let activeBudgetTokenize = null;
 let lastBudgetDraftKey = "";
+let lastBudgetTokenize = null;
 let submitChecking = false;
 let textDragDepth = 0;
 
@@ -1152,10 +1219,25 @@ function fileLang(name) {
   const m = String(name || "").match(/\.([a-zA-Z0-9_+-]+)$/);
   return m ? m[1].toLowerCase() : "";
 }
+function resolveAllowedImageMime(file) {
+  if (!file) return "";
+  const rawType = file.type ? String(file.type).split(";")[0].trim().toLowerCase() : "";
+  if (rawType) return ALLOWED_IMAGE_MIMES.has(rawType) ? rawType : "";
+  const m = String(file.name || "").match(/\.([a-z0-9]+)$/i);
+  return m ? (ALLOWED_IMAGE_EXT_TO_MIME[m[1].toLowerCase()] || "") : "";
+}
+function normalizeImageDataUrl(dataUrl, mime) {
+  if (typeof dataUrl !== "string" || !mime) return dataUrl;
+  if (/^data:image\//i.test(dataUrl)) return dataUrl;
+  const m = dataUrl.match(/^data:[^,]*;base64,([\s\S]*)$/i);
+  return m ? `data:${mime};base64,${m[1]}` : dataUrl;
+}
 function isImageFile(file) {
   if (!file) return false;
-  if (file.type && String(file.type).toLowerCase().startsWith("image/")) return true;
-  return IMAGE_EXT_RE.test(file.name || "");
+  const type = file.type ? String(file.type).trim().toLowerCase() : "";
+  if (type.startsWith("image/")) return true;
+  const name = file.name || "";
+  return IMAGE_EXT_RE.test(name) || UNSUPPORTED_IMAGE_EXT_RE.test(name);
 }
 function isVisionLoaded() {
   if (serverProps && typeof serverProps === "object") {
@@ -1205,6 +1287,7 @@ let idbConn = null;
 let transcriptDirty = false;
 let legacyChatPresent = false;
 let persistQueue = Promise.resolve();
+let persistSeq = 0;
 const storageState = { mode: "idb", bytes: 0, reason: "", warningDismissed: false };
 
 function formatBytes(n) {
@@ -1248,7 +1331,7 @@ function renderStorageBar() {
       const wt = $("#storage-warn-text");
       if (wt) wt.textContent = `STORAGE WARNING · ${storageState.reason || "INDEXEDDB UNAVAILABLE"} · IN-MEMORY ONLY (${sizeStr})`;
       const trimBtn = $("#warn-trim");
-      if (trimBtn) trimBtn.disabled = tree.rootIds.length === 0 || busy;
+      if (trimBtn) trimBtn.disabled = !getActivePath().length || busy;
     } else {
       warn.hidden = true;
       bar.hidden = false;
@@ -1316,31 +1399,60 @@ function idbPut(db, key, val) {
     }
   });
 }
+function enqueuePersistTreeData(data, bytes) {
+  const seq = ++persistSeq;
+  const run = async () => {
+    try {
+      const db = await idbOpen();
+      let persistedBytes = bytes;
+      let compacted = false;
+      try {
+        await idbPut(db, IDB_KEY, data);
+      } catch (putErr) {
+        const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
+        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
+        if (!compact) throw putErr;
+        await idbPut(db, IDB_KEY, compact.data);
+        persistedBytes = compact.bytes;
+        compacted = true;
+        showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
+      }
+      return { ok: true, bytes: persistedBytes, compacted, error: null, seq };
+    } catch (error) {
+      return { ok: false, bytes, compacted: false, error, seq };
+    }
+  };
+  const next = persistQueue.then(run, run);
+  persistQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 function clearLegacyChatStorage() {
   if (legacyChatPresent || store.has("chat")) {
     store.remove("chat");
     legacyChatPresent = false;
   }
 }
+function findNextUserTurnIndex(path = getActivePath(), end = path.length) {
+  const limit = Math.min(path.length, end);
+  for (let i = 1; i < limit; i++) {
+    if (path[i] && path[i].role === "user") return i;
+  }
+  return -1;
+}
 function trimOldestTurn(keepLast = false) {
   const path = getActivePath();
   if (!path.length) return;
-  let cut = 1;
-  if (path.length >= (keepLast ? 3 : 2) && path[0].role === "user" && path[1].role === "assistant") {
-    cut = 2;
-    const limit = keepLast ? path.length - 1 : path.length;
-    while (cut < limit && path[cut].role === "tool") cut++;
-  } else if (keepLast && path.length < 2) {
-    return;
-  }
-  if (cut >= path.length) {
-    tree = emptyTree();
+  const cut = findNextUserTurnIndex(path, keepLast ? path.length - 1 : path.length);
+  const oldRoot = path[0];
+  if (cut < 0) {
+    if (keepLast) return;
+    deleteSubtree(oldRoot.id);
     editingId = null;
     return;
   }
   const newRoot = path[cut];
-  const oldRoot = path[0];
   const prevLeafId = tree.activeLeafId;
+  const oldRootIdx = tree.rootIds.indexOf(oldRoot.id);
   if (newRoot.parentId && tree.nodes[newRoot.parentId]) {
     const p = tree.nodes[newRoot.parentId];
     p.children = p.children.filter((cid) => cid !== newRoot.id);
@@ -1348,7 +1460,10 @@ function trimOldestTurn(keepLast = false) {
   }
   newRoot.parentId = null;
   deleteSubtree(oldRoot.id);
-  if (!tree.rootIds.includes(newRoot.id)) tree.rootIds.unshift(newRoot.id);
+  if (!tree.rootIds.includes(newRoot.id)) {
+    const insertAt = oldRootIdx >= 0 ? Math.min(oldRootIdx, tree.rootIds.length) : 0;
+    tree.rootIds.splice(insertAt, 0, newRoot.id);
+  }
   tree.activeLeafId = (prevLeafId && tree.nodes[prevLeafId]) ? prevLeafId : descendToLeaf(newRoot.id);
   markPathToRoot(tree.activeLeafId);
   editingId = null;
@@ -1376,28 +1491,44 @@ async function initStorage() {
       tree = loadTree(saved).tree;
       clearLegacyChatStorage();
       storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
       storageState.bytes = serializeTree(tree).bytes;
       render();
       renderTray();
       updateCurl();
       renderStorageBar();
+      scheduleBudget(true);
     } else if (hasLegacy) {
       const loadedTree = loadTree(legacy).tree;
       const { data, bytes } = serializeTree(loadedTree);
-      await (persistQueue = persistQueue.then(() => idbPut(db, IDB_KEY, data)));
+      const res = await enqueuePersistTreeData(data, bytes);
+      if (!res.ok) {
+        if (res.seq === persistSeq) {
+          storageState.bytes = serializeTree(tree).bytes;
+          enterStorageFallback(res.error);
+        }
+        if (!transcriptDirty && tree.rootIds.length) scheduleBudget(true);
+        return;
+      }
       clearLegacyChatStorage();
-      if (!transcriptDirty) {
+      if (!transcriptDirty && res.seq === persistSeq) {
         tree = loadedTree;
         storageState.mode = "idb";
-        storageState.bytes = bytes;
+        storageState.reason = "";
+        storageState.warningDismissed = false;
+        storageState.bytes = res.bytes;
         render();
         renderTray();
         updateCurl();
         renderStorageBar();
+        scheduleBudget(true);
       }
     } else {
       clearLegacyChatStorage();
       storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
       storageState.bytes = serializeTree(tree).bytes;
       renderStorageBar();
     }
@@ -1418,10 +1549,233 @@ function exportTranscript() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function trimTrailingNewline(s) {
+  const str = String(s == null ? "" : s);
+  return str.endsWith("\n") ? str.slice(0, -1) : str;
+}
+function formatTranscriptMarkdown(path = getActivePath()) {
+  const sections = ["# MacSeek Transcript"];
+  for (let idx = 0; idx < path.length; idx++) {
+    const m = path[idx];
+    const num = pad(idx + 1);
+    if (m.role === "user") {
+      const parts = [`## ${num} · User`];
+      if (Array.isArray(m.images) && m.images.length) {
+        const validImgs = m.images.filter((img) => img && safeImageUrl(img.dataUrl));
+        if (validImgs.length) {
+          parts.push(validImgs.map((img) => {
+            const dims = Number(img.width) && Number(img.height) ? ` (${Number(img.width)}x${Number(img.height)})` : "";
+            return `- Image: \`${img.name || "image"}\`${dims}`;
+          }).join("\n"));
+        }
+      }
+      if (Array.isArray(m.attachments) && m.attachments.length) {
+        for (const a of m.attachments) {
+          if (!a || typeof a.name !== "string") continue;
+          const tokStr = a.tokens != null ? `, ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} tok` : "";
+          const header = `### Attachment: ${a.name} (${formatAttBytes(Number(a.size) || 0)}${tokStr})`;
+          if (a.textOmitted || typeof a.text !== "string") {
+            parts.push(`${header}\n\n> [Attachment content omitted from saved storage]`);
+          } else {
+            const f = fenceFor(a.text);
+            parts.push(`${header}\n\n${f}${fileLang(a.name)}\n${trimTrailingNewline(a.text)}\n${f}`);
+          }
+        }
+      }
+      if (m.content && String(m.content).trim()) {
+        parts.push(String(m.content));
+      }
+      sections.push(parts.join("\n\n"));
+    } else if (m.role === "tool") {
+      const callId = m.tool_call_id || "";
+      const fnName = findToolNameForCallId(idx, callId, path);
+      const heading = `## ${num} · Tool Result${fnName ? ` · ${fnName}` : ""}${callId ? ` (\`${callId}\`)` : ""}`;
+      const formatted = formatJsonBlock(m.content || "");
+      const f = fenceFor(formatted);
+      sections.push(`${heading}\n\n${f}json\n${trimTrailingNewline(formatted)}\n${f}`);
+    } else {
+      const parts = [`## ${num} · Model`];
+      if (m.reasoning) {
+        const f = fenceFor(m.reasoning);
+        parts.push(`### Reasoning\n\n${f}text\n${trimTrailingNewline(m.reasoning)}\n${f}`);
+      }
+      if (m.content && String(m.content).trim()) {
+        parts.push(String(m.content));
+      }
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        for (const tc of m.tool_calls) {
+          if (!tc || typeof tc !== "object") continue;
+          const fnName = tc.function && tc.function.name ? tc.function.name : "tool";
+          const args = formatJsonBlock(tc.function && tc.function.arguments != null ? tc.function.arguments : "");
+          const f = fenceFor(args);
+          const tcHeading = `### Tool Call: ${fnName}${tc.id ? ` (\`${tc.id}\`)` : ""}`;
+          parts.push(`${tcHeading}\n\n${f}json\n${trimTrailingNewline(args)}\n${f}`);
+        }
+      }
+      if (m.error) {
+        parts.push(`> Error: ${m.error}`);
+      }
+      sections.push(parts.join("\n\n"));
+    }
+  }
+  return sections.join("\n\n") + "\n";
+}
+function exportMarkdown() {
+  const mdText = formatTranscriptMarkdown(getActivePath());
+  const blob = new Blob([mdText], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "macseek-transcript.md";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const MAX_IMPORT_JSON_BYTES = 32 * 1024 * 1024;
+let pendingImportTree = null;
+
+function showImportNotice(msg) {
+  const el = $("#storage-import-notice");
+  const txt = $("#storage-import-notice-text");
+  if (txt) txt.textContent = msg;
+  if (el) el.hidden = false;
+}
+function clearImportNotice() {
+  const el = $("#storage-import-notice");
+  const txt = $("#storage-import-notice-text");
+  if (txt) txt.textContent = "";
+  if (el) el.hidden = true;
+}
+function showImportConfirm(importedTree, nodeCount) {
+  pendingImportTree = importedTree;
+  const el = $("#storage-import-confirm");
+  const txt = $("#storage-import-confirm-text");
+  if (txt) txt.textContent = `REPLACE ACTIVE CHAT WITH ${nodeCount} MSG${nodeCount === 1 ? "" : "S"}?`;
+  if (el) el.hidden = false;
+}
+function clearImportConfirm() {
+  pendingImportTree = null;
+  const el = $("#storage-import-confirm");
+  if (el) el.hidden = true;
+}
+function parseAndValidateImportedTree(rawText, byteSize) {
+  const size = typeof byteSize === "number" && Number.isFinite(byteSize)
+    ? byteSize
+    : (typeof TextEncoder !== "undefined" ? new TextEncoder().encode(String(rawText || "")).length : String(rawText || "").length);
+  if (size > MAX_IMPORT_JSON_BYTES) {
+    return { ok: false, error: `IMPORT FAILED · FILE EXCEEDS ${formatBytes(MAX_IMPORT_JSON_BYTES)} LIMIT` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "IMPORT FAILED · INVALID JSON" };
+  }
+  const isFlatArray = Array.isArray(parsed);
+  const isTreeObj = Boolean(parsed && typeof parsed === "object" && !isFlatArray && parsed.nodes && typeof parsed.nodes === "object" && !Array.isArray(parsed.nodes));
+  if (!isFlatArray && !isTreeObj) {
+    return { ok: false, error: "IMPORT FAILED · UNRECOGNIZED TRANSCRIPT FORMAT" };
+  }
+  const loaded = loadTree(parsed);
+  const nodeCount = Object.keys(loaded.tree.nodes).length;
+  if (!nodeCount || !loaded.tree.rootIds.length) {
+    return { ok: false, error: "IMPORT FAILED · NO VALID MESSAGES FOUND" };
+  }
+  return { ok: true, tree: loaded.tree, nodeCount };
+}
+function applyImportedTree(importedTree) {
+  resetNewchatConfirm();
+  clearImportNotice();
+  clearImportConfirm();
+  for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
+  tree = importedTree;
+  editingId = null;
+  staged = [];
+  attachments = [];
+  $("#input").value = "";
+  autosize();
+  setAttachError("");
+  clearTextNotice();
+  save();
+  render();
+  renderTray();
+  renderAttachments();
+  updateCurl();
+  scheduleBudget(true);
+}
+async function importTranscriptFile(file) {
+  if (!file || busy) return;
+  clearImportNotice();
+  clearImportConfirm();
+  if (typeof file.size === "number" && file.size > MAX_IMPORT_JSON_BYTES) {
+    showImportNotice(`IMPORT FAILED · FILE EXCEEDS ${formatBytes(MAX_IMPORT_JSON_BYTES)} LIMIT`);
+    return;
+  }
+  let text;
+  try {
+    if (typeof file.text === "function") {
+      text = await file.text();
+    } else if (typeof FileReader !== "undefined") {
+      text = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ""));
+        fr.onerror = () => reject(fr.error || new Error("Read failed"));
+        fr.readAsText(file);
+      });
+    } else {
+      throw new Error("Unsupported file reader");
+    }
+  } catch {
+    showImportNotice("IMPORT FAILED · COULD NOT READ FILE");
+    return;
+  }
+  if (busy) return;
+  const res = parseAndValidateImportedTree(text, typeof file.size === "number" ? file.size : undefined);
+  if (!res.ok) {
+    showImportNotice(res.error);
+    return;
+  }
+  const hasActive = tree.rootIds.length > 0 || staged.length > 0 || attachments.length > 0;
+  if (hasActive) {
+    showImportConfirm(res.tree, res.nodeCount);
+  } else {
+    applyImportedTree(res.tree);
+  }
+}
+
 for (const id of ["#export-json", "#warn-export", "#sidebar-export-json"]) {
   const btn = $(id);
   if (btn) btn.addEventListener("click", exportTranscript);
 }
+const sidebarExportMdBtn = $("#sidebar-export-md");
+if (sidebarExportMdBtn) sidebarExportMdBtn.addEventListener("click", exportMarkdown);
+const sidebarImportBtn = $("#sidebar-import-json");
+const importJsonInput = $("#import-json-input");
+if (sidebarImportBtn && importJsonInput) {
+  sidebarImportBtn.addEventListener("click", () => {
+    if (busy) return;
+    clearImportNotice();
+    clearImportConfirm();
+    importJsonInput.value = "";
+    importJsonInput.click();
+  });
+  importJsonInput.addEventListener("change", () => {
+    const file = importJsonInput.files && importJsonInput.files[0];
+    importJsonInput.value = "";
+    if (file) importTranscriptFile(file);
+  });
+}
+const importNoticeCloseBtn = $("#storage-import-notice-close");
+if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", clearImportNotice);
+const importConfirmOkBtn = $("#storage-import-confirm-ok");
+if (importConfirmOkBtn) importConfirmOkBtn.addEventListener("click", () => {
+  if (busy || !pendingImportTree) return;
+  applyImportedTree(pendingImportTree);
+});
+const importConfirmCancelBtn = $("#storage-import-confirm-cancel");
+if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", clearImportConfirm);
 const warnDismissBtn = $("#warn-dismiss");
 if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => {
   storageState.warningDismissed = true;
@@ -1454,7 +1808,7 @@ let lastRenderedStagedKey = null;
 let nextImgId = 1;
 
 function safeImageUrl(url) {
-  return typeof url === "string" && /^data:image\//i.test(url) ? url : "";
+  return typeof url === "string" && SAFE_IMAGE_DATA_URL_RE.test(url) ? url : "";
 }
 function fmtBytes(b) {
   if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
@@ -1506,7 +1860,11 @@ function validateStagedForSend({ includeStaged = true } = {}) {
   const hist = historyImageStats();
   const totalCount = hist.count + extra.length;
   if (!totalCount) return "";
-  if (visionEnabled === false) return "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
+  if (visionEnabled === false) {
+    return hist.count > 0 && !extra.length
+      ? "VISION DISABLED — THIS CHAT CONTAINS IMAGES BUT NO MMPROJ PROJECTOR IS LOADED ON SERVER"
+      : "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
+  }
   const lim = visionLimits;
   const stagedPx = extra.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
   if (totalCount > lim.max_images_per_request)
@@ -1533,8 +1891,11 @@ function syncComposerState() {
   } else {
     const blocked = validateStagedForSend();
     sendBtn.disabled = Boolean(blocked) || isOverflow();
-    if (blocked && !attachErr && !attachErrDismissed) setAttachError(blocked, { fromValidation: true });
-    else if (!blocked && attachErrFromValidation) setAttachError("");
+    if (blocked && (!attachErr || attachErrFromValidation) && !attachErrDismissed) {
+      if (attachErr !== blocked) setAttachError(blocked, { fromValidation: true });
+    } else if (!blocked && attachErrFromValidation) {
+      setAttachError("");
+    }
   }
 }
 function renderTray() {
@@ -1637,8 +1998,9 @@ async function addImageFiles(fileList) {
   const errs = [];
   for (const file of files) {
     const name = file.name || `paste-${nextImgId}.png`;
-    if (!file.type || !file.type.startsWith("image/")) {
-      errs.push(`UNSUPPORTED FILE: ${name}`);
+    const mime = resolveAllowedImageMime(file);
+    if (!mime) {
+      errs.push(`UNSUPPORTED IMAGE FORMAT: ${name} (ALLOWED: ${ALLOWED_IMAGE_LABELS})`);
       continue;
     }
     if (file.size > lim.max_image_bytes) {
@@ -1652,7 +2014,7 @@ async function addImageFiles(fileList) {
     }
     let dataUrl, dims;
     try {
-      dataUrl = await readFileAsDataUrl(file);
+      dataUrl = normalizeImageDataUrl(await readFileAsDataUrl(file), mime);
       if (!safeImageUrl(dataUrl)) throw new Error("invalid image data URL");
       dims = await decodeImageDims(dataUrl);
     } catch {
@@ -1677,7 +2039,7 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: CUMULATIVE ${fmtMp(hist.pixels + stagedPx + px)} MP EXCEEDS MAX ${fmtMp(lim.max_request_pixels)} MP`);
       continue;
     }
-    const candidate = { id: nextImgId++, name, type: file.type, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
+    const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
     const estBytes = estimateRequestBodyBytes(staged.concat([candidate]));
     if (estBytes > lim.max_body_bytes) {
       errs.push(`${name}: REQUEST BODY ${fmtBytes(estBytes)} EXCEEDS MAX ${fmtBytes(lim.max_body_bytes)}`);
@@ -1767,6 +2129,25 @@ function genId(targetTree = tree) {
   return id;
 }
 function emptyTree() { return { version: 2, nodes: Object.create(null), rootIds: [], activeLeafId: null }; }
+function finiteNum(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function sanitizeMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  const ttft = finiteNum(raw.ttft);
+  if (ttft !== null) out.ttft = ttft;
+  if (raw.t && typeof raw.t === "object" && !Array.isArray(raw.t)) {
+    const t = {};
+    for (const k of ["prompt_n", "cache_n", "predicted_n", "prompt_per_second", "predicted_per_second"]) {
+      const n = finiteNum(raw.t[k]);
+      if (n !== null) t[k] = n;
+    }
+    if (Object.keys(t).length) out.t = t;
+  }
+  if (typeof raw.finish === "string" && raw.finish) out.finish = raw.finish;
+  return Object.keys(out).length ? out : null;
+}
 function sanitizeNodeData(raw) {
   if (!raw || typeof raw !== "object") return null;
   if (raw.role !== "user" && raw.role !== "assistant" && raw.role !== "tool") return null;
@@ -1788,7 +2169,7 @@ function sanitizeNodeData(raw) {
         bytes: Number(img.bytes) || 0,
         width: Number(img.width) || 0,
         height: Number(img.height) || 0,
-        dataUrl: img.dataUrl,
+        dataUrl: safeImageUrl(img.dataUrl),
       }));
     if (cleanImgs.length) n.images = cleanImgs;
   }
@@ -1822,7 +2203,8 @@ function sanitizeNodeData(raw) {
     if (cleanCalls.length) n.tool_calls = cleanCalls;
   }
   if (raw.role === "tool" && typeof raw.tool_call_id === "string") n.tool_call_id = raw.tool_call_id;
-  if (raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta)) n.meta = raw.meta;
+  const cleanMeta = sanitizeMeta(raw.meta);
+  if (cleanMeta) n.meta = cleanMeta;
   if (typeof raw.error === "string" && raw.error) n.error = raw.error;
   if (typeof raw.errorOverflow === "boolean") n.errorOverflow = raw.errorOverflow;
   return n;
@@ -2110,9 +2492,10 @@ function syncModeEffortUI() {
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
-    `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
+    `<input id="f-${k}" type="number" step="${step}" value="${esc(String(prefs[k] == null ? "" : prefs[k]))}"></div>`).join("");
   for (const [k] of FIELDS) {
     const fEl = $("#f-" + k);
+    fEl.value = prefs[k] == null ? "" : String(prefs[k]);
     fEl.addEventListener("input", (e) => {
       if (k === "max_tokens") userEditedMaxTokens = true;
       prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
@@ -2367,8 +2750,98 @@ function matchFenceOpen(line) {
   const langMatch = rest.match(/^([\w#.+-]+)/);
   return { ch: marker[0], len: marker.length, lang: langMatch ? langMatch[1] : "" };
 }
+function normalizeMdText(src) {
+  return src.includes("\r") ? src.replace(/\r\n?/g, "\n") : src;
+}
+function findCommittedMdBoundary(norm, startOffset = 0) {
+  const tail = startOffset > 0 ? norm.slice(startOffset) : norm;
+  if (!tail.includes("\n")) return startOffset;
+  const lines = tail.split("\n");
+  const completeCount = lines.length - 1;
+  const lineEnds = new Array(completeCount);
+  let pos = startOffset;
+  for (let k = 0; k < completeCount; k++) {
+    pos += lines[k].length + 1;
+    lineEnds[k] = pos;
+  }
+  let i = 0;
+  let committed = startOffset;
+  while (i < completeCount) {
+    const l = lines[i];
+    const fence = matchFenceOpen(l);
+    if (fence) {
+      const closeRe = new RegExp(`^ {0,3}${fence.ch}{${fence.len},}[ \\t]*$`);
+      let j = i + 1;
+      while (j < completeCount && !closeRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j];
+      i = j + 1;
+      continue;
+    }
+    if (/^\s*$/.test(l) || headingRe.test(l) || hrRe.test(l)) {
+      committed = lineEnds[i];
+      i++;
+      continue;
+    }
+    if (listItemRe.test(l)) {
+      let j = i + 1;
+      while (j < completeCount && !hrRe.test(lines[j]) && listItemRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j - 1];
+      i = j;
+      continue;
+    }
+    if (quoteRe.test(l)) {
+      let j = i + 1;
+      while (j < completeCount && quoteRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j - 1];
+      i = j;
+      continue;
+    }
+    if (isTableRow(l)) {
+      if (i + 1 >= completeCount) break;
+      if (isTableSep(lines[i + 1])) {
+        let j = i + 2;
+        while (j < completeCount && isTableRow(lines[j])) j++;
+        if (j >= completeCount) break;
+        committed = lineEnds[j - 1];
+        i = j;
+        continue;
+      }
+    }
+    let j = i + 1;
+    let terminated = false;
+    while (j < completeCount) {
+      const next = lines[j];
+      if (
+        /^\s*$/.test(next) ||
+        matchFenceOpen(next) ||
+        headingRe.test(next) ||
+        hrRe.test(next) ||
+        listItemRe.test(next) ||
+        quoteRe.test(next)
+      ) {
+        terminated = true;
+        break;
+      }
+      if (isTableRow(next)) {
+        if (j + 1 >= completeCount) return committed;
+        if (isTableSep(lines[j + 1])) {
+          terminated = true;
+          break;
+        }
+      }
+      j++;
+    }
+    if (!terminated) break;
+    committed = lineEnds[j - 1];
+    i = j;
+  }
+  return committed;
+}
 function md(src, depth = 0) {
-  const out = []; const lines = src.replace(/\r\n?/g, "\n").split("\n"); let i = 0;
+  const out = []; const lines = normalizeMdText(src).split("\n"); let i = 0;
   while (i < lines.length) {
     const l = lines[i];
     const fence = matchFenceOpen(l);
@@ -2448,32 +2921,44 @@ function md(src, depth = 0) {
 
 // ---------- transcript ----------
 const pad = (n) => String(n).padStart(2, "0");
+function coerceFinite(v) {
+  if (v == null || v === "" || typeof v === "boolean" || typeof v === "object") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
 function metaHtml(m) {
-  if (!m) return "";
+  if (!m || typeof m !== "object") return "";
   const parts = [];
-  if (m.ttft != null) parts.push(`TTFT <b>${(m.ttft / 1000).toFixed(2)}S</b>`);
-  if (m.t) {
+  const ttft = coerceFinite(m.ttft);
+  if (ttft !== null) parts.push(`TTFT <b>${(ttft / 1000).toFixed(2)}S</b>`);
+  if (m.t && typeof m.t === "object" && !Array.isArray(m.t)) {
     const t = m.t;
-    parts.push(`PROMPT <b>${t.prompt_n}</b>${t.cache_n ? ` (${t.cache_n} CACHED)` : ""}`);
-    if (t.prompt_per_second) parts.push(`PREFILL <b>${t.prompt_per_second.toFixed(1)}</b> TOK/S`);
-    parts.push(`OUT <b>${t.predicted_n}</b>`);
-    if (t.predicted_per_second) parts.push(`DECODE <b>${t.predicted_per_second.toFixed(2)}</b> TOK/S`);
+    const promptN = coerceFinite(t.prompt_n);
+    const cacheN = coerceFinite(t.cache_n);
+    const promptPps = coerceFinite(t.prompt_per_second);
+    const predN = coerceFinite(t.predicted_n);
+    const predPps = coerceFinite(t.predicted_per_second);
+    if (promptN !== null) parts.push(`PROMPT <b>${promptN}</b>${cacheN ? ` (${cacheN} CACHED)` : ""}`);
+    if (promptPps) parts.push(`PREFILL <b>${promptPps.toFixed(1)}</b> TOK/S`);
+    if (predN !== null) parts.push(`OUT <b>${predN}</b>`);
+    if (predPps) parts.push(`DECODE <b>${predPps.toFixed(2)}</b> TOK/S`);
   }
-  if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
+  if (typeof m.finish === "string" && m.finish && m.finish !== "stop") parts.push(`FINISH <b>${esc(m.finish.toUpperCase())}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
-function isContextOverflowError(msg) {
+function isContextOverflowError(msg, code) {
+  if (code === "context_length_exceeded") return true;
   return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
 }
-function errHtml(m, idx) {
+function errHtml(m, idx, path = getActivePath()) {
   if (!m || !m.error) return "";
   const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
-  const canTrim = idx >= 2;
+  const canTrim = findNextUserTurnIndex(path, idx) >= 1;
   const dis = busy ? " disabled" : "";
   const trimDis = (busy || !canTrim) ? " disabled" : "";
   const trimTitle = canTrim ? "" : ' title="No earlier turns to trim"';
   const acts = overflow
-    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
+    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
       `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
       `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
     : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
@@ -2751,9 +3236,13 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
       }
     }
     if (Array.isArray(m.attachments) && m.attachments.length) {
-      html += `<div class="msg-text-atts">${m.attachments.map((a) =>
-        `<span class="msg-text-att-chip">${esc(a.name)} · ${formatAttBytes(Number(a.size) || 0)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} TOK` : ""}</span>`
-      ).join("")}</div>`;
+      html += `<div class="msg-text-atts">${m.attachments.map((a) => {
+        const omitted = Boolean(a && a.textOmitted);
+        const label = `${esc(a.name)} · ${formatAttBytes(Number(a.size) || 0)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} TOK` : ""}`;
+        const titleAttr = omitted ? ` title="Attachment content was omitted from saved storage after quota fallback"` : "";
+        const badge = omitted ? `<span class="msg-text-att-badge">OMITTED</span>` : "";
+        return `<span class="msg-text-att-chip${omitted ? " omitted" : ""}"${titleAttr}><span class="msg-text-att-label">${label}</span>${badge}</span>`;
+      }).join("")}</div>`;
     }
     if (m.content || !html) html += `<p>${esc(String(m.content || "")).replace(/\n/g, "<br>")}</p>`;
     body.innerHTML = `${html}${live ? "" : toolsHtml(m, idx, isLatest, path)}`;
@@ -2785,6 +3274,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
   const state = {
     msg: m, idx, slots,
     reasoningLen: 0, renderedContent: "", renderedToolCallsJson: "",
+    committedLen: 0, committedPrefix: "", contentTail: null,
     progress: null, progressPct: null,
     expectedOpen: false, userToggledThink: false, autoCollapsed: false,
   };
@@ -2796,7 +3286,9 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     state.reasoningLen = m.reasoning.length;
   }
   patchProgressSlot(slots, state, m);
-  if (m.content) {
+  if (live) {
+    if (m.content) patchContentSlot(state, m.content);
+  } else if (m.content) {
     slots.content.innerHTML = md(m.content);
     state.renderedContent = m.content;
   }
@@ -2804,7 +3296,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     slots.toolCalls.innerHTML = toolCallsHtml(m, idx, live, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  if (m.error) slots.err.innerHTML = errHtml(m, idx);
+  if (m.error) slots.err.innerHTML = errHtml(m, idx, path);
   if (live) {
     slots.cursor.innerHTML = `<span class="cursor" aria-hidden="true"></span>`;
   } else {
@@ -2844,6 +3336,54 @@ function cancelRenderSoon() {
   if (renderRafId != null) { cancelAnimationFrame(renderRafId); renderRafId = null; }
   renderQueued = false;
 }
+function resetContentSlot(state) {
+  state.slots.content.textContent = "";
+  state.committedLen = 0;
+  state.committedPrefix = "";
+  state.contentTail = null;
+  state.renderedContent = "";
+}
+function insertHtmlBefore(parent, html, refNode) {
+  if (!html) return;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  while (tmp.firstChild) parent.insertBefore(tmp.firstChild, refNode);
+}
+function patchContentSlot(state, content) {
+  const container = state.slots.content;
+  if (!content) {
+    resetContentSlot(state);
+    return;
+  }
+  const norm = normalizeMdText(content);
+  if (!state.contentTail || !norm.startsWith(state.committedPrefix)) {
+    resetContentSlot(state);
+    const tail = document.createElement("div");
+    tail.className = "slot-content-tail";
+    container.appendChild(tail);
+    state.contentTail = tail;
+  }
+  const nextCommitted = findCommittedMdBoundary(norm, state.committedLen);
+  if (nextCommitted > state.committedLen) {
+    const chunkHtml = md(norm.slice(state.committedLen, nextCommitted));
+    if (chunkHtml) insertHtmlBefore(container, chunkHtml, state.contentTail);
+    state.committedLen = nextCommitted;
+    state.committedPrefix = norm.slice(0, nextCommitted);
+  }
+  const tailText = norm.slice(state.committedLen);
+  state.contentTail.innerHTML = tailText ? md(tailText) : "";
+  state.renderedContent = content;
+}
+function flattenContentTail(state) {
+  const tail = state.contentTail;
+  if (!tail) return;
+  const container = state.slots.content;
+  while (tail.firstChild) container.insertBefore(tail.firstChild, tail);
+  tail.remove();
+  state.contentTail = null;
+  state.committedLen = 0;
+  state.committedPrefix = "";
+}
 function patchActiveFields(state) {
   const m = state.msg, slots = state.slots;
   const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
@@ -2861,8 +3401,7 @@ function patchActiveFields(state) {
       state.expectedOpen = false;
       slots.thinkDetails.open = false;
     }
-    slots.content.innerHTML = content ? md(content) : "";
-    state.renderedContent = content;
+    patchContentSlot(state, content);
   }
   const toolCallsJson = hasTools ? JSON.stringify(m.tool_calls) : "";
   if (toolCallsJson !== state.renderedToolCallsJson) {
@@ -2915,6 +3454,7 @@ function finalizeActiveMessage() {
   const path = getActivePath();
   const isLatest = !m.id || (path.length > 0 && path[path.length - 1].id === m.id);
   patchActiveFields(state);
+  flattenContentTail(state);
   if (slots.thinkDetails && !state.userToggledThink && slots.thinkDetails.open) {
     state.autoCollapsed = true;
     state.expectedOpen = false;
@@ -2925,7 +3465,7 @@ function finalizeActiveMessage() {
     slots.toolCalls.innerHTML = toolCallsHtml(m, state.idx, false, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  slots.err.innerHTML = errHtml(m, state.idx);
+  slots.err.innerHTML = errHtml(m, state.idx, path);
   slots.cursor.textContent = "";
   const hasBody = Boolean(m.content || m.reasoning || hasTools);
   slots.meta.innerHTML = (!m.error || hasBody) ? metaHtml(m.meta) : "";
@@ -3002,29 +3542,21 @@ function save() {
   const { data, bytes } = serializeTree(tree);
   storageState.bytes = bytes;
   renderStorageBar();
-  persistQueue = persistQueue.then(async () => {
-    try {
-      const db = await idbOpen();
-      try {
-        await idbPut(db, IDB_KEY, data);
-      } catch (putErr) {
-        const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
-        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
-        if (!compact) throw putErr;
-        await idbPut(db, IDB_KEY, compact.data);
-        storageState.bytes = compact.bytes;
-        showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
-      }
+  return enqueuePersistTreeData(data, bytes).then((res) => {
+    if (res.ok) {
       clearLegacyChatStorage();
-      storageState.mode = "idb";
-      storageState.reason = "";
-      storageState.warningDismissed = false;
-      renderStorageBar();
-    } catch (e) {
-      enterStorageFallback(e);
+      if (res.seq === persistSeq) {
+        storageState.bytes = res.bytes;
+        storageState.mode = "idb";
+        storageState.reason = "";
+        storageState.warningDismissed = false;
+        renderStorageBar();
+      }
+    } else if (res.seq === persistSeq) {
+      enterStorageFallback(res.error);
     }
+    return res;
   });
-  return persistQueue;
 }
 
 function findInlineEditor(id) {
@@ -3055,6 +3587,7 @@ async function commitInlineEdit(nodeId, sendAfter) {
   const hasAtts = node.role === "user" && Array.isArray(node.attachments) && node.attachments.length > 0;
   const hasTools = node.role === "assistant" && Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
   if (!text.trim() && !hasImgs && !hasAtts && !hasTools) return;
+  if (sendAfter && node.role === "user" && (!ensureValidTools() || !validateBeforeSend())) return;
   const fields = { role: node.role, content: text };
   if (hasImgs) fields.images = node.images.slice();
   if (hasAtts) fields.attachments = node.attachments.slice();
@@ -3067,7 +3600,11 @@ async function commitInlineEdit(nodeId, sendAfter) {
   renderTray();
   updateCurl();
   if (sendAfter && node.role === "user") {
-    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false },
+      () => generate(),
+      () => scheduleBudget(true)
+    );
     restoreFocus(["#send", "#input"]);
   } else {
     scheduleBudget(true);
@@ -3260,15 +3797,23 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "retry") {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
-    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate(); return;
+    const parentId = node.parentId;
+    deleteSubtree(id);
+    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
+    generate({ targetNode });
+    return;
   }
   if (act === "trim-retry") {
-    if (i < 2) return;
+    if (findNextUserTurnIndex(path, i) < 1) return;
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
+    const parentId = node.parentId;
     deleteSubtree(id);
+    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     trimOldestTurn(true);
-    save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate();
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
+    generate({ targetNode });
     return;
   }
   if (act === "dismiss") {
@@ -3288,7 +3833,7 @@ $("#log").addEventListener("click", async (e) => {
     return;
   }
   if (act === "tool-save" || act === "tool-submit") {
-    if (act === "tool-submit" && submitChecking) return;
+    if (act === "tool-submit" && (submitChecking || !ensureValidTools() || !validateBeforeSend())) return;
     const callId = b.dataset.callId;
     const key = toolDraftKey(id, callId);
     const card = b.closest && b.closest(".tc-card");
@@ -3299,7 +3844,11 @@ $("#log").addEventListener("click", async (e) => {
     delete toolDrafts[key];
     save(); render(); updateCurl();
     if (act === "tool-submit") {
-      await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+      await withPreSendGuards(
+        { includeDraft: false, includeStaged: false },
+        () => generate(),
+        () => scheduleBudget(true)
+      );
       restoreFocus(["#send", "#input"]);
     } else {
       scheduleBudget(true);
@@ -3314,7 +3863,7 @@ $("#log").addEventListener("click", async (e) => {
     return;
   }
   if (act === "tool-continue-all") {
-    if (submitChecking) return;
+    if (submitChecking || !ensureValidTools() || !validateBeforeSend()) return;
     if (!Array.isArray(node.tool_calls)) return;
     const nodeIdx = path.findIndex((n) => n.id === id);
     const resolved = getResolvedCallIds(nodeIdx, path);
@@ -3328,7 +3877,11 @@ $("#log").addEventListener("click", async (e) => {
       delete toolDrafts[key];
     }
     save(); render(); updateCurl();
-    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false },
+      () => generate(),
+      () => scheduleBudget(true)
+    );
     return;
   }
   if (act === "tool-continue") {
@@ -3403,6 +3956,18 @@ document.addEventListener("paste", (e) => {
 let dragDepth = 0;
 const chatEl = $("#chat");
 const hasDraggedFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+function handleDroppedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const images = [];
+  const nonImages = [];
+  for (const file of files) {
+    if (isImageFile(file)) images.push(file);
+    else nonImages.push(file);
+  }
+  if (nonImages.length) addTextFiles(nonImages, { fromDrop: true });
+  if (images.length) addImageFiles(images);
+}
 if (chatEl) {
   chatEl.addEventListener("dragenter", (e) => {
     if (!hasDraggedFiles(e) || busy) return;
@@ -3413,6 +3978,7 @@ if (chatEl) {
   chatEl.addEventListener("dragover", (e) => {
     if (!hasDraggedFiles(e) || busy) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
   });
   chatEl.addEventListener("dragleave", (e) => {
     if (!hasDraggedFiles(e)) return;
@@ -3420,16 +3986,15 @@ if (chatEl) {
     if (dragDepth === 0) chatEl.classList.remove("dragover");
   });
   chatEl.addEventListener("drop", (e) => {
-    if (e.defaultPrevented) {
-      dragDepth = 0;
-      chatEl.classList.remove("dragover");
-      return;
-    }
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
     dragDepth = 0;
+    textDragDepth = 0;
     chatEl.classList.remove("dragover");
-    if (!busy && e.dataTransfer && e.dataTransfer.files) addImageFiles(e.dataTransfer.files);
+    const composerEl = $("#composer");
+    if (composerEl) composerEl.classList.remove("dragover");
+    renderAttachments();
+    if (!busy && e.dataTransfer && e.dataTransfer.files) handleDroppedFiles(e.dataTransfer.files);
   });
 }
 
@@ -3540,53 +4105,6 @@ if ($("#text-file-input")) {
   });
 }
 
-const composerEl = $("#composer");
-if (composerEl) {
-  const hasDraggedNonImageFiles = (e) => {
-    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return false;
-    if (!isVisionLoaded()) return true;
-    const items = e.dataTransfer.items;
-    if (items && items.length) {
-      let hasNonImage = false;
-      for (const it of Array.from(items)) {
-        if (it.kind === "file" && (!it.type || !String(it.type).toLowerCase().startsWith("image/"))) {
-          hasNonImage = true;
-          break;
-        }
-      }
-      return hasNonImage;
-    }
-    return true;
-  };
-  composerEl.addEventListener("dragenter", (e) => {
-    if (!hasDraggedNonImageFiles(e) || busy) return;
-    e.preventDefault();
-    textDragDepth++;
-    composerEl.classList.add("dragover");
-    renderAttachments();
-  });
-  composerEl.addEventListener("dragover", (e) => {
-    if (!hasDraggedNonImageFiles(e) || busy) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  });
-  composerEl.addEventListener("dragleave", () => {
-    if (textDragDepth > 0) textDragDepth--;
-    if (textDragDepth === 0) { composerEl.classList.remove("dragover"); renderAttachments(); }
-  });
-  composerEl.addEventListener("drop", (e) => {
-    textDragDepth = 0;
-    composerEl.classList.remove("dragover");
-    renderAttachments();
-    if (busy || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
-    const files = Array.from(e.dataTransfer.files);
-    const nonImages = files.filter((f) => !isImageFile(f));
-    if (nonImages.length === 0 && isVisionLoaded()) return;
-    e.preventDefault();
-    addTextFiles(isVisionLoaded() ? nonImages : files, { fromDrop: true });
-  });
-}
-
 function estimatePayloadTokens(messages) {
   let n = 0;
   for (const m of messages) {
@@ -3611,14 +4129,27 @@ function estimatePayloadTokens(messages) {
   return n;
 }
 
+function hashString(s) {
+  const str = String(s || "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 function computeDraftKey(includeDraft = true) {
   const path = getActivePath();
+  const base = `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
   if (!includeDraft) {
-    return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|no-draft`;
+    return `${base}|no-draft`;
   }
   const inputVal = $("#input") ? $("#input").value : "";
   const attSig = attachments.map((a) => `${a.id}:${a.size}:${a.name}`).join(",");
-  return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|${inputVal.length}:${inputVal.slice(0, 32)}:${inputVal.slice(-32)}|${attSig}`;
+  return `${base}|${hashString(inputVal)}|${attSig}`;
 }
 
 function isOverflow() {
@@ -3714,33 +4245,57 @@ function renderBudget() {
   }
 }
 
+function isBudgetFresh(draftKey) {
+  if (activeBudgetPromise && activeBudgetKey === draftKey && activeBudgetTokenize === tokenizeSupported) {
+    return true;
+  }
+  return Boolean(
+    !budgetDirty &&
+    !budgetState.pending &&
+    budgetTimer === null &&
+    lastBudgetDraftKey === draftKey &&
+    lastBudgetTokenize === tokenizeSupported &&
+    budgetState.exact === tokenizeSupported
+  );
+}
+
 function runBudget({ includeDraft = true } = {}) {
   const draftKey = computeDraftKey(includeDraft);
   const messages = buildMessagesPayload(null, { includeDraft });
   if (!messages.length) {
+    if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: 0, exact: tokenizeSupported, pending: false };
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
+    lastBudgetTokenize = tokenizeSupported;
     activeBudgetPromise = null;
     activeBudgetKey = "";
+    activeBudgetTokenize = null;
     renderBudget();
     return Promise.resolve();
   }
   const fallbackCount = estimatePayloadTokens(messages);
   if (!tokenizeSupported) {
+    if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: fallbackCount, exact: false, pending: false };
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
+    lastBudgetTokenize = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
+    activeBudgetTokenize = null;
     renderBudget();
     return Promise.resolve();
+  }
+  if (activeBudgetPromise && activeBudgetKey === draftKey && activeBudgetTokenize === tokenizeSupported) {
+    return activeBudgetPromise;
   }
   if (budgetCtrl) budgetCtrl.abort();
   const c = new AbortController();
   budgetCtrl = c;
   budgetState.pending = true;
   activeBudgetKey = draftKey;
+  activeBudgetTokenize = true;
   const p = (async () => {
     try {
       const payload = {
@@ -3762,6 +4317,7 @@ function runBudget({ includeDraft = true } = {}) {
         budgetState = { count: fallbackCount, exact: false, pending: false };
         budgetDirty = false;
         lastBudgetDraftKey = draftKey;
+        lastBudgetTokenize = false;
         renderBudget();
         return;
       }
@@ -3775,12 +4331,14 @@ function runBudget({ includeDraft = true } = {}) {
       budgetState = { count: exactCount, exact: exactFlag, pending: false };
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
+      lastBudgetTokenize = true;
       renderBudget();
     } catch (e) {
       if (e && e.name === "AbortError") return;
       budgetState = { count: fallbackCount, exact: false, pending: false };
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
+      lastBudgetTokenize = tokenizeSupported;
       renderBudget();
     } finally {
       if (budgetCtrl === c) {
@@ -3788,6 +4346,7 @@ function runBudget({ includeDraft = true } = {}) {
         if (activeBudgetPromise === p) {
           activeBudgetPromise = null;
           activeBudgetKey = "";
+          activeBudgetTokenize = null;
         }
       }
     }
@@ -3797,8 +4356,16 @@ function runBudget({ includeDraft = true } = {}) {
 }
 
 function scheduleBudget(immediate = false) {
+  const draftKey = computeDraftKey();
+  if (isBudgetFresh(draftKey)) return;
   if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
-  if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
+  if (budgetCtrl) {
+    budgetCtrl.abort();
+    budgetCtrl = null;
+    activeBudgetPromise = null;
+    activeBudgetKey = "";
+    activeBudgetTokenize = null;
+  }
   budgetDirty = true;
   if (immediate) runBudget();
   else budgetTimer = setTimeout(() => { budgetTimer = null; runBudget(); }, 250);
@@ -3807,19 +4374,21 @@ function scheduleBudget(immediate = false) {
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
-  if (b) resetNewchatConfirm();
+  if (b) { resetNewchatConfirm(); clearImportConfirm(); }
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : (isOverflow() ? "PROMPT EXCEEDS CONTEXT LIMIT" : "READY");
   $("#newchat").disabled = b;
+  const importBtn = $("#sidebar-import-json");
+  if (importBtn) importBtn.disabled = b;
   document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
   document.querySelectorAll("#log .msg .err .err-acts button").forEach((btn) => {
-    btn.disabled = b || (btn.dataset.act === "trim-retry" && Number(btn.dataset.i) < 2);
+    btn.disabled = b || (btn.dataset.act === "trim-retry" && btn.dataset.canTrim !== "true");
   });
   const warnTrim = $("#warn-trim");
-  if (warnTrim) warnTrim.disabled = b || tree.rootIds.length === 0;
+  if (warnTrim) warnTrim.disabled = b || !getActivePath().length;
   syncComposerState();
   if (!b) renderBudget();
 }
@@ -3946,6 +4515,17 @@ function buildBody(opts = {}) {
   if (prefs.ignore_eos) body.ignore_eos = true;
   return body;
 }
+function parseApiError(errVal, fallbackMsg) {
+  let message = "";
+  let code = "";
+  if (typeof errVal === "string") {
+    if (errVal.trim()) message = errVal;
+  } else if (errVal && typeof errVal === "object") {
+    if (typeof errVal.message === "string" && errVal.message.trim()) message = errVal.message;
+    if (typeof errVal.code === "string" && errVal.code.trim()) code = errVal.code.trim();
+  }
+  return { message: message || fallbackMsg, code };
+}
 async function generate({ targetNode = null, continueNode = null } = {}) {
   if (!ensureValidTools() || !validateBeforeSend()) return;
   if (shortViewport.matches) {
@@ -3963,6 +4543,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     prevFinish = a.meta && a.meta.finish ? a.meta.finish : null;
     if (a.meta) delete a.meta.finish;
     delete a.error;
+    delete a.errorOverflow;
     if (typeof a.reasoning !== "string") a.reasoning = "";
     if (typeof a.content !== "string") a.content = "";
   } else if (targetNode) {
@@ -4004,12 +4585,20 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     if (!r.ok) {
       const raw = await r.text();
       let msg = raw.slice(0, 300);
+      let code = "";
       try {
         const j = JSON.parse(raw);
-        if (j && j.error && typeof j.error.message === "string" && j.error.message.trim()) msg = j.error.message;
-        else if (j && typeof j.message === "string" && j.message.trim()) msg = j.message;
+        if (j && j.error) {
+          const parsed = parseApiError(j.error, msg);
+          msg = parsed.message;
+          code = parsed.code;
+        } else if (j && typeof j.message === "string" && j.message.trim()) {
+          msg = j.message;
+        }
       } catch {}
-      throw new Error(msg || `HTTP ${r.status}`);
+      const err = new Error(msg || `HTTP ${r.status}`);
+      if (code) err.code = code;
+      throw err;
     }
     if (authRequired) {
       authRequired = false;
@@ -4027,6 +4616,12 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
           if (!line.startsWith("data:")) continue;
           const d = line.slice(5).trim(); if (d === "[DONE]") continue;
           let j; try { j = JSON.parse(d); } catch { continue; }
+          if (j && j.error) {
+            const parsed = parseApiError(j.error, "Generation failed (backend returned error)");
+            const err = new Error(parsed.message);
+            if (parsed.code) err.code = parsed.code;
+            throw err;
+          }
           const ch = j.choices && j.choices[0];
           if (ch && ch.delta) {
             const hasToolDelta = Array.isArray(ch.delta.tool_calls) && ch.delta.tool_calls.length > 0;
@@ -4059,14 +4654,18 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
               }
             }
           }
-          if (ch && ch.finish_reason) {
-            a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+          if (ch && typeof ch.finish_reason === "string" && ch.finish_reason) {
+            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: ch.finish_reason }));
+            if (nextMeta) a.meta = nextMeta;
             if (ch.finish_reason === "error" && !a.error) {
               a.error = "Generation failed (backend returned error)";
               a.errorOverflow = false;
             }
           }
-          if (j.timings) a.meta = Object.assign(a.meta || {}, { t: j.timings });
+          if (j.timings && typeof j.timings === "object" && !Array.isArray(j.timings)) {
+            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { t: j.timings }));
+            if (nextMeta) a.meta = nextMeta;
+          }
           renderSoon();
         }
       }
@@ -4074,14 +4673,19 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   } catch (e) {
     if (e.name !== "AbortError") {
       a.error = String(e.message || e);
-      a.errorOverflow = isContextOverflowError(a.error);
-      if (continueNode && prevFinish && !(a.meta && a.meta.finish)) a.meta = Object.assign(a.meta || {}, { finish: prevFinish });
+      a.errorOverflow = isContextOverflowError(a.error, e && e.code);
+      if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
+        if (nextMeta) a.meta = nextMeta;
+      }
     } else {
-      a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+      a.meta = sanitizeMeta(Object.assign({}, a.meta, { finish: "stopped" })) || { finish: "stopped" };
     }
   } finally {
     clearInterval(poll); delete a.progress; delete a.progressPct;
-    a.meta = Object.assign(a.meta || {}, { ttft: first });
+    const finalMeta = sanitizeMeta(Object.assign({}, a.meta, { ttft: first }));
+    if (finalMeta) a.meta = finalMeta;
+    else delete a.meta;
     if (!a.reasoning) delete a.reasoning;
     if (Array.isArray(a.tool_calls)) {
       a.tool_calls = a.tool_calls.filter(Boolean).map((tc, idx) => ({
@@ -4109,13 +4713,16 @@ function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
   }
   if (contextMax > 0) {
     const key = computeDraftKey(includeDraft);
-    if (budgetDirty || budgetState.pending || budgetTimer !== null || key !== lastBudgetDraftKey) {
+    if (!isBudgetFresh(key)) {
       submitChecking = true;
       return (async () => {
         try {
           if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
-          if (activeBudgetPromise && activeBudgetKey === key) await activeBudgetPromise;
-          else await runBudget({ includeDraft });
+          if (activeBudgetPromise && activeBudgetKey === key && activeBudgetTokenize === tokenizeSupported) {
+            await activeBudgetPromise;
+          } else {
+            await runBudget({ includeDraft });
+          }
         } finally {
           submitChecking = false;
         }
@@ -4134,10 +4741,16 @@ function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
   }
   return true;
 }
-function withPreSendGuards(opts, fn) {
+function withPreSendGuards(opts, fn, onBlocked) {
   const res = runPreSendGuards(opts);
   if (res === true) return fn();
-  if (res && typeof res.then === "function") return res.then((ok) => { if (ok) return fn(); });
+  if (res && typeof res.then === "function") {
+    return res.then((ok) => {
+      if (ok) return fn();
+      if (onBlocked) onBlocked();
+    });
+  }
+  if (onBlocked) onBlocked();
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -4202,6 +4815,7 @@ document.addEventListener("keydown", (e) => {
     if (busy) ctrl && ctrl.abort();
     else {
       resetNewchatConfirm();
+      clearImportConfirm();
       if (editingId) {
         const prevEditId = editingId;
         editingId = null;
@@ -4229,6 +4843,8 @@ newchat.addEventListener("click", () => {
     return;
   }
   resetNewchatConfirm();
+  clearImportNotice();
+  clearImportConfirm();
   for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
   tree = emptyTree(); editingId = null; staged = []; attachments = []; $("#input").value = "";
   setAttachError(""); clearTextNotice(); save(); render(); renderTray(); renderAttachments(); autosize(); updateCurl(); scheduleBudget(true); input.focus();

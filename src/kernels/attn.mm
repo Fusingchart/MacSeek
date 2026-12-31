@@ -46,6 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;
@@ -346,12 +347,15 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
   if (s.opt.dec_fast_index && nvirt > 0) {
     static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+    static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
     static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
     static void* p_comp = Device::get().pipeline("attn_topk_compact");
     static void* p_fin = Device::get().pipeline("attn_topk_final");
-    const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+    const bool use_list_opt = lm && s.opt.dec_list_opt;
+    const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+    const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
     IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-    e.set_pipeline(lm ? p_dec2_l : p_dec2);
+    e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
     e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
     e.set_buffer(4, s.dec_scores);
     if (lm) e.set_buffer(5, s.cand_list); else e.set_buffer(5, s.dec_bscores);
@@ -416,6 +420,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int r = ratio_of(L), sl = src_slot(kv_source_of(L));
   const bool lm = uses_cand(L), cs = is_cand_source(L);
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+  static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
   static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
@@ -537,12 +542,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.barrier();
       return;
     } else {
+      const bool use_list_opt = lm && s.opt.dec_list_opt;
       for (int t = 0; t < n; t++) {
         const int pos = start + t;
         const int len = (pos + 1) / r;
         const int nblocks = (len + kCandBS - 1) / kCandBS;
         const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
-        const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+        const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+        const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
         const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
         const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
         const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
@@ -550,7 +557,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
         const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
         const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
         IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-        e.set_pipeline(lm ? p_dec2_l : p_dec2);
+        e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
         e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
         e.set_buffer(4, sc_t);
         if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);

@@ -57,9 +57,9 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
 void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                    bool accumulate = false);
 void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count);  // count % 4 == 0
-// X16: half[n x x_stride] (x_stride = cols if 0), Y: F32 [n x rows]
+// X16: half[n x x_stride] (x_stride = cols if 0), Y: F32 or F16 [n x y_stride] (y_stride = rows if 0)
 void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
-                     bool accumulate = false, int x_stride = 0);
+                     bool accumulate = false, int x_stride = 0, int y_stride = 0, bool y_f16 = false);
 
 // Descriptor for one matmul inside encode_matmul_h_batch (all items share token count `n`).
 struct MatmulHItem {
@@ -69,6 +69,8 @@ struct MatmulHItem {
   Buffer X16, Y;
   bool accumulate = false;
   int x_stride = 0;
+  int y_stride = 0;
+  bool y_f16 = false;
 };
 // Batched encode_matmul_h for independent matmuls sharing `n`: non-predeq items dispatch directly without barriers;
 // predeq items share disjoint 256-byte aligned slices of deq_scratch behind a single barrier pair (split into
@@ -163,6 +165,7 @@ struct MoePrefillArgs {
   // pre-dequantization + dense GEMMs (MACSEEK_MOEP_SHDENSE, default), 0 = through the grouped kernels
   int path = -1;
   int shared_dense = -1;
+  bool overwrite = false;             // true: q_moe_reduce writes *y = s (and 0 for empty tokens) instead of *y += s
 };
 size_t moe_prefill_scratch_bytes(int total_entries, int n_tokens, int n_exp = 384);
 // Pure path-selection policy for MoE prefill (shared with CPU unit tests):
