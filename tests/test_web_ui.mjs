@@ -108,6 +108,10 @@ class MockElement extends MockNode {
     this._open = false;
     this._rawInnerHTML = null;
     this.innerHTMLWrites = 0;
+    this.isConnected = true;
+    this._ownerDocument = null;
+    this.showModalCalls = 0;
+    this.closeCalls = 0;
     this.classList = {
       add: (...classes) => {
         const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -190,7 +194,26 @@ class MockElement extends MockNode {
     const s = String(v);
     if (s) this.appendChild(new MockText(s));
   }
-  focus() {}
+  focus() {
+    if (this._ownerDocument) this._ownerDocument.activeElement = this;
+  }
+  showModal() {
+    this.showModalCalls++;
+    this._open = true;
+    this.attributes.set("open", "");
+  }
+  close() {
+    this.closeCalls++;
+    this._open = false;
+    this.attributes.delete("open");
+    this.dispatchEvent({ type: "close" });
+  }
+  contains(node) {
+    for (let cur = node; cur; cur = cur.parentNode) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
   click() {
     this.dispatchEvent({ type: "click", preventDefault() {} });
   }
@@ -341,8 +364,9 @@ function createHarness(initialMsgs = [], opts = {}) {
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id === "zoom-modal" ? "dialog" : id === "zoom-close" || id.startsWith("tab-btn-") ? "button" : "div");
   }
+  for (const el of byId.values()) el._ownerDocument = null;
   const tabSettingsBtn = byId.get("tab-btn-settings");
   tabSettingsBtn.setAttribute("role", "tab");
   tabSettingsBtn.dataset.tab = "settings";
@@ -376,6 +400,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const document = {
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
+    activeElement: null,
     execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
@@ -403,6 +428,10 @@ function createHarness(initialMsgs = [], opts = {}) {
       for (const fn of docListeners.get(ev.type) || []) fn(ev);
     },
   };
+
+  document.activeElement = document.body;
+  for (const el of byId.values()) el._ownerDocument = document;
+  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
 
   let fetchImpl = async () => ({
     ok: true,
@@ -457,7 +486,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1792,6 +1821,196 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
 
+test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Old 420px breakpoint that hid #model and truncated span:first-child must be removed.
+  assert.ok(!/@media\s*\(max-width:\s*420px\)/.test(css), "Legacy @media (max-width: 420px) breakpoint should be replaced by 560px");
+
+  // Extract @media (max-width: 560px) block.
+  const m560 = css.match(/@media\s*\(max-width:\s*560px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(m560, "Expected @media (max-width: 560px) media query");
+  const block = m560[1];
+
+  assert.match(block, /header\s+\.brand\s*\{[^}]*order:\s*1\b/, "header .brand should have order: 1");
+  assert.match(block, /header\s+\.acts\s*\{[^}]*order:\s*2\b/, "header .acts should have order: 2");
+  assert.match(
+    block,
+    /header\s+\.status\s*\{[^}]*order:\s*3\b[^}]*flex:\s*1\s+0\s+100%[^}]*flex-wrap:\s*wrap[^}]*border-top:\s*var\(--hair\)/,
+    "header .status should span row two with order: 3, flex: 1 0 100%, flex-wrap: wrap, and border-top: var(--hair)"
+  );
+  assert.match(block, /header\s+\.status\s*>\s*span:first-child\s*\{[^}]*flex:\s*0\s+0\s+auto\b/, "header .status > span:first-child should keep flex: 0 0 auto");
+  assert.match(
+    block,
+    /header\s+\.status\s*>\s*#model\s*\{[^}]*flex:\s*1\s+1\s+120px[^}]*min-width:\s*0[^}]*border-right:\s*none\b/,
+    "header .status > #model should have flex: 1 1 120px, min-width: 0, and border-right: none"
+  );
+  assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
+
+  // Preserve 860px single-row tablet rules and 44px touch targets.
+  assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+});
+
+test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+
+  // Overflow budget bar and nested track/fill must match specificity (1,1,1) and contrast with Highlight/HighlightText.
+  assert.match(fcBlock, /#budget-bar\.overflow\s*,[\s\S]*?background:\s*Highlight;[\s\S]*?color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-track\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-fill\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*HighlightText;/,
+  );
+
+  // Invalid error banners and buttons on inverted surfaces must use Highlight/HighlightText.
+  assert.match(fcBlock, /\.tools-bar\.invalid\s*,[\s\S]*?\.schema-status\.invalid\s*\{[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+
+  // Missing focus and focus-visible selectors must be present in forced-colors mode.
+  assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
+
+test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = style.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `Expected CSS rule for ${selector}`);
+    return m[2];
+  };
+
+  // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
+  const tabsBtn = rule(".tabs button");
+  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
+  assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
+
+  // Requirement 2: .tkv and .tkv-bar .row wrap without white-space: nowrap
+  assert.match(rule(".tkv"), /flex-wrap:\s*wrap/);
+  assert.doesNotMatch(rule(".tkv .k"), /white-space:\s*nowrap/);
+  assert.doesNotMatch(rule(".tkv .v"), /white-space:\s*nowrap/);
+  assert.match(rule(".tkv-bar .row"), /flex-wrap:\s*wrap/);
+
+  // Requirement 3: .field and .toggle-row use rem-based tracks bounded by percentage cap
+  assert.match(rule(".field"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*5\.5rem\s*,\s*\d+%\s*\)/);
+  assert.match(rule(".toggle-row"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*6rem\s*,\s*\d+%\s*\)/);
+
+  // Requirement 4: .tools-bar and .schema-bar wrap and .tstatus does not ellipsis-clip
+  assert.match(rule(".tools-bar"), /flex-wrap:\s*wrap/);
+  const tstatus = rule(".tools-bar .tstatus");
+  assert.doesNotMatch(tstatus, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(tstatus, /white-space:\s*nowrap/);
+  assert.match(rule(".schema-bar"), /flex-wrap:\s*wrap/);
+
+  // Requirement 5: .kv wraps so left-column labels do not collapse
+  assert.match(rule(".kv"), /flex-wrap:\s*wrap/);
+
+  // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
+  assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+});
+
+test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<dialog id="zoom-modal" aria-label="Image preview">'), "#zoom-modal must be a native <dialog>");
+  assert.ok(html.includes(".tile-thumb:focus-visible"), "Staged thumbnail buttons must style :focus-visible");
+  assert.ok(html.includes("#zoom-modal::backdrop"), "Native dialog must style ::backdrop");
+
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  const img = { id: 1, name: "diagram.png", bytes: 2048, width: 320, height: 240, dataUrl: "data:image/png;base64,AAAA" };
+  h.api.setStaged([img]);
+  h.api.renderTray();
+
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(trayHtml.includes('<button class="tile-thumb" type="button" data-zoom-staged="0" aria-label="Preview diagram.png">'));
+  assert.ok(trayHtml.includes('</button><button class="tile-rm" type="button" data-rm-staged="0" aria-label="Remove diagram.png">X</button>'));
+
+  const zModal = h.byId.get("zoom-modal");
+  const zClose = h.byId.get("zoom-close");
+  const zImg = h.byId.get("zoom-img");
+  const trigger = new MockElement("button");
+  trigger._ownerDocument = h.document;
+  trigger.isConnected = true;
+
+  // Opening via openZoom calls showModal() and focuses #zoom-close.
+  h.api.openZoom(img, trigger);
+  assert.equal(zModal.open, true);
+  assert.equal(zModal.showModalCalls, 1);
+  assert.equal(h.document.activeElement, zClose);
+  assert.equal(zImg.src, img.dataUrl);
+
+  // Global Escape listener must not clear inline editing while #zoom-modal is open.
+  const firstId = h.api.getMsgs()[0].id;
+  const editBtn = new MockElement("button");
+  editBtn.dataset.act = "edit";
+  editBtn.dataset.id = firstId;
+  editBtn.closest = () => editBtn;
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.ok(h.api.findInlineEditor(firstId), "Inline editor should be active before Escape");
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.ok(h.api.findInlineEditor(firstId), "Global Escape must not clear edit state while #zoom-modal is open");
+
+  // Closing restores focus to connected trigger and clears #zoom-img src attribute.
+  h.api.closeZoom();
+  assert.equal(zModal.open, false);
+  assert.equal(zModal.closeCalls, 1);
+  assert.equal(zImg.getAttribute("src"), null);
+  assert.equal(h.document.activeElement, trigger);
+
+  // If trigger is detached before close, focus falls back to #input.
+  h.api.openZoom(img, trigger);
+  trigger.isConnected = false;
+  h.api.closeZoom();
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("composer uses rem container query to stack actions and wraps #text-attachments-bar", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  // form#composer must declare inline-size container containment
+  assert.match(styleBlock, /form#composer\s*\{[^}]*container-type:\s*inline-size/i);
+
+  // @container query must use rem threshold and stack .composer-row with 44px touch targets
+  const containerIdx = styleBlock.search(/@container\s+composer\s*\(\s*max-width:\s*38rem\s*\)/);
+  assert.ok(containerIdx >= 0, "Expected @container composer (max-width: 38rem) rule");
+  const maxHeightIdx = styleBlock.indexOf("@media (max-height: 450px)");
+  const maxWidth860Idx = styleBlock.indexOf("@media (max-width: 860px)");
+  assert.ok(containerIdx > maxWidth860Idx, "@container rule must appear after @media (max-width: 860px)");
+  assert.ok(containerIdx < maxHeightIdx, "@container rule must appear before @media (max-height: 450px)");
+
+  const containerBlock = styleBlock.slice(containerIdx, maxHeightIdx);
+  assert.match(containerBlock, /\.composer-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(containerBlock, /#input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  assert.match(containerBlock, /min-width:\s*0/);
+  assert.match(containerBlock, /min-height:\s*44px/);
+  assert.match(containerBlock, /white-space:\s*normal/);
+
+  // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
+  assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
 test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
   const html = fs.readFileSync(HTML_PATH, "utf8");
 
@@ -1936,4 +2155,3 @@ test("ARIA roles, error associations, progressbar values, and accessible labels 
   assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
   assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
 });
-

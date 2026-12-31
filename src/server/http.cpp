@@ -21,6 +21,7 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <system_error>
 
@@ -409,15 +410,52 @@ static bool origin_allowed(const std::string& origin, const std::vector<std::str
   return false;
 }
 
+static std::string sanitize_cors_request_headers(std::string_view raw) {
+  constexpr size_t kMaxInputBytes = 4096;
+  constexpr size_t kMaxTokenBytes = 128;
+  constexpr size_t kMaxTokenCount = 32;
+  constexpr size_t kMaxOutputBytes = 1024;
+  if (raw.empty() || raw.size() > kMaxInputBytes || has_cr_lf_nul(raw)) return {};
+
+  std::unordered_set<std::string> seen;
+  std::string out;
+  size_t count = 0;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t comma = raw.find(',', pos);
+    std::string_view item =
+        comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos);
+    std::string_view tok = trim_ows(item);
+    if (!tok.empty() && tok.size() <= kMaxTokenBytes && is_token(tok) &&
+        tok.find('*') == std::string_view::npos) {
+      std::string key = lower(std::string(tok));
+      if (seen.insert(std::move(key)).second) {
+        size_t add_len = (out.empty() ? 0 : 2) + tok.size();
+        if (count >= kMaxTokenCount || out.size() + add_len > kMaxOutputBytes) break;
+        if (!out.empty()) out += ", ";
+        out.append(tok.data(), tok.size());
+        count++;
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 static std::string cors_headers(const std::string& origin, const std::vector<std::string>& allowlist,
-                                bool is_preflight) {
+                                bool is_preflight, std::string_view req_headers = {}) {
   std::string h;
   if (origin_allowed(origin, allowlist)) {
     h += "Access-Control-Allow-Origin: " + origin + "\r\n";
-    h += "Vary: Origin\r\n";
     if (is_preflight) {
+      h += "Vary: Origin, Access-Control-Request-Headers\r\n";
       h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-      h += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+      std::string allow_headers = sanitize_cors_request_headers(req_headers);
+      if (allow_headers.empty()) allow_headers = "Authorization, Content-Type";
+      h += "Access-Control-Allow-Headers: " + allow_headers + "\r\n";
+    } else {
+      h += "Vary: Origin\r\n";
     }
   } else if (!allowlist.empty()) {
     h += "Vary: Origin\r\n";
@@ -484,8 +522,8 @@ static int effective_sse_timeout_ms(const ServerConfig& cfg) {
   return -1;
 }
 
-// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding.
-// Producers enqueue formatted chunked frames in O(1) without blocking on ::send(); a per-request writer thread
+// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding (or unchunked HTTP/1.0).
+// Producers enqueue formatted frames in O(1) without blocking on ::send(); a per-request writer thread
 // drains frames via send_all() with the configured SSE write deadline. Queue overflow or socket write error/timeout
 // sets `failed_` immediately so the generation loop can cancel and release `gen_mu_`. ~SseWriter() always joins
 // the writer thread before `fd` closes.
@@ -515,10 +553,14 @@ class SseWriter {
 
   bool ok() const { return !failed_.load(std::memory_order_acquire); }
 
-  bool begin(bool keep_alive, const std::string& cors_hdrs = "") {
+  bool begin(bool keep_alive, const std::string& cors_hdrs = "", bool chunked = true) {
+    chunked_ = chunked;
+    if (!chunked_) keep_alive = false;
     std::string h =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
-        cors_hdrs + "Transfer-Encoding: chunked\r\n";
+        std::string(chunked_ ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.0 200 OK\r\n") +
+        "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
+        cors_hdrs;
+    if (chunked_) h += "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
     if (!send_str(fd_, h, timeout_ms_)) {
       failed_.store(true, std::memory_order_release);
@@ -530,7 +572,7 @@ class SseWriter {
 
   bool chunk(const std::string& data) {
     if (!ok()) return false;
-    return enqueue(chunked(data));
+    return enqueue(chunked_ ? chunked(data) : data);
   }
 
   static std::string chunked(const std::string& data) {
@@ -548,7 +590,7 @@ class SseWriter {
 
   bool end() {
     if (ok()) {
-      if (chunk("data: [DONE]\n\n")) enqueue("0\r\n\r\n");
+      if (chunk("data: [DONE]\n\n") && chunked_) enqueue("0\r\n\r\n");
     }
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -628,7 +670,7 @@ class SseWriter {
         }
       }
       if (!keepalive) cv_.notify_all();
-      if (keepalive) payload = chunked(": keepalive\n\n");
+      if (keepalive) payload = chunked_ ? chunked(": keepalive\n\n") : ": keepalive\n\n";
       if (!send_all(fd_, payload.data(), payload.size(), timeout_ms_)) {
         failed_.store(true, std::memory_order_release);
         {
@@ -656,6 +698,7 @@ class SseWriter {
   size_t queued_bytes_ = 0;
   bool eof_ = false;
   bool abort_ = false;
+  bool chunked_ = true;
   std::atomic<bool> failed_{false};
   std::thread writer_thr_;
 };
@@ -664,9 +707,59 @@ class SseWriter {
 // Server
 // ---------------------------------------------------------------------------------------------------------------
 
-Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t), be_(b), cfg_(std::move(cfg)) {
+namespace {
+
+uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+std::string make_instance_nonce() {
+  static std::atomic<uint64_t> instance_counter{0};
+  const uint64_t seq = instance_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t t_sys =
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+  const uint64_t t_steady =
+      static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const uint64_t pid = static_cast<uint64_t>(::getpid());
+
+  uint64_t r0 = 0;
+  uint64_t r1 = 0;
+  try {
+    std::random_device rd;
+    r0 = static_cast<uint64_t>(rd());
+    r1 = static_cast<uint64_t>(rd());
+  } catch (...) {
+    // Fall back to clock, PID, and process-wide atomic counter entropy if random_device throws.
+  }
+
+  uint64_t h = splitmix64(t_sys);
+  h = splitmix64(h ^ t_steady);
+  h = splitmix64(h ^ pid);
+  h = splitmix64(h ^ seq);
+  h = splitmix64(h ^ ((r0 << 32) ^ r1));
+
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[h & 0xfU];
+    h >>= 4;
+  }
+  return out;
+}
+
+}  // namespace
+
+Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg)
+    : tok_(t), be_(b), cfg_(std::move(cfg)), id_nonce_(make_instance_nonce()) {
   if (cfg_.model_name.empty()) cfg_.model_name = be_.model_id();
   max_conns_ = std::max(1, cfg_.max_connections);
+}
+
+std::string Server::next_request_suffix() {
+  return id_nonce_ + "_" + std::to_string(++req_counter_);
 }
 Server::~Server() {
   stop();
@@ -939,18 +1032,98 @@ void Server::worker_loop() {
 }
 
 void Server::accept_loop() {
+  struct PendingReject {
+    int fd = -1;
+    size_t offset = 0;
+    SteadyClock::time_point deadline{};
+  };
+
+  const std::string reject_body = error_json("server busy: max connections reached", "server_error");
+  std::string reject_resp = "HTTP/1.1 503 " + std::string(status_text(503)) + "\r\n";
+  reject_resp += "Content-Type: application/json\r\n";
+  reject_resp += "Content-Length: " + std::to_string(reject_body.size()) + "\r\n";
+  reject_resp += "Connection: close\r\n";
+  reject_resp += "\r\n";
+  reject_resp += reject_body;
+
+  const int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
+  const int nb_send_flags = send_flags(true);
+
+  // Attempt one non-blocking ::send (retrying only EINTR). Returns true if more bytes remain
+  // and the socket should wait for POLLOUT; returns false if complete or a fatal error occurred.
+  auto advance_reject = [&](int fd, size_t& offset) -> bool {
+    while (offset < reject_resp.size()) {
+      ssize_t k = ::send(fd, reject_resp.data() + offset, reject_resp.size() - offset, nb_send_flags);
+      if (k > 0) {
+        offset += (size_t)k;
+        return offset < reject_resp.size();
+      }
+      if (k == 0) return false;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+      return false;
+    }
+    return false;
+  };
+
+  std::vector<PendingReject> pending_rejects;
+  struct PendingRejectGuard {
+    std::vector<PendingReject>& list;
+    ~PendingRejectGuard() {
+      for (const auto& pr : list) {
+        if (pr.fd >= 0) ::close(pr.fd);
+      }
+      list.clear();
+    }
+  } pending_guard{pending_rejects};
+
+  std::vector<struct pollfd> pfds;
   while (!stopping_.load(std::memory_order_relaxed)) {
-    struct pollfd pfds[2]{};
-    pfds[0].fd = listen_fd_;
-    pfds[0].events = POLLIN;
-    pfds[1].fd = wake_pipe_[0];
-    pfds[1].events = POLLIN;
-    int rc = ::poll(pfds, 2, -1);
+    pfds.clear();
+    pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+    pfds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
+    int poll_to = -1;
+    if (!pending_rejects.empty()) {
+      for (const auto& pr : pending_rejects) {
+        const int rem = remaining_ms(pr.deadline);
+        poll_to = (poll_to < 0) ? rem : std::min(poll_to, rem);
+        pfds.push_back(pollfd{pr.fd, POLLOUT, 0});
+      }
+    }
+    int rc = ::poll(pfds.data(), (nfds_t)pfds.size(), poll_to);
     if (rc < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
+
+    if (!pending_rejects.empty()) {
+      const auto now = SteadyClock::now();
+      size_t keep = 0;
+      for (size_t i = 0; i < pending_rejects.size(); i++) {
+        auto& pr = pending_rejects[i];
+        const short revents = pfds[2 + i].revents;
+        bool close_now = false;
+        if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          close_now = true;
+        } else {
+          const bool expired = now >= pr.deadline;
+          if ((revents & POLLOUT) || expired) {
+            if (!advance_reject(pr.fd, pr.offset) || expired) {
+              close_now = true;
+            }
+          }
+        }
+        if (close_now) {
+          ::close(pr.fd);
+        } else {
+          if (keep != i) pending_rejects[keep] = pr;
+          keep++;
+        }
+      }
+      pending_rejects.resize(keep);
+    }
+
     if (!(pfds[0].revents & POLLIN)) continue;
 
     while (!stopping_.load(std::memory_order_relaxed)) {
@@ -987,11 +1160,14 @@ void Server::accept_loop() {
         pool_cv_.notify_one();
       } else {
         if (!stopping_.load(std::memory_order_relaxed)) {
-          int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
-          send_response(fd, 503, error_json("server busy: max connections reached", "server_error"),
-                        false, "", reject_to);
+          size_t offset = 0;
+          if (advance_reject(fd, offset) && (int)pending_rejects.size() < max_conns_) {
+            pending_rejects.push_back(
+                PendingReject{fd, offset, SteadyClock::now() + std::chrono::milliseconds(reject_to)});
+            fd = -1;
+          }
         }
-        ::close(fd);
+        if (fd >= 0) ::close(fd);
       }
     }
   }
@@ -1035,13 +1211,13 @@ void Server::serve_conn(int fd) {
   }
 }
 
-bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
+bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
   const int wto = cfg_.write_timeout_ms;
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
-    std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true) +
-                    "Content-Length: 0\r\n" + (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") +
-                    "\r\n";
+    const std::string req_hdrs = rq.header("access-control-request-headers");
+    std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true, req_hdrs) +
+                    (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") + "\r\n";
     return send_str(fd, h, wto);
   }
   const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
@@ -1170,6 +1346,13 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
     if (!mct->try_as_int<int>(p.max_tokens, 1))
       return fail("max_completion_tokens must be an integer >= 1");
   }
+  if (const Value* n = body.find("n"); n && !n->is_null()) {
+    int n_val = 1;
+    if (!n->try_as_int<int>(n_val, 1))
+      return fail("n must be an integer >= 1");
+    if (n_val > 1)
+      return fail("only n=1 is supported");
+  }
 
   auto parse_double_range = [&](const char* key, double& dst, double lo, double hi, bool lo_inclusive) -> bool {
     const Value* v = body.find(key);
@@ -1183,7 +1366,7 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   };
 
   if (!parse_double_range("temperature", p.temperature, 0.0, 2.0, true)) return false;
-  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, false)) return false;
+  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, true)) return false;
 
   if (const Value* v = body.find("top_k"); v && !v->is_null()) {
     if (!v->try_as_int<int>(p.top_k, 0)) return fail("top_k must be a non-negative integer");
@@ -1198,7 +1381,8 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   if (rp && !rp->is_null()) {
     if (!rp->is_number()) return fail("repetition_penalty must be a positive finite number");
     const double d = rp->as_double();
-    if (!std::isfinite(d) || d <= 0.0) return fail("repetition_penalty must be > 0");
+    if (!std::isfinite(d) || d < 0.01 || d > 100.0)
+      return fail("repetition_penalty out of valid range");
     p.repetition_penalty = d;
   }
 
@@ -1380,15 +1564,28 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
     return send_response(fd, 400, error_json("request must include either 'messages' or 'content'"), keep_alive, cors_hdrs, wto);
 
   std::vector<int32_t> ids;
+  const size_t max_prompt = prompt_byte_limit();
   if (has_msgs) {
     chat::Options opt;
     std::string prompt;
     if (!chat::format_request(body, prompt, &err, &opt))
       return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+    if (prompt.size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     ids = tok_.encode(prompt, true, false);
   } else {
     if (!content->is_string())
       return send_response(fd, 400, error_json("'content' must be a string"), keep_alive, cors_hdrs, wto);
+    if (content->str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(content->str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     const bool parse_special = body["parse_special"].as_bool(true);
     const bool add_special = body["add_special"].as_bool(false);
     ids = tok_.encode(content->str(), parse_special, add_special);
@@ -1397,20 +1594,35 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const long long count = (long long)ids.size();
   const long long ctx_max = (long long)be_.max_context();
   const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
+  const bool return_tokens = body["return_tokens"].as_bool(false);
 
-  Value r = Value::object();
-  r.set("count", Value(count));
-  r.set("context_max", Value(ctx_max));
-  r.set("remaining", Value(remaining));
-  if (body["return_tokens"].as_bool(false)) {
-    Value toks = Value::array();
-    for (int32_t id : ids) toks.push_back(Value((long long)id));
-    r.set("tokens", std::move(toks));
+  std::string resp;
+  resp.reserve(128 + (return_tokens ? ids.size() * 8 : 0));
+  auto append_int = [&](auto v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) resp.append(buf, (size_t)(ptr - buf));
+  };
+
+  resp += "{\"count\": ";
+  append_int(count);
+  resp += ", \"context_max\": ";
+  append_int(ctx_max);
+  resp += ", \"remaining\": ";
+  append_int(remaining);
+  if (return_tokens) {
+    resp += ", \"tokens\": [";
+    for (size_t i = 0; i < ids.size(); i++) {
+      if (i) resp += ", ";
+      append_int(ids[i]);
+    }
+    resp += ']';
   }
-  return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+  resp += '}';
+  return send_response(fd, 200, resp, keep_alive, cors_hdrs, wto);
 }
 
-bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
+bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs) {
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
@@ -1458,8 +1670,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
-  const uint64_t req_id = ++req_counter_;
-  const std::string id = "chatcmpl-" + std::to_string(req_id);
+  const std::string req_suffix = next_request_suffix();
+  const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
@@ -1519,7 +1731,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   };
 
   if (stream) {
-    if (!sse.begin(keep_alive, cors_hdrs)) return false;
+    const bool chunked = (rq.version == "HTTP/1.1");
+    if (!chunked) keep_alive = false;
+    if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
@@ -1579,7 +1793,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         for (const Value& tc : rep.tool_calls.arr()) {
           Value t = tc;
           t.set("index", Value(idx));
-          t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx)));
+          t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx)));
           idx++;
           tcs.push_back(std::move(t));
         }
@@ -1632,7 +1846,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     int idx = 0;
     for (const Value& tc : rep.tool_calls.arr()) {
       Value t = Value::object();
-      t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx++)));
+      t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx++)));
       t.set("type", Value("function"));
       t.set("function", tc["function"]);
       tcs.push_back(std::move(t));
@@ -1660,7 +1874,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
 }
 
-bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
+bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs) {
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
@@ -1716,7 +1930,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
   const bool stream = body["stream"].as_bool(false);
-  const std::string id = "cmpl-" + std::to_string(++req_counter_);
+  const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
   int n_gen = 0;
@@ -1745,7 +1959,11 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
       ts.emitted = end;
     }
   };
-  if (stream && !sse.begin(keep_alive, cors_hdrs)) return false;
+  if (stream) {
+    const bool chunked = (rq.version == "HTTP/1.1");
+    if (!chunked) keep_alive = false;
+    if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
+  }
   Finish fin;
   GenStats stats;
   GenError gen_err;

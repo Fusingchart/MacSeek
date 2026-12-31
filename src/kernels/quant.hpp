@@ -17,6 +17,13 @@ bool matmul_supported(QType t);
 bool moe_routed_supported(QType t);
 bool moe_shared_supported(QType t);
 
+namespace detail {
+const char* kname(QType t);
+const char* moe_routed_name(QType t);
+const char* moe_shared_name(QType t);
+const char* mm_moe_name(QType t);
+}  // namespace detail
+
 // Launch shape encode_matvec would use for this matrix (auto table + MACSEEK_MV_* overrides): splitting a matrix into
 // row chunks that all use this shape (chunk rows a multiple of nr*rsg) gives bit-identical rows.
 MvCfg matvec_cfg(QType t, int rows, int cols);
