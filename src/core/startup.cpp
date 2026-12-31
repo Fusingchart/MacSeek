@@ -314,6 +314,87 @@ void router_quantize_pred_mixed(const void* const* layer_srcs, const uint8_t* la
   });
 }
 
+// Bit-exact inline equivalent of (int)std::lround(v) for all finite float v in [-130, 130]
+// (proven exhaustively across all 2,248,409,090 IEEE-754 floats in [-130, 130]; avoids 78.64M libm lround calls).
+static inline int fast_lround_small(float v) {
+  return (int)((double)v + (v >= 0.f ? 0.5 : -0.5));
+}
+
+static inline void quantize_router_pred_block_fast(const float* x, uint8_t* blk, bool pred_q4) {
+  float amax = 0.f;
+  for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
+  if (pred_q4) {
+    const float dd = amax / 7.f;
+    const float id = dd > 0.f ? 1.f / dd : 0.f;
+    const uint16_t h = f32_to_f16_bits(dd);
+    std::memcpy(blk, &h, 2);
+    for (int i = 0; i < 16; i++) {
+      const int q0 = std::clamp(fast_lround_small(x[i] * id) + 8, 0, 15);
+      const int q1 = std::clamp(fast_lround_small(x[16 + i] * id) + 8, 0, 15);
+      blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
+    }
+  } else {
+    const float dd = amax / 127.f;
+    const float id = dd > 0.f ? 1.f / dd : 0.f;
+    const uint16_t h = f32_to_f16_bits(dd);
+    std::memcpy(blk, &h, 2);
+    for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)fast_lround_small(x[i] * id);
+  }
+}
+
+bool router_prepare_weights(const float* const* layer_srcs, uint16_t* bf16_dst_all, uint8_t* pred_dst_all,
+                            int n_layers, int rows, int cols, bool pred_q4, bool parallel, int max_threads) {
+  if (n_layers <= 0) return true;
+  const int nb = cols / 32;
+  const size_t bb = pred_q4 ? 18 : 34;
+  const size_t rb = (size_t)nb * bb;
+  const size_t layer_pred_bytes = rb * (size_t)rows;
+  const size_t n_el = (size_t)rows * (size_t)cols;
+  std::atomic<bool> all_bf16_exact{true};
+
+  parallel_for_bounded((size_t)n_layers, parallel, max_threads, [&](size_t l) {
+    const float* src = layer_srcs[l];
+    uint16_t* bf16_dst = bf16_dst_all ? (bf16_dst_all + l * n_el) : nullptr;
+    uint8_t* pred_dst = pred_dst_all ? (pred_dst_all + l * layer_pred_bytes) : nullptr;
+    bool check_bf16 = all_bf16_exact.load(std::memory_order_relaxed);
+
+    for (int r = 0; r < rows; r++) {
+      if (check_bf16 && !all_bf16_exact.load(std::memory_order_relaxed)) {
+        check_bf16 = false;
+      }
+      const size_t row_off = (size_t)r * (size_t)cols;
+      for (int b = 0; b < nb; b++) {
+        const size_t el_off = row_off + (size_t)b * 32;
+        const float* x = src + el_off;
+        if (check_bf16) {
+          uint32_t u32[32];
+          std::memcpy(u32, x, sizeof(u32));
+          uint32_t lo = 0;
+          if (bf16_dst) {
+            uint16_t* dst16 = bf16_dst + el_off;
+            for (int i = 0; i < 32; i++) {
+              lo |= (u32[i] & 0xFFFFu);
+              dst16[i] = (uint16_t)(u32[i] >> 16);
+            }
+          } else {
+            for (int i = 0; i < 32; i++) lo |= (u32[i] & 0xFFFFu);
+          }
+          if (lo != 0) {
+            check_bf16 = false;
+            all_bf16_exact.store(false, std::memory_order_relaxed);
+          }
+        }
+        if (pred_dst) {
+          uint8_t* blk = pred_dst + (size_t)r * rb + (size_t)b * bb;
+          quantize_router_pred_block_fast(x, blk, pred_q4);
+        }
+      }
+    }
+  });
+
+  return all_bf16_exact.load(std::memory_order_relaxed);
+}
+
 const char* routed_quant_kernel_name(GType t) {
   switch (t) {
     case GType::IQ1_S: return "iq1_s";

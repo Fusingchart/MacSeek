@@ -68,7 +68,7 @@ cache.prefetch(layer_next, predicted_ids, n, max_miss);   // low priority; promo
 cache.cancel_unused_prefetches(layer);                    // drop stale queued prefetches for layer l
 cache.record_weights(layer, counts, 384);                 // token-weighted prefill LFU counts
 cache.pin_layer_resident(layer, keep_per_layer, min_cls); // balanced per-layer scan-resistant prefill pinning
-cache.pin(layer, ids, n); cache.unpin(...);               // never evicted
+cache.pin(layer, ids, n);                                 // never evicted
 auto st = cache.stream(layer, ids, n);                    // prefill bulk mode, see below
 cache.layer_stats(l) / total_stats() / stats_report() / write_routing_stats(path)
 ```

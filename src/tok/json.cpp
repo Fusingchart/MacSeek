@@ -6,65 +6,108 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <random>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace ms::json {
 
 static const Value kNull;
+static const std::string kEmptyString;
+static const Value::Array kEmptyArray;
+static const Value::Object kEmptyObject;
 
-Value::Value(long long v)
-    : t_(Type::Number), is_int_(true), has_i64_(true), i_((int64_t)v), n_((double)v), s_(std::to_string(v)) {}
-Value::Value(double v) : t_(Type::Number), is_int_(false), n_(v), s_(py_float_repr(v)) {}
+Value::Value(long long v) : v_(std::in_place_type<int64_t>, static_cast<int64_t>(v)) {}
+Value::Value(double v) : v_(std::in_place_type<double>, v) {}
 
 Value Value::number_text(std::string text, double v, bool is_int) {
-  Value r;
-  r.t_ = Type::Number;
-  r.n_ = v;
-  r.is_int_ = is_int;
-  r.s_ = std::move(text);
   if (is_int) {
     int64_t iv = 0;
-    auto [ptr, ec] = std::from_chars(r.s_.data(), r.s_.data() + r.s_.size(), iv);
-    if (ec == std::errc{} && ptr == r.s_.data() + r.s_.size()) {
-      r.i_ = iv;
-      r.has_i64_ = true;
+    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), iv);
+    if (ec == std::errc{} && ptr == text.data() + text.size()) {
+      return Value(static_cast<long long>(iv));
     }
+    Value r;
+    r.v_.emplace<BigInt>(BigInt{std::move(text)});
+    return r;
   }
-  return r;
+  return Value(v);
+}
+
+double Value::as_double(double d) const {
+  if (const auto* iv = std::get_if<int64_t>(&v_)) return static_cast<double>(*iv);
+  if (const auto* dv = std::get_if<double>(&v_)) return *dv;
+  if (const auto* bi = std::get_if<BigInt>(&v_)) return std::strtod(bi->text.c_str(), nullptr);
+  return d;
 }
 
 long long Value::as_int(long long d) const {
-  if (t_ != Type::Number) return d;
-  if (is_int_) return has_i64_ ? (long long)i_ : d;
-  if (!std::isfinite(n_)) return d;
+  if (const auto* iv = std::get_if<int64_t>(&v_)) return static_cast<long long>(*iv);
+  if (std::holds_alternative<BigInt>(v_)) return d;
+  const auto* dv = std::get_if<double>(&v_);
+  if (!dv) return d;
+  const double n = *dv;
+  if (!std::isfinite(n)) return d;
   // Exact UB-free bounds for 64-bit signed integer: [-2^63, 2^63).
   constexpr double kMinI64 = -9223372036854775808.0;
   constexpr double kMaxI64Excl = 9223372036854775808.0;
-  if (n_ < kMinI64 || n_ >= kMaxI64Excl) return d;
-  return (long long)n_;
+  if (n < kMinI64 || n >= kMaxI64Excl) return d;
+  return static_cast<long long>(n);
 }
 
 bool Value::truthy() const {
-  switch (t_) {
-    case Type::Null: return false;
-    case Type::Bool: return b_;
-    case Type::Number: return has_i64_ ? (i_ != 0) : (n_ != 0);
-    case Type::String: return !s_.empty();
-    case Type::Array: return !a_.empty();
-    case Type::Object: return !o_.empty();
-  }
-  return false;
+  return std::visit(
+      [](const auto& x) -> bool {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, std::monostate>) return false;
+        else if constexpr (std::is_same_v<T, bool>) return x;
+        else if constexpr (std::is_same_v<T, int64_t>) return x != 0;
+        else if constexpr (std::is_same_v<T, double>) return x != 0;
+        else if constexpr (std::is_same_v<T, BigInt>) return std::strtod(x.text.c_str(), nullptr) != 0;
+        else if constexpr (std::is_same_v<T, std::string>) return !x.empty();
+        else if constexpr (std::is_same_v<T, Array>) return !x.empty();
+        else if constexpr (std::is_same_v<T, Object>) return !x.empty();
+      },
+      v_);
+}
+
+const std::string& Value::str() const {
+  if (const auto* s = std::get_if<std::string>(&v_)) return *s;
+  return kEmptyString;
+}
+
+const Value::Array& Value::arr() const {
+  if (const auto* a = std::get_if<Array>(&v_)) return *a;
+  return kEmptyArray;
+}
+
+Value::Array& Value::arr() {
+  if (auto* a = std::get_if<Array>(&v_)) return *a;
+  throw std::logic_error("json::Value::arr() called on non-array");
+}
+
+const Value::Object& Value::obj() const {
+  if (const auto* o = std::get_if<Object>(&v_)) return *o;
+  return kEmptyObject;
+}
+
+Value::Object& Value::obj() {
+  if (auto* o = std::get_if<Object>(&v_)) return *o;
+  throw std::logic_error("json::Value::obj() called on non-object");
 }
 
 const Value* Value::find(std::string_view k) const {
-  if (t_ != Type::Object) return nullptr;
-  for (auto& kv : o_)
+  const auto* o = std::get_if<Object>(&v_);
+  if (!o) return nullptr;
+  for (const auto& kv : *o)
     if (kv.first == k) return &kv.second;
   return nullptr;
 }
 Value* Value::find(std::string_view k) {
-  if (t_ != Type::Object) return nullptr;
-  for (auto& kv : o_)
+  auto* o = std::get_if<Object>(&v_);
+  if (!o) return nullptr;
+  for (auto& kv : *o)
     if (kv.first == k) return &kv.second;
   return nullptr;
 }
@@ -73,15 +116,19 @@ const Value& Value::operator[](std::string_view k) const {
   return v ? *v : kNull;
 }
 void Value::set(std::string_view k, Value v) {
-  if (t_ == Type::Null) t_ = Type::Object;
-  if (t_ != Type::Object) return;
-  if (Value* p = find(k)) { *p = std::move(v); return; }
-  o_.emplace_back(std::string(k), std::move(v));
+  if (is_null()) v_.emplace<Object>();
+  auto* o = std::get_if<Object>(&v_);
+  if (!o) return;
+  for (auto& kv : *o) {
+    if (kv.first == k) { kv.second = std::move(v); return; }
+  }
+  o->emplace_back(std::string(k), std::move(v));
 }
 void Value::erase(std::string_view k) {
-  if (t_ != Type::Object) return;
-  for (size_t i = 0; i < o_.size(); i++)
-    if (o_[i].first == k) { o_.erase(o_.begin() + (long)i); return; }
+  auto* o = std::get_if<Object>(&v_);
+  if (!o) return;
+  for (size_t i = 0; i < o->size(); i++)
+    if ((*o)[i].first == k) { o->erase(o->begin() + (long)i); return; }
 }
 
 // ---------------- serializer ----------------
@@ -97,7 +144,11 @@ std::string py_float_repr(double v) {
   if (neg) sci.erase(0, 1);
   size_t epos = sci.find('e');
   std::string mant = sci.substr(0, epos);
-  int exp10 = atoi(sci.c_str() + epos + 1);
+  const char* exp_begin = sci.data() + epos + 1;
+  const char* exp_end = sci.data() + sci.size();
+  if (exp_begin < exp_end && *exp_begin == '+') ++exp_begin;
+  int exp10 = 0;
+  std::from_chars(exp_begin, exp_end, exp10);
   std::string digits;
   for (char c : mant)
     if (c != '.') digits += c;
@@ -150,30 +201,42 @@ void dump_string(std::string& out, std::string_view s) {
 }
 
 void Value::dump_to(std::string& out) const {
-  switch (t_) {
-    case Type::Null: out += "null"; break;
-    case Type::Bool: out += b_ ? "true" : "false"; break;
-    case Type::Number: out += s_; break;
-    case Type::String: dump_string(out, s_); break;
-    case Type::Array:
-      out += '[';
-      for (size_t i = 0; i < a_.size(); i++) {
-        if (i) out += ", ";
-        a_[i].dump_to(out);
-      }
-      out += ']';
-      break;
-    case Type::Object:
-      out += '{';
-      for (size_t i = 0; i < o_.size(); i++) {
-        if (i) out += ", ";
-        dump_string(out, o_[i].first);
-        out += ": ";
-        o_[i].second.dump_to(out);
-      }
-      out += '}';
-      break;
-  }
+  std::visit(
+      [&out](const auto& x) {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+          out += "null";
+        } else if constexpr (std::is_same_v<T, bool>) {
+          out += x ? "true" : "false";
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+          char buf[32];
+          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), x);
+          out.append(buf, ptr);
+        } else if constexpr (std::is_same_v<T, double>) {
+          out += py_float_repr(x);
+        } else if constexpr (std::is_same_v<T, BigInt>) {
+          out += x.text;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          dump_string(out, x);
+        } else if constexpr (std::is_same_v<T, Array>) {
+          out += '[';
+          for (size_t i = 0; i < x.size(); i++) {
+            if (i) out += ", ";
+            x[i].dump_to(out);
+          }
+          out += ']';
+        } else if constexpr (std::is_same_v<T, Object>) {
+          out += '{';
+          for (size_t i = 0; i < x.size(); i++) {
+            if (i) out += ", ";
+            dump_string(out, x[i].first);
+            out += ": ";
+            x[i].second.dump_to(out);
+          }
+          out += '}';
+        }
+      },
+      v_);
 }
 
 std::string Value::dump() const {
@@ -185,6 +248,35 @@ std::string Value::dump() const {
 // ---------------- parser ----------------
 
 namespace {
+
+struct KeyHash {
+  uint64_t seed = 0;
+  KeyHash() = default;
+  explicit KeyHash(uint64_t s) : seed(s) {}
+  size_t operator()(std::string_view s) const noexcept {
+    uint64_t h = 1469598103934665603ull ^ seed;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    h ^= seed;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (size_t)h;
+  }
+};
+
+inline uint64_t next_hash_seed() {
+  thread_local uint64_t state = [] {
+    std::random_device rd;
+    uint64_t a = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    uint64_t b = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    return a ^ (b * 0x9e3779b97f4a7c15ull);
+  }();
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+
 struct Parser {
   const char* p;
   const char* b;
@@ -193,6 +285,7 @@ struct Parser {
   ParseOptions opt;
   int depth = 0;
   size_t nodes = 0;
+  uint64_t hash_seed = 0;
 
   bool fail(const char* m) {
     if (err.empty()) err = std::string(m) + " at offset " + std::to_string(p - b);
@@ -291,15 +384,30 @@ struct Parser {
       if (p >= e || !(*p >= '0' && *p <= '9')) return fail("empty exponent");
       while (p < e && *p >= '0' && *p <= '9') p++;
     }
-    std::string text(s, p);
-    double v = strtod(text.c_str(), nullptr);
     if (is_int) {
-      // Python int(): strip "-0" sign and keep arbitrary precision text
-      if (text == "-0") text = "0";
-      out = Value::number_text(std::move(text), v, true);
+      int64_t iv = 0;
+      auto [ptr, ec] = std::from_chars(s, p, iv);
+      if (ec == std::errc{} && ptr == p) {
+        out = Value(static_cast<long long>(iv));
+      } else {
+        std::string text(s, p);
+        if (text == "-0") text = "0";
+        out = Value::number_text(std::move(text), 0.0, true);
+      }
     } else {
+      double v = 0.0;
+      const size_t len = static_cast<size_t>(p - s);
+      if (len < 64) {
+        char buf[64];
+        memcpy(buf, s, len);
+        buf[len] = '\0';
+        v = strtod(buf, nullptr);
+      } else {
+        std::string text(s, p);
+        v = strtod(text.c_str(), nullptr);
+      }
       if (!opt.allow_non_finite && !std::isfinite(v)) return fail("number out of range");
-      out = Value::number_text(py_float_repr(v), v, false);
+      out = Value(v);
     }
     return true;
   }
@@ -318,24 +426,51 @@ struct Parser {
       ws();
       if (p < e && *p == '}') { p++; }
       else {
-        std::unordered_map<std::string, size_t> key_idx;
+        constexpr size_t kSmallObjectLimit = 16;
+        constexpr size_t kNotFound = std::numeric_limits<size_t>::max();
+        using KeyMap = std::unordered_map<std::string, size_t, KeyHash>;
+        std::optional<KeyMap> key_idx;
+        auto& obj = out.obj();
         while (true) {
           ws();
           if (p >= e || *p != '"') { ok = fail("expected key"); break; }
           std::string k;
           if (!string(k)) { ok = false; break; }
+          size_t dup_idx = kNotFound;
+          if (!key_idx) {
+            for (size_t i = 0; i < obj.size(); i++) {
+              if (obj[i].first == k) { dup_idx = i; break; }
+            }
+          } else {
+            auto it = key_idx->find(k);
+            if (it != key_idx->end()) dup_idx = it->second;
+          }
+          if (dup_idx == kNotFound && obj.size() >= opt.max_object_keys) {
+            ok = fail("too many object keys");
+            break;
+          }
           ws();
           if (p >= e || *p != ':') { ok = fail("expected ':'"); break; }
           p++;
           Value v;
           if (!value(v)) { ok = false; break; }
-          auto it = key_idx.find(k);
-          if (it != key_idx.end()) {
-            out.obj()[it->second].second = std::move(v);  // duplicate keys: last wins (Python)
+          if (dup_idx != kNotFound) {
+            obj[dup_idx].second = std::move(v);  // duplicate keys: last wins (Python)
+          } else if (!key_idx) {
+            if (obj.size() < kSmallObjectLimit) {
+              obj.emplace_back(std::move(k), std::move(v));
+            } else {
+              auto& map = key_idx.emplace(0, KeyHash(hash_seed));
+              map.reserve(kSmallObjectLimit * 2);
+              for (size_t i = 0; i < obj.size(); i++) map.emplace(obj[i].first, i);
+              size_t idx = obj.size();
+              map.emplace(k, idx);
+              obj.emplace_back(std::move(k), std::move(v));
+            }
           } else {
-            size_t idx = out.obj().size();
-            key_idx.emplace(k, idx);
-            out.obj().emplace_back(std::move(k), std::move(v));
+            size_t idx = obj.size();
+            key_idx->emplace(k, idx);
+            obj.emplace_back(std::move(k), std::move(v));
           }
           ws();
           if (p < e && *p == ',') { p++; continue; }
@@ -386,7 +521,7 @@ struct Parser {
 }  // namespace
 
 bool parse(std::string_view text, Value& out, std::string* err, const ParseOptions& opt) {
-  Parser ps{text.data(), text.data(), text.data() + text.size(), {}, opt};
+  Parser ps{text.data(), text.data(), text.data() + text.size(), {}, opt, 0, 0, next_hash_seed()};
   bool ok = ps.value(out);
   if (ok) {
     ps.ws();

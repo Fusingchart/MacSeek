@@ -48,7 +48,7 @@ Device::Device() : p(std::make_unique<Impl>()) {
   p->dev = MTLCreateSystemDefaultDevice();
   if (!p->dev) { fprintf(stderr, "macseek: no Metal device\n"); abort(); }
   p->q = [p->dev newCommandQueueWithMaxCommandBufferCount:64];
-  if (getenv("MACSEEK_RESIDENCY_SET") && atoi(getenv("MACSEEK_RESIDENCY_SET")) != 0) {
+  if (env_bool("MACSEEK_RESIDENCY_SET", false)) {
     MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
     rd.initialCapacity = 64;
     NSError* rerr = nil;
@@ -209,7 +209,11 @@ void* Device::pipeline(const std::string& fn, const std::vector<std::pair<int, i
     NSError* err = nil;
     id<MTLFunction> f;
     if (consts.empty()) {
-      f = [p->lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
+      NSString* nsn = [NSString stringWithUTF8String:fn.c_str()];
+      f = [p->lib newFunctionWithName:nsn];
+      if (!f || f.functionConstantsDictionary.count > 0) {
+        f = [p->lib newFunctionWithName:nsn constantValues:[MTLFunctionConstantValues new] error:&err];
+      }
     } else {
       MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
       for (auto& c : consts) { int v = c.second; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:c.first]; }

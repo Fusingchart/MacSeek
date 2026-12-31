@@ -1,5 +1,7 @@
 #include "store/memguard.hpp"
 
+#include "core/env.hpp"
+
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -224,6 +226,25 @@ ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req) {
   }
   res.arena_bytes = arena;
   return res;
+}
+
+ArenaBudgetRequest arena_budget_request_from_env(const MemStatus& mem, uint64_t recommended_working_set,
+                                                 uint64_t model_working_set, double cli_arena_gb) {
+  auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
+  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
+  ArenaBudgetRequest req;
+  req.mem = mem;
+  req.recommended_working_set = recommended_working_set;
+  req.planned_other = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));
+  req.headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
+  req.gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));
+  req.explicit_cap = gb_to_bytes(env_f("MACSEEK_ARENA_CAP_GB", auto_arena ? 0.0 : 45.5));
+  req.explicit_gpu_budget = gb_to_bytes(env_f("MACSEEK_GPU_BUDGET_GB", auto_arena ? 0.0 : 60.0));
+  const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
+  req.explicit_arena = cli_arena_gb > 0.0 ? gb_to_bytes(cli_arena_gb) : gb_to_bytes(env_arena_gb);
+  req.model_working_set = model_working_set;
+  req.auto_arena = auto_arena;
+  return req;
 }
 
 }  // namespace ms

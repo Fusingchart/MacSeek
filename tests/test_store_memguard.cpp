@@ -341,6 +341,97 @@ void test_expert_layout_working_set() {
   CHECK(coal_ws > exact_ws);
 }
 
+void test_adaptive_settle() {
+  // Default SettleConfig enables adaptive settling (MACSEEK_SETTLE_ADAPTIVE=1 default).
+  SettleConfig def;
+  CHECK(def.adaptive);
+
+  // Stable clamped 64 GB host settles in 2 x 50 ms = 100 ms (vs 4 x 250 ms = 1,000 ms legacy).
+  {
+    MemStatus m0;
+    m0.total = gib(64.0);
+    m0.self_footprint = gib(9.0);
+    m0.available = gib(44.0);  // below 50.5 GiB target
+    int probes = 0;
+    int total_us = 0;
+    MemStatus res = settle_memory(
+        m0, def, [&]() { return m0; }, [&](int us) { total_us += us; }, &probes);
+    CHECK(probes == 2);
+    CHECK(total_us == 100000);  // 100 ms
+    CHECK(res.available == m0.available);
+
+    // Legacy rollback (MACSEEK_SETTLE_ADAPTIVE=0) takes 4 x 250 ms = 1,000 ms.
+    SettleConfig legacy = def;
+    legacy.adaptive = false;
+    int legacy_probes = 0;
+    int legacy_us = 0;
+    (void)settle_memory(
+        m0, legacy, [&]() { return m0; }, [&](int us) { legacy_us += us; }, &legacy_probes);
+    CHECK(legacy_probes == 4);
+    CHECK(legacy_us == 1000000);  // 1,000 ms
+  }
+
+  // Rising available memory (reclaimed RAM from exiting process) continues waiting until stabilized.
+  {
+    MemStatus m0;
+    m0.total = gib(64.0);
+    m0.self_footprint = gib(9.0);
+    m0.available = gib(32.0);
+    const std::vector<uint64_t> seq = {
+        gib(35.0),               // +3 GiB -> rising
+        gib(38.0),               // +3 GiB -> rising
+        gib(41.0),               // +3 GiB -> rising
+        gib(41.0) + mib(16.0),   // +16 MiB < 64 MiB -> stable 1
+        gib(41.0) + mib(16.0),   // +0 MiB -> stable 2 -> exit
+    };
+    size_t idx = 0;
+    int probes = 0;
+    int total_us = 0;
+    MemStatus res = settle_memory(
+        m0, def,
+        [&]() {
+          MemStatus m = m0;
+          m.available = seq[idx++];
+          return m;
+        },
+        [&](int us) { total_us += us; }, &probes);
+    CHECK(probes == 5);
+    CHECK(total_us == 250000);  // 250 ms
+    CHECK(res.available == gib(41.0) + mib(16.0));
+  }
+}
+
+void test_env_budget_request_defaults_and_opt_in() {
+  unsetenv("MACSEEK_AUTO_ARENA");
+  unsetenv("MACSEEK_ARENA_GB");
+  unsetenv("MACSEEK_ARENA_CAP_GB");
+  unsetenv("MACSEEK_GPU_BUDGET_GB");
+  unsetenv("MACSEEK_HEADROOM_GB");
+  unsetenv("MACSEEK_PLANNED_GB");
+  unsetenv("MACSEEK_GPU_MARGIN_GB");
+
+  MemStatus m128;
+  m128.total = gib(128.0);
+  m128.available = gib(110.0);
+  m128.self_footprint = gib(9.0);
+
+  // Default (MACSEEK_AUTO_ARENA=0): preserves legacy 45.5 GiB cap / 60.0 GiB GPU budget
+  auto req_def = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  CHECK(!req_def.auto_arena);
+  auto res_def = compute_arena_budget(req_def);
+  CHECK(res_def.arena_bytes == kLegacyArenaCapBytes);
+  CHECK(res_def.gpu_budget == kLegacyGpuBudgetBytes);
+
+  // Opt-in (MACSEEK_AUTO_ARENA=1): scales dynamically with Metal working set
+  setenv("MACSEEK_AUTO_ARENA", "1", 1);
+  auto req_opt = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  CHECK(req_opt.auto_arena);
+  CHECK(req_opt.explicit_cap == 0 && req_opt.explicit_gpu_budget == 0);
+  auto res_opt = compute_arena_budget(req_opt);
+  CHECK(approx_gib(res_opt.arena_bytes, 84.0));
+  unsetenv("MACSEEK_AUTO_ARENA");
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +441,8 @@ int main() {
   test_legacy_mode();
   test_flag_precedence();
   test_expert_layout_working_set();
+  test_adaptive_settle();
+  test_env_budget_request_defaults_and_opt_in();
   printf("test_store_memguard: ALL PASSED\n");
   return 0;
 }
