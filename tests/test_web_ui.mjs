@@ -391,6 +391,9 @@ function createHarness(initialMsgs = [], opts = {}) {
   if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
   }
+  if (opts.prefs !== undefined) {
+    storage.set("macseek.prefs", typeof opts.prefs === "string" ? opts.prefs : JSON.stringify(opts.prefs));
+  }
 
   const rafQueue = [];
   let nextRafId = 1;
@@ -512,7 +515,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1536,9 +1539,10 @@ test("vision props load from /props without overwriting #hint-left or rerenderin
   assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
 });
 
-test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+test("image dataUrl validation rejects non-raster/malformed data URLs and escapes attribute values", () => {
   const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
   const badUrl = "javascript:alert(1)";
+  const validUrl = "data:image/png;base64,iVBORw0KGgo=";
   const h = createHarness([
     {
       role: "user",
@@ -1546,25 +1550,32 @@ test("image dataUrl validation rejects non-data:image URLs and escapes attribute
       images: [
         { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
         { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+        { id: 3, name: 'ok"name.png', bytes: 30, width: 10, height: 10, dataUrl: validUrl },
       ],
     },
   ]);
 
   assert.equal(h.api.safeImageUrl(badUrl), "");
   assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
-  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+  assert.equal(h.api.safeImageUrl(xssUrl), "");
+  assert.equal(h.api.safeImageUrl(validUrl), validUrl);
 
   const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
   assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
-  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
-  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!bodyHtml.includes("onload="), "Malformed base64 dataUrl must be rejected");
+  assert.ok(bodyHtml.includes(validUrl), "Valid raster dataUrl must be preserved");
+  assert.ok(bodyHtml.includes("ok&quot;name.png"), "Image name attributes must be HTML-escaped");
 
-  // Tray tiles also escape dataUrl.
-  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  // Tray tiles also reject malformed dataUrl and escape names.
+  h.api.setStaged([
+    { id: 4, name: 't"x.png', bytes: 10, width: 8, height: 8, dataUrl: xssUrl },
+    { id: 5, name: "good.png", bytes: 10, width: 8, height: 8, dataUrl: validUrl },
+  ]);
   h.api.renderTray();
   const trayHtml = h.byId.get("tray-tiles").innerHTML;
-  assert.ok(!trayHtml.includes('" onload="'));
-  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!trayHtml.includes("onload="));
+  assert.ok(trayHtml.includes(validUrl));
+  assert.ok(trayHtml.includes("t&quot;x.png"));
 
   // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
   const html = fs.readFileSync(HTML_PATH, "utf8");
@@ -1947,6 +1958,215 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("crafted meta fields are sanitized in sanitizeNodeData, SSE chunks, and metaHtml", async () => {
+  const craftedMeta = {
+    ttft: "<img src=x onerror=alert(1)>",
+    t: {
+      prompt_n: "<svg/onload=alert(1)>",
+      cache_n: "<script>alert(2)</script>",
+      predicted_n: "<b>bad</b>",
+      prompt_per_second: "Infinity",
+      predicted_per_second: NaN,
+      extra: "ignored",
+    },
+    finish: "<img src=x onerror=alert(3)>",
+    evil: "<script>alert(4)</script>",
+  };
+
+  // Persisted storage with crafted meta should strip invalid numeric fields and keep only safe values.
+  const h = createHarness([
+    { role: "user", content: "Hi" },
+    { role: "assistant", content: "Hello", meta: craftedMeta },
+  ]);
+
+  const sanitized = h.api.sanitizeNodeData({ role: "assistant", content: "x", meta: craftedMeta });
+  assert.deepEqual(JSON.parse(JSON.stringify(sanitized.meta)), { finish: "<img src=x onerror=alert(3)>" });
+
+  // Valid numeric fields survive sanitizeNodeData while malformed ones are dropped.
+  const mixed = h.api.sanitizeNodeData({
+    role: "assistant",
+    content: "ok",
+    meta: {
+      ttft: 450,
+      t: { prompt_n: 12, cache_n: "<b>1</b>", predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+      finish: "length",
+    },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(mixed.meta)), {
+    ttft: 450,
+    t: { prompt_n: 12, predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+    finish: "length",
+  });
+
+  // Direct metaHtml() call coerces numeric fields and escapes finish.
+  const directHtml = h.api.metaHtml(craftedMeta);
+  assert.ok(!directHtml.includes("<img"), "Raw HTML in finish must be escaped");
+  assert.ok(!directHtml.includes("<svg"), "Crafted prompt_n must not be rendered");
+  assert.ok(!directHtml.includes("<script"), "Crafted cache_n must not be rendered");
+  assert.ok(!directHtml.includes("NaN"), "Invalid numbers must not render NaN");
+  assert.ok(directHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"), "Escaped finish text should be rendered");
+
+  // Rendered DOM node for persisted message must not contain raw HTML tags from meta.
+  const persistedMetaHtml = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!persistedMetaHtml.includes("<img"));
+  assert.ok(persistedMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"));
+
+  // SSE stream with crafted timings and finish_reason must be sanitized before rendering.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [{ delta: {}, finish_reason: "<img src=x onerror=alert(9)>" }],
+          timings: { prompt_n: "<svg/onload=1>", cache_n: 5, predicted_n: 3, prompt_per_second: 50, predicted_per_second: "bad" },
+        })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Trigger SSE";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+
+  const msgs = h.api.getMsgs();
+  const lastMsg = msgs[msgs.length - 1];
+  assert.equal(lastMsg.meta.t.prompt_n, undefined);
+  assert.equal(lastMsg.meta.t.cache_n, 5);
+  assert.equal(lastMsg.meta.t.predicted_n, 3);
+  assert.equal(lastMsg.meta.t.predicted_per_second, undefined);
+  const sseMetaHtml = h.log.children[h.log.children.length - 1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!sseMetaHtml.includes("<svg"));
+  assert.ok(!sseMetaHtml.includes("<img"));
+  assert.ok(sseMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(9)&gt;"));
+});
+
+test("tampered macseek.prefs values fall back to INITIAL_PREFS and renderFields escapes attribute values", () => {
+  const h = createHarness([], {
+    prefs: {
+      temperature: '0.6" onfocus="alert(1)',
+      top_p: 0.85,
+      max_tokens: '" onload="alert(2)',
+      seed: "",
+      top_k: null,
+      min_p: "Infinity",
+    },
+  });
+
+  // Tampered numeric fields revert to INITIAL_PREFS; valid finite numbers and blank seed are preserved.
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.85);
+  assert.equal(h.api.prefs.max_tokens, 4096);
+  assert.equal(h.api.prefs.seed, "");
+  assert.equal(h.api.prefs.top_k, 0);
+  assert.equal(h.api.prefs.min_p, 0);
+
+  const initialFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!initialFieldsHtml.includes("onfocus="));
+  assert.ok(!initialFieldsHtml.includes("onload="));
+
+  // Even if prefs is mutated directly before renderFields(), HTML attributes are escaped.
+  h.api.prefs.temperature = '1" onfocus="alert(1)';
+  h.api.renderFields();
+  const escapedFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!escapedFieldsHtml.includes('" onfocus="'), "Unescaped attribute injection must be prevented");
+  assert.ok(escapedFieldsHtml.includes('value="1&quot; onfocus=&quot;alert(1)"'));
+});
+
+test("raster image allowlist rejects SVG/AVIF and accepts HEIC across safeImageUrl, sanitizeNodeData, and addImageFiles", async () => {
+  const svgDataUrl = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+  const svgRawUrl = "data:image/svg+xml,<svg onload=alert(1)>";
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const validJpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const validWebp = "data:image/webp;base64,UklGRh4AAABXRUJQ";
+  const validGif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+  const validHeic = "data:image/heic;base64,AAAAIGZ0eXBoZWlj";
+  const validBmp = "data:image/bmp;base64,Qk0=";
+  const rejectedAvif = "data:image/avif;base64,AAAAIGZ0eXBhdmlm";
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(v) {
+      this._src = v;
+      queueMicrotask(() => {
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Legacy transcript",
+      images: [
+        { id: 1, name: "evil.svg", bytes: 100, width: 10, height: 10, dataUrl: svgDataUrl },
+        { id: 2, name: "unsupported.avif", bytes: 100, width: 10, height: 10, dataUrl: rejectedAvif },
+        { id: 3, name: "good.png", bytes: 100, width: 10, height: 10, dataUrl: validPng },
+        { id: 4, name: "good.heic", bytes: 100, width: 10, height: 10, dataUrl: validHeic },
+      ],
+    },
+  ], { FileReader: MockFileReader, Image: MockImage });
+
+  // safeImageUrl accepts only the six backend-supported raster MIME types with valid base64 payloads.
+  assert.equal(h.api.safeImageUrl(svgDataUrl), "");
+  assert.equal(h.api.safeImageUrl(svgRawUrl), "");
+  assert.equal(h.api.safeImageUrl(rejectedAvif), "");
+  assert.equal(h.api.safeImageUrl("data:image/tiff;base64,AAAA"), "");
+  assert.equal(h.api.safeImageUrl("data:image/png;base64,"), "");
+  assert.equal(h.api.safeImageUrl(validPng), validPng);
+  assert.equal(h.api.safeImageUrl(validJpeg), validJpeg);
+  assert.equal(h.api.safeImageUrl(validWebp), validWebp);
+  assert.equal(h.api.safeImageUrl(validGif), validGif);
+  assert.equal(h.api.safeImageUrl(validHeic), validHeic);
+  assert.equal(h.api.safeImageUrl(validBmp), validBmp);
+
+  // sanitizeNodeData drops legacy SVG and AVIF data URLs while preserving PNG and HEIC.
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].images.length, 2);
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[0].images[1].dataUrl, validHeic);
+
+  // isImageFile routes SVG and AVIF as image files (for explicit rejection rather than text attachment).
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "image/svg+xml" }), true);
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.avif", type: "image/avif" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.heic", type: "image/heic" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.png", type: "image/png" }), true);
+
+  // addImageFiles rejects image/svg+xml and image/avif, and accepts image/png and image/heic.
+  await h.api.addImageFiles([
+    { name: "evil.svg", type: "image/svg+xml", size: 64, _dataUrl: svgDataUrl },
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+    { name: "ok.png", type: "image/png", size: 64, _dataUrl: validPng },
+    { name: "ok.heic", type: "image/heic", size: 64, _dataUrl: validHeic },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[0].name, "ok.png");
+  assert.equal(h.api.getStaged()[1].name, "ok.heic");
+  const attachErrText = h.byId.get("attach-err-msg").textContent;
+  assert.ok(attachErrText.includes("UNSUPPORTED IMAGE FORMAT: evil.svg"));
+  assert.ok(attachErrText.includes("(+1 MORE)"));
+
+  await h.api.addImageFiles([
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("UNSUPPORTED IMAGE FORMAT: unsupported.avif"));
 });
 
 test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
