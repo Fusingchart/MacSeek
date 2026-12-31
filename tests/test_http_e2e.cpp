@@ -863,6 +863,15 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     const json::Value& t0 = j0["timings"];
     CHECK_NEAR(t0["prompt_per_second"].as_double(), 0.0, 1e-9);
     CHECK_NEAR(t0["predicted_per_second"].as_double(), 0.0, 1e-9);
+
+    // Single-token reply with sub-ms wall time -> predicted_per_second must be 0.0 (no spike)
+    be.stats = server::GenStats{10, 0, 20.0, 1, 0.05};
+    Resp r1 = http_req(port, "POST", "/v1/chat/completions", make_chat_req("hi").dump());
+    CHECK_EQ(r1.status, 200);
+    json::Value j1 = json::parse_or_null(r1.body);
+    const json::Value& t1 = j1["timings"];
+    CHECK_EQ(t1["predicted_n"].as_int(), 1);
+    CHECK_NEAR(t1["predicted_per_second"].as_double(), 0.0, 1e-9);
   }
 
   // 2. stream_options.include_usage (enabled vs omitted)

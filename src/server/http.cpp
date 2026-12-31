@@ -1284,7 +1284,8 @@ Value timings_json(const GenStats& g) {
   t.set("prompt_per_second", Value(g.prompt_ms > 0 ? pn / (g.prompt_ms / 1e3) : 0.0));
   t.set("predicted_n", Value((long long)g.predicted_n));
   t.set("predicted_ms", Value(g.predicted_ms));
-  t.set("predicted_per_second", Value(g.predicted_ms > 0 ? g.predicted_n / (g.predicted_ms / 1e3) : 0.0));
+  t.set("predicted_per_second",
+        Value(g.predicted_n >= 2 && g.predicted_ms > 0 ? g.predicted_n / (g.predicted_ms / 1e3) : 0.0));
   return t;
 }
 

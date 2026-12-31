@@ -1790,3 +1790,131 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
+
+test("vision_encoding phase, live vision stats, and zero decode_tok_s render accurately across header, Engine tab, and progress slot", async () => {
+  const h = createHarness();
+
+  // 1. vision_encoding phase -> busy dot, VISION ENCODING in header & Engine tab, ENCODING in #e-vision.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "vision_encoding",
+      prefill_done: 0,
+      prefill_total: 0,
+      generated: 0,
+      decode_tok_s: 0.0,
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: {},
+      vision: {
+        loaded: true,
+        proj_dim: 5120,
+        max_image_tokens: 1024,
+        last_images: 0,
+        last_tokens: 0,
+        last_encode_ms: 0,
+        total_images: 0,
+        total_encode_ms: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "VISION ENCODING");
+  assert.equal(h.byId.get("e-phase").textContent, "VISION ENCODING");
+  assert.equal(h.byId.get("e-vision").textContent, "ENCODING");
+
+  // 2. Post-encode prefill with 0 / 2,000 tokens -> header shows PREFILL 0%, #e-prefill shows 0 / 2,000, #e-vision shows last encode stats.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "prefill",
+      prefill_done: 0,
+      prefill_total: 2000,
+      generated: 0,
+      decode_tok_s: 0.0,
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: { prompt_n: 2000, cache_n: 0, prompt_ms: 0, predicted_n: 0, predicted_ms: 0 },
+      vision: {
+        loaded: true,
+        proj_dim: 5120,
+        max_image_tokens: 1024,
+        last_images: 2,
+        last_tokens: 516,
+        last_encode_ms: 142.4,
+        total_images: 2,
+        total_encode_ms: 142.4,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "PREFILL 0%");
+  assert.equal(h.byId.get("e-phase").textContent, "PREFILL");
+  assert.equal(h.byId.get("e-prefill").textContent, "0 / 2,000");
+  assert.equal(h.byId.get("e-vision").textContent, "2 IMG · 516 TOK · 142 MS");
+
+  // 3. Early decode poll at token 1 (decode_tok_s === 0) -> omits 0.0 TOK/S in header & Engine tab, #lastspeed stays "—".
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "decode",
+      prefill_done: 2000,
+      prefill_total: 2000,
+      generated: 1,
+      decode_tok_s: 0.0,
+      context_used: 2000,
+      context_max: 200000,
+      requests: 1,
+      last: { prompt_n: 2000, cache_n: 0, prompt_ms: 4000, predicted_n: 1, predicted_ms: 0 },
+      vision: { loaded: false, proj_dim: 0, max_image_tokens: 0, last_images: 0, last_tokens: 0, last_encode_ms: 0, total_images: 0, total_encode_ms: 0 },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "DECODE");
+  assert.equal(h.byId.get("e-decode").textContent, "1 TOK");
+  assert.equal(h.byId.get("lastspeed").textContent, "—");
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+
+  // 4. Chat message progress slot transitions in place from vision_encoding -> prefill -> cleared.
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const activeNode = h.log.children[0];
+
+  a.progressKind = "vision_encoding";
+  a.progress = "VISION ENCODING";
+  a.progressPct = null;
+  h.api.patchActiveMessage();
+  const progEl = activeNode.querySelector(".progress");
+  const slotEl = activeNode.querySelector(".slot-progress");
+  assert.equal(slotEl.querySelector(".meta").textContent, "VISION ENCODING");
+  assert.equal(progEl.classList.contains("indet"), true);
+  assert.equal(progEl.getAttribute("aria-label"), "Vision encoding");
+  assert.equal(progEl.getAttribute("aria-valuenow"), null);
+
+  a.progressKind = "prefill";
+  a.progress = "0 / 2,000";
+  a.progressPct = 0;
+  h.api.patchActiveMessage();
+  assert.strictEqual(activeNode.querySelector(".progress"), progEl, "Progress element must update in place");
+  assert.equal(slotEl.querySelector(".meta").textContent, "PREFILL 0 / 2,000");
+  assert.equal(progEl.classList.contains("indet"), false);
+  assert.equal(progEl.getAttribute("aria-label"), "Prefill progress");
+  assert.equal(progEl.getAttribute("aria-valuenow"), "0");
+  assert.equal(progEl.firstChild.style.width, "0%");
+
+  delete a.progress;
+  delete a.progressPct;
+  delete a.progressKind;
+  a.content = "Done";
+  h.api.patchActiveMessage();
+  assert.equal(slotEl.innerHTML, "");
+});
+

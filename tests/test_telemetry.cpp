@@ -238,6 +238,46 @@ void test_props_and_stats_serialization() {
   json::Value mc_up = ds41::build_memory_stats_json(comp_up, base, false);
   CHECK(mc_up["pressure"].as_bool() == true);
   CHECK(mc_up["compressed_delta"].as_int() == (long long)(1536ull << 20));
+
+  // VisionStats serialization: unloaded default vs loaded post-encode.
+  ds41::VisionStats v0;
+  json::Value vj0 = json::parse_or_null(ds41::build_vision_stats_json(v0).dump());
+  CHECK(vj0["loaded"].as_bool() == false);
+  CHECK(vj0["proj_dim"].as_int() == 0);
+  CHECK(vj0["max_image_tokens"].as_int() == 0);
+  CHECK(vj0["last_images"].as_int() == 0);
+  CHECK(vj0["last_tokens"].as_int() == 0);
+  CHECK(std::fabs(vj0["last_encode_ms"].as_double()) < 1e-9);
+  CHECK(vj0["total_images"].as_int() == 0);
+  CHECK(std::fabs(vj0["total_encode_ms"].as_double()) < 1e-9);
+
+  ds41::VisionStats v1;
+  v1.loaded = true;
+  v1.proj_dim = 5120;
+  v1.max_image_tokens = 1024;
+  v1.last_images = 2;
+  v1.last_tokens = 516;
+  v1.last_encode_ms = 142.5;
+  v1.total_images = 5;
+  v1.total_encode_ms = 398.25;
+  json::Value vj1 = json::parse_or_null(ds41::build_vision_stats_json(v1).dump());
+  CHECK(vj1["loaded"].as_bool() == true);
+  CHECK(vj1["proj_dim"].as_int() == 5120);
+  CHECK(vj1["max_image_tokens"].as_int() == 1024);
+  CHECK(vj1["last_images"].as_int() == 2);
+  CHECK(vj1["last_tokens"].as_int() == 516);
+  CHECK(std::fabs(vj1["last_encode_ms"].as_double() - 142.5) < 1e-6);
+  CHECK(vj1["total_images"].as_int() == 5);
+  CHECK(std::fabs(vj1["total_encode_ms"].as_double() - 398.25) < 1e-6);
+
+  // Guarded decode throughput: 0 tokens, 1 token with sub-ms wall time, 0 ms -> 0.0; >= 2 tokens + positive ms -> rate.
+  CHECK(ds41::compute_decode_tok_s(0, 10.0) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(1, 0.05) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(1, 50.0) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, 0.0) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, -1.0) == 0.0);
+  CHECK(std::fabs(ds41::compute_decode_tok_s(2, 100.0) - 20.0) < 1e-6);
+  CHECK(std::fabs(ds41::compute_decode_tok_s(50, 250.0) - 200.0) < 1e-6);
 }
 
 struct Resp {
@@ -352,6 +392,16 @@ class TelemetryStubBackend : public server::Backend {
     base.swap_total = cur.swap_total = 4ull << 30;
     base.self_footprint = cur.self_footprint = 45ull << 30;
     r.set("memory", ds41::build_memory_stats_json(cur, base, false));
+    ds41::VisionStats vs;
+    vs.loaded = true;
+    vs.proj_dim = 5120;
+    vs.max_image_tokens = 1024;
+    vs.last_images = 1;
+    vs.last_tokens = 258;
+    vs.last_encode_ms = 84.5;
+    vs.total_images = 3;
+    vs.total_encode_ms = 240.0;
+    r.set("vision", ds41::build_vision_stats_json(vs));
     return r.dump();
   }
 };
@@ -430,6 +480,14 @@ void test_http_endpoints() {
       CHECK(j["engram"]["reads"].as_int() == 40);
       CHECK(j["memory"]["pressure"].as_bool() == true);
       CHECK(j["memory"]["swap_used"].as_int() == (long long)(256ull << 20));
+      CHECK(j["vision"]["loaded"].as_bool() == true);
+      CHECK(j["vision"]["proj_dim"].as_int() == 5120);
+      CHECK(j["vision"]["max_image_tokens"].as_int() == 1024);
+      CHECK(j["vision"]["last_images"].as_int() == 1);
+      CHECK(j["vision"]["last_tokens"].as_int() == 258);
+      CHECK(std::fabs(j["vision"]["last_encode_ms"].as_double() - 84.5) < 1e-6);
+      CHECK(j["vision"]["total_images"].as_int() == 3);
+      CHECK(std::fabs(j["vision"]["total_encode_ms"].as_double() - 240.0) < 1e-6);
     }
     srv.stop();
   }
