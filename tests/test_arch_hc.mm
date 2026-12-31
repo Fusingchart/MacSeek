@@ -33,9 +33,190 @@ static Buffer up(const std::vector<float>& v) {
   return b;
 }
 
+// The exact-verify HC path (arch_hc_step_n, n > 1) promises bit-identical token-0 outputs to n=1 decode.
+static bool exact_vs_n1(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 4;
+  std::vector<float> h(n * 20480), xs(n * 5120), mp(n * 24);
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  r.fill_normal(xs.data(), xs.size(), 1.0f);
+  for (auto& v : mp) v = r.uniform(0.f, 0.5f);
+  Buffer bh = up(h), bxs = up(xs), bmp = up(mp), bfn = up(w.fn), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bho1 = d.alloc(20480 * 4), bmo1 = d.alloc(24 * 4), bxo1 = d.alloc(5120 * 4);
+  Buffer bho4 = d.alloc((size_t)n * 20480 * 4), bmo4 = d.alloc((size_t)n * 24 * 4), bxo4 = d.alloc((size_t)n * 5120 * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho1; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo1; a.x_out = bxo1; a.n = 1; a.row_splits = 2;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho4; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo4; a.x_out = bxo4; a.n = n; a.row_splits = 2; a.exact_verify = true;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const bool okh = memcmp(bho1.cpu(), bho4.cpu(), 20480 * 4) == 0;
+  const bool okm = memcmp(bmo1.cpu(), bmo4.cpu(), 24 * 4) == 0;
+  const bool okx = memcmp(bxo1.cpu(), bxo4.cpu(), 5120 * 4) == 0;
+  printf("HC exact_verify n=%d vs n=1 token0 bit-identical: h=%s mix=%s x=%s\n", n, okh ? "ok" : "FAIL",
+         okm ? "ok" : "FAIL", okx ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bxs, &bmp, &bfn, &bsc, &bba, &bnw, &bho1, &bmo1, &bxo1, &bho4, &bmo4, &bxo4}) d.release(*b);
+  return okh && okm && okx;
+}
+
+// Layer 0 has no hc_post and broadcasts one mix_prev across all draft tokens.
+static bool exact_vs_n1_layer0(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 4;
+  std::vector<float> h(n * 20480), mp(24);
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  for (auto& v : mp) v = r.uniform(0.f, 0.5f);
+  Buffer bh = up(h), bmp = up(mp), bfn = up(w.fn), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bmo1 = d.alloc(24 * 4), bxo1 = d.alloc(5120 * 4);
+  Buffer bmo4 = d.alloc((size_t)n * 24 * 4), bxo4 = d.alloc((size_t)n * 5120 * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba; a.norm_w = bnw;
+    a.mix_out = bmo1; a.x_out = bxo1; a.n = 1; a.row_splits = 2;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba; a.norm_w = bnw;
+    a.mix_out = bmo4; a.x_out = bxo4; a.n = n; a.row_splits = 2; a.exact_verify = true; a.broadcast_mix_prev = true;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const bool okm = memcmp(bmo1.cpu(), bmo4.cpu(), 24 * 4) == 0;
+  const bool okx = memcmp(bxo1.cpu(), bxo4.cpu(), 5120 * 4) == 0;
+  printf("HC exact_verify layer0 n=%d vs n=1 token0 bit-identical: mix=%s x=%s\n", n, okm ? "ok" : "FAIL",
+         okx ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bmp, &bfn, &bsc, &bba, &bnw, &bmo1, &bxo1, &bmo4, &bxo4}) d.release(*b);
+  return okm && okx;
+}
+
+// Output head: in-place hc_post (x_sub set) with no mixes and hc_pre -> x.
+static bool exact_vs_n1_head(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 4;
+  std::vector<float> h(n * 20480), xs(n * 5120), mp(24);
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  r.fill_normal(xs.data(), xs.size(), 1.0f);
+  for (auto& v : mp) v = r.uniform(0.f, 0.5f);
+  Buffer bh = up(h), bxs = up(xs), bmp = up(mp), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bxo1 = d.alloc(5120 * 4), bxo4 = d.alloc((size_t)n * 5120 * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.x_sub = bxs; a.mix_prev = bmp; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.x_out = bxo1; a.n = 1; a.row_splits = 1;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  // The n=1 call updates h in place; restore the original h before the batch run.
+  memcpy(bh.cpu(), h.data(), h.size() * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.x_sub = bxs; a.mix_prev = bmp; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.x_out = bxo4; a.n = n; a.row_splits = 1; a.exact_verify = true;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const bool okx = memcmp(bxo1.cpu(), bxo4.cpu(), 5120 * 4) == 0;
+  printf("HC exact_verify head n=%d vs n=1 token0 x_out bit-identical: %s\n", n, okx ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bxs, &bmp, &bsc, &bba, &bnw, &bxo1, &bxo4}) d.release(*b);
+  return okx;
+}
+
+// Default decode path: h_out aliases h_in, row_splits left at 0, with post + mixes + pre.
+static bool exact_vs_n1_inplace(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 4;
+  std::vector<float> h(n * 20480), xs(n * 5120), mp(n * 24);
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  r.fill_normal(xs.data(), xs.size(), 1.0f);
+  for (int t = 0; t < n; t++)
+    for (int j = 0; j < 24; j++) mp[t * 24 + j] = r.uniform(0.f, 0.5f);
+  Buffer bh = up(h), bxs = up(xs), bmp = up(mp), bfn = up(w.fn), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bmo1 = d.alloc(24 * 4), bxo1 = d.alloc(5120 * 4);
+  Buffer bho4 = d.alloc((size_t)n * 20480 * 4), bmo4 = d.alloc((size_t)n * 24 * 4), bxo4 = d.alloc((size_t)n * 5120 * 4);
+  std::vector<float> h_after;
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo1; a.x_out = bxo1; a.n = 1;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const float* p = (const float*)bh.cpu();
+  h_after.assign(p, p + 20480);
+  memcpy(bh.cpu(), h.data(), h.size() * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bho4; a.x_sub = bxs; a.mix_prev = bmp; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo4; a.x_out = bxo4; a.n = n; a.row_splits = 2; a.exact_verify = true;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const bool okh = memcmp(h_after.data(), bho4.cpu(), 20480 * 4) == 0;
+  const bool okm = memcmp(bmo1.cpu(), bmo4.cpu(), 24 * 4) == 0;
+  const bool okx = memcmp(bxo1.cpu(), bxo4.cpu(), 5120 * 4) == 0;
+  printf("HC exact_verify n=%d vs n=1 decode in-place bit-identical: h=%s mix=%s x=%s\n", n, okh ? "ok" : "FAIL",
+         okm ? "ok" : "FAIL", okx ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bxs, &bmp, &bfn, &bsc, &bba, &bnw, &bmo1, &bxo1, &bho4, &bmo4, &bxo4}) d.release(*b);
+  return okh && okm && okx;
+}
+
+// Actual decode layer-0 attention HC: no post, identity mix, in-place h, default row_splits (0).
+static bool exact_vs_n1_layer0_decode(const HcData& w, arch_test::Rng& r, const arch::Scratch& s) {
+  auto& d = Device::get();
+  const int n = 4;
+  std::vector<float> h(n * 20480), mi(24);
+  arch::fill_identity_mix(mi.data());
+  r.fill_normal(h.data(), h.size(), 0.7f);
+  Buffer bh = up(h), bmi = up(mi), bfn = up(w.fn), bsc = up(w.scale), bba = up(w.base), bnw = up(w.norm_w);
+  Buffer bmo1 = d.alloc(24 * 4), bxo1 = d.alloc(5120 * 4);
+  Buffer bmo4 = d.alloc((size_t)n * 24 * 4), bxo4 = d.alloc((size_t)n * 5120 * 4);
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.mix_prev = bmi; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo1; a.x_out = bxo1; a.n = 1;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  {
+    Enc e;
+    arch::HcStep a;
+    a.h_in = bh; a.h_out = bh; a.mix_prev = bmi; a.fn = bfn; a.scale = bsc; a.base = bba;
+    a.norm_w = bnw; a.mix_out = bmo4; a.x_out = bxo4; a.n = n; a.row_splits = 2; a.exact_verify = true;
+    a.broadcast_mix_prev = true;
+    arch::encode_hc_step(e, a, s);
+    e.wait();
+  }
+  const bool okm = memcmp(bmo1.cpu(), bmo4.cpu(), 24 * 4) == 0;
+  const bool okx = memcmp(bxo1.cpu(), bxo4.cpu(), 5120 * 4) == 0;
+  printf("HC exact_verify layer0 actual-decode-mix n=%d vs n=1 decode: mix=%s x=%s\n", n, okm ? "ok" : "FAIL",
+         okx ? "ok" : "FAIL");
+  for (Buffer* b : {&bh, &bmi, &bfn, &bsc, &bba, &bnw, &bmo1, &bxo1, &bmo4, &bxo4}) d.release(*b);
+  return okm && okx;
+}
+
 // Runs one hc_step for n tokens on GPU and CPU and compares.
 static bool run_case(const char* name, const HcData& w, int n, bool post, bool mixes, arch_test::Rng& r,
-                     const arch::Scratch& s, const std::vector<float>* h_given = nullptr, bool pre = true) {
+                     const arch::Scratch& s, const std::vector<float>* h_given = nullptr, bool pre = true,
+                     bool exact = false) {
   std::vector<float> h(n * 20480), xs(n * 5120), mp(n * 24);
   if (h_given) h = *h_given; else r.fill_normal(h.data(), h.size(), 0.7f);
   r.fill_normal(xs.data(), xs.size(), 1.0f);
@@ -51,12 +232,14 @@ static bool run_case(const char* name, const HcData& w, int n, bool post, bool m
   arch::HcStep a;
   a.h_in = bh; a.h_out = bho; a.x_sub = post ? bxs : Buffer{}; a.mix_prev = bmp;
   a.fn = mixes ? bfn : Buffer{}; a.scale = bsc; a.base = bba; a.mix_out = bmo; a.norm_w = bnw; a.x_out = pre ? bxo : Buffer{}; a.n = n;
+  a.exact_verify = exact;
+  if (exact) a.row_splits = 2;
   { Enc e; arch::encode_hc_step(e, a, s); e.wait(); }
   std::vector<float> rh(h.size()), rm(n * 24, 0.f), rx(n * 5120);
   for (int t = 0; t < n; t++)
     ref_arch::hc_step(&h[t * 20480], post ? &xs[t * 5120] : nullptr, &mp[t * 24], mixes ? w.fn.data() : nullptr,
                       w.scale.data(), w.base.data(), w.norm_w.data(), &rh[t * 20480], &rm[t * 24], pre ? &rx[t * 5120] : nullptr);
-  printf("%s (n=%d post=%d mixes=%d pre=%d)\n", name, n, post, mixes, pre);
+  printf("%s (n=%d post=%d mixes=%d pre=%d exact=%d)\n", name, n, post, mixes, pre, exact ? 1 : 0);
   bool ok = true;
   if (post) ok &= close("h_out", (float*)bho.cpu(), rh.data(), rh.size(), 1e-5f, 1e-5f);
   if (mixes) ok &= close("mix_out", (float*)bmo.cpu(), rm.data(), rm.size(), 2e-5f, 2e-4f);
@@ -163,6 +346,16 @@ int main() {
   }
   arch::options().hc_mode = 0;
   arch::options().hc_threads = 512;
+  // Regression: the multi-token exact-verify HC path (arch_hc_step_n) must match the CPU reference per token.
+  ok &= run_case("decode verify exact", w, 2, true, true, r, s, nullptr, true, true);
+  ok &= run_case("decode verify exact", w, 4, true, true, r, s, nullptr, true, true);
+  ok &= run_case("decode verify exact", w, 8, true, true, r, s, nullptr, true, true);
+  ok &= run_case("decode verify exact no-post", w, 4, false, true, r, s, nullptr, true, true);
+  ok &= exact_vs_n1(w, r, s);
+  ok &= exact_vs_n1_layer0(w, r, s);
+  ok &= exact_vs_n1_head(w, r, s);
+  ok &= exact_vs_n1_inplace(w, r, s);
+  ok &= exact_vs_n1_layer0_decode(w, r, s);
   ok &= run_chain(w, 12, r, s);
   for (int T : {128, 512, 1024}) { arch::options().hc_threads = T; ok &= stress(w, 300, r, s); }
   arch::options().hc_threads = 512;

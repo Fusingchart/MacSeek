@@ -144,11 +144,19 @@ bool try_sample_from_topk(const ds41::TopKOut& tk, int vocab, const server::GenP
 int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p,
                           std::mt19937_64& rng,
                           std::vector<std::pair<float, int32_t>>& cand,
-                          std::vector<float>& probs) {
+                          std::vector<float>& probs,
+                          std::vector<double>* pr_scratch) {
   if (vocab <= 0) return 0;
   int best = 0;
   for (int i = 1; i < vocab; i++) {
     if (lg[i] > lg[best]) best = i;
+  }
+  if (std::isnan(lg[best])) {
+    int found = -1;
+    for (int i = 0; i < vocab; i++) {
+      if (!std::isnan(lg[i]) && (found < 0 || lg[i] > lg[found])) found = i;
+    }
+    if (found >= 0) best = found;
   }
   if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
 
@@ -173,22 +181,22 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
     return best;
   }
 
-  cand.reserve(vocab);
-  double z_full = 0.0;
-  for (int i = 0; i < vocab; i++) {
-    if (std::isfinite(lg[i])) {
-      cand.push_back({lg[i], i});
-      z_full += std::exp(((double)lg[i] - (double)mx) * inv_t);
-    }
-  }
-  const int N = (int)cand.size();
-  if (N <= 0 || !(z_full > 0.0) || !std::isfinite(z_full)) return best;
-
   auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
     return a.first != b.first ? a.first > b.first : a.second < b.second;
   };
 
+  std::vector<double> pr_local;
+  std::vector<double>& pr = pr_scratch ? *pr_scratch : pr_local;
+
   if (p.top_k > 0) {
+    cand.reserve(vocab);
+    for (int i = 0; i < vocab; i++) {
+      if (std::isfinite(lg[i])) {
+        cand.push_back({lg[i], i});
+      }
+    }
+    const int N = (int)cand.size();
+    if (N <= 0) return best;
     const int K = std::min(p.top_k, N);
     if (K < N) {
       if (K > 256) {
@@ -201,14 +209,14 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
       std::sort(cand.begin(), cand.end(), cmp);
     }
     cand.resize(K);
-    std::vector<double> pr(K);
+    pr.resize(K);
     double z = 0.0;
     for (int i = 0; i < K; i++) {
       pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t);
       z += pr[i];
     }
     if (!(z > 0.0) || !std::isfinite(z)) return cand[0].second;
-    for (auto& x : pr) x /= z;
+    for (int i = 0; i < K; i++) pr[i] /= z;
     int keep = K;
     if (p.min_p > 0.0) {
       const double th = p.min_p * pr[0];
@@ -234,13 +242,55 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
     return cand[0].second;
   }
 
-  // p.top_k <= 0: start with top 4096 and expand until min_p cuts off, cumulative mass reaches top_p,
-  // or all N finite vocabulary tokens are included.
-  const double inv_z = 1.0 / z_full;
-  const double p0 = inv_z;  // cand[0].first == mx -> exp(0) / z_full
+  // p.top_k <= 0: compute z_full only when top_p < 1.0, pre-filter candidates in logit space when
+  // min_p > 0.0 using a conservative double margin, then expand from top 4096 until min_p cuts off,
+  // cumulative mass reaches top_p, or all surviving candidates are included.
+  const bool need_z_full = (p.top_p < 1.0);
+  const bool has_min_p = (p.min_p > 0.0);
+  const double margin = 1e-4 * std::max(1.0, std::fabs((double)mx));
+  const double min_p_logit_cut =
+      has_min_p ? ((double)mx + p.temperature * std::log(std::min(p.min_p, 1.0)) - margin)
+                : -INFINITY;
+
+  double z_full = 0.0;
+  if (need_z_full) {
+    if (has_min_p) {
+      for (int i = 0; i < vocab; i++) {
+        const float v = lg[i];
+        if (std::isfinite(v)) {
+          z_full += std::exp(((double)v - (double)mx) * inv_t);
+          if ((double)v >= min_p_logit_cut) {
+            cand.push_back({v, i});
+          }
+        }
+      }
+    } else {
+      cand.reserve(vocab);
+      for (int i = 0; i < vocab; i++) {
+        const float v = lg[i];
+        if (std::isfinite(v)) {
+          z_full += std::exp(((double)v - (double)mx) * inv_t);
+          cand.push_back({v, i});
+        }
+      }
+    }
+  } else {
+    for (int i = 0; i < vocab; i++) {
+      const float v = lg[i];
+      if (std::isfinite(v) && (double)v >= min_p_logit_cut) {
+        cand.push_back({v, i});
+      }
+    }
+  }
+
+  const int N = (int)cand.size();
+  if (N <= 0) return best;
+  if (need_z_full && (!(z_full > 0.0) || !std::isfinite(z_full))) return best;
+
+  const double inv_z = need_z_full ? (1.0 / z_full) : 1.0;
+  const double p0 = inv_z;  // cand[0].first == mx -> exp(0) * inv_z
   const double min_p_th = p.min_p * p0;
 
-  std::vector<double> pr;
   int prev_k = 0;
   int K = std::min(4096, N);
   int keep = 0;
@@ -263,13 +313,13 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
       pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t) * inv_z;
     }
     for (int i = prev_k; i < K; i++) {
-      if (p.min_p > 0.0 && i > 0 && pr[i] < min_p_th) {
+      if (has_min_p && i > 0 && pr[i] < min_p_th) {
         keep = i;
         done = true;
         break;
       }
       keep = i + 1;
-      if (p.top_p < 1.0) {
+      if (need_z_full) {
         acc_top_p += pr[i];
         if (acc_top_p >= p.top_p) {
           done = true;
@@ -300,6 +350,7 @@ CpuSampler::CpuSampler(int vocab, std::vector<int32_t> eog)
       rep_pos_(vocab_, -1),
       gen_cnt_(vocab_, 0) {
   cand_.reserve(vocab_);
+  pr_.reserve(std::min(vocab_, 4096));
 }
 
 void CpuSampler::begin_request(const std::vector<int32_t>& hist, const server::GenParams& p) {
@@ -381,9 +432,11 @@ void CpuSampler::apply_penalties(float* lg, int vocab, const server::GenParams& 
   if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
       p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1)) {
     const float rp = (float)p.repetition_penalty;
-    for (int32_t id : rep_active_) {
-      if (id >= 0 && id < vocab) {
-        lg[id] = lg[id] > 0 ? lg[id] / rp : lg[id] * rp;
+    if (std::isfinite(rp) && rp > 0.0f && rp != 1.0f) {
+      for (int32_t id : rep_active_) {
+        if (id >= 0 && id < vocab && std::isfinite(lg[id])) {
+          lg[id] = lg[id] > 0 ? lg[id] / rp : lg[id] * rp;
+        }
       }
     }
   }
@@ -404,11 +457,11 @@ int32_t CpuSampler::sample(std::vector<float>& lg, const server::GenParams& p, s
   const int V = (int)lg.size();
   if (V <= 0) return 0;
   apply_penalties(lg.data(), V, p);
-  return sample_logits_cpu(lg.data(), V, p, rng, cand_, probs_);
+  return sample_logits_cpu(lg.data(), V, p, rng, cand_, probs_, &pr_);
 }
 
 int32_t CpuSampler::sample_logits(const float* lg, int vocab, const server::GenParams& p, std::mt19937_64& rng) {
-  return sample_logits_cpu(lg, vocab, p, rng, cand_, probs_);
+  return sample_logits_cpu(lg, vocab, p, rng, cand_, probs_, &pr_);
 }
 
 }  // namespace ms::sample
