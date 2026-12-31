@@ -393,7 +393,7 @@ const MemStatus& Model::mem_base() const { return p_->mem_base; }
 
 bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
 
-Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
+Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
   std::string ext_engram_path;
@@ -915,7 +915,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     std::vector<uint32_t> hs((size_t)m * 48);
     std::unique_ptr<bool[]> bmask;
     if (mask_u8) {
-      bmask.reset(new bool[(size_t)m]);
+      bmask = std::make_unique<bool[]>((size_t)m);
       for (int t = 0; t < m; t++) bmask[t] = mask_u8[t] != 0;
     }
     EngramHasher::State next_st;
