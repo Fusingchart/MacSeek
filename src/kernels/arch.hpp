@@ -63,7 +63,7 @@ struct HcStep {
   Buffer mix_out;              // [n][24], must not alias mix_prev
   Buffer norm_w;               // [5120]
   Buffer x_out;                // [n][5120] F32 (empty: no FP32 hc_pre / RMSNorm write)
-  Buffer x_out16;              // [n][5120] F16 (optional, prefill arch_hc_post_pre_n only)
+  Buffer x_out16;              // [n][5120] F16 (optional, prefill arch_hc_post_pre_n_f16 only)
   int n = 1;
   int row_splits = 0;          // decode fused step: threadgroups per dim chunk (0 = Options::hc_row_splits). Needs
                                // h_out != h_in when there is an x_sub (falls back to 1 otherwise). Bit-identical.

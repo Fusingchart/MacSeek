@@ -84,6 +84,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   ARCH_PSO(p_step, "arch_hc_step");
   ARCH_PSO(p_fin, "arch_hc_step_finalize");
   ARCH_PSO(p_pp, "arch_hc_post_pre_n");
+  ARCH_PSO(p_pp_f16, "arch_hc_post_pre_n_f16");
   ARCH_PSO(p_mma, "arch_hc_mixes_mma");
   ARCH_PSO(p_rows, "arch_hc_mixes_rows");
   ARCH_PSO(p_mma32, "arch_hc_mixes_mma32");
@@ -138,7 +139,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
     return;
   }
   if (a.n > s.max_tokens) { fprintf(stderr, "arch: hc_step n=%d > scratch max_tokens %d\n", a.n, s.max_tokens); abort(); }
-  e.set_pipeline(p_pp);
+  e.set_pipeline(has_pre16 ? p_pp_f16 : p_pp);
   e.set_buffer(0, a.h_in);
   e.set_buffer(1, has_post ? a.h_out : s.dummy);
   e.set_buffer(2, or_dummy(a.x_sub, s));
@@ -147,7 +148,7 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   e.set_buffer(5, or_dummy(a.x_out, s));
   e.set_buffer(6, s.rstd);
   e.set_value(7, P);
-  e.set_buffer(8, or_dummy(a.x_out16, s));
+  if (has_pre16) e.set_buffer(8, a.x_out16);
   e.dispatch_groups(a.n, 1, 1, 512);
   if (!has_mixes) return;
   e.barrier();
