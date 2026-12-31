@@ -1,7 +1,9 @@
 // 200K-context decode test: random caches filled to depth, one decode token per layer of the stack
 // {0, 2, 3, 20, 21, 24} at positions 200000 and 262143 (max), GPU vs CPU reference. Also ACTQ=0 path at shallow depth.
 #include "attn_test_util.hpp"
+#include <cstdlib>
 #include <set>
+#include <string>
 
 using namespace at;
 
@@ -58,6 +60,28 @@ int main() {
         std::vector<int> gt((const int*)st.topk.cpu(), (const int*)st.topk.cpu() + 512);
         snprintf(msg, sizeof msg, "layer %d: top-512 identical to reference", g.L);
         check(gt == tk, msg);
+        if (A::uses_cand(g.L)) {
+          // Verify candidate-list decode parity for both MACSEEK_IDX_DEC_LIST_OPT=0 and 1.
+          const bool orig_opt = st.opt.dec_list_opt;
+          const char* prev_env = getenv("MACSEEK_IDX_DEC_LIST_OPT");
+          std::string prev_val = prev_env ? prev_env : "";
+          std::vector<int> gt_by_mode[2];
+          for (int mode = 0; mode <= 1; mode++) {
+            setenv("MACSEEK_IDX_DEC_LIST_OPT", mode ? "1" : "0", 1);
+            st.opt.dec_list_opt = A::Options::from_env().dec_list_opt;
+            check(st.opt.dec_list_opt == (mode != 0),
+                  mode ? "MACSEEK_IDX_DEC_LIST_OPT=1 parsed" : "MACSEEK_IDX_DEC_LIST_OPT=0 parsed");
+            Enc e_mode; A::encode_layer(e_mode, st, g.io(), pos, 1); e_mode.wait();
+            gt_by_mode[mode].assign((const int*)st.topk.cpu(), (const int*)st.topk.cpu() + 512);
+            snprintf(msg, sizeof msg, "layer %d (MACSEEK_IDX_DEC_LIST_OPT=%d): top-512 identical to reference", g.L, mode);
+            check(gt_by_mode[mode] == tk, msg);
+          }
+          snprintf(msg, sizeof msg, "layer %d: MACSEEK_IDX_DEC_LIST_OPT=1 bit-exact vs 0", g.L);
+          check(gt_by_mode[1] == gt_by_mode[0], msg);
+          if (prev_env) setenv("MACSEEK_IDX_DEC_LIST_OPT", prev_val.c_str(), 1);
+          else unsetenv("MACSEEK_IDX_DEC_LIST_OPT");
+          st.opt.dec_list_opt = orig_opt;
+        }
       }
       snprintf(msg, sizeof msg, "layer %d: out rel_rms %.2e rel_max %.2e", g.L, es.rel_rms(), es.rel_max());
       check(es.rel_rms() < 2e-3 && es.rel_max() < 2e-2, msg);

@@ -14,10 +14,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -155,7 +157,7 @@ int main() {
     CHECK(c.contains(0, 2) && c.contains(0, 3), "slots evicted while GPU command in flight");
     gate.signaledValue = 1;
     [cb waitUntilCompleted];
-    usleep(20000);   // completion handler runs on a Metal thread
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // completion handler runs on a Metal thread
     for (int i = 0; i < 120; i++) one(c, 0, 4 + (i % 28));
     CHECK(!c.contains(0, 2) || !c.contains(0, 3), "slots never released after GPU completion");
   }
@@ -383,7 +385,7 @@ int main() {
       return out.good();
     };
     std::string gp = std::string(tmp ? tmp : "/tmp") + "/ms_test_bad_experts_" + std::to_string((long long)getpid()) + ".gguf";
-    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {-1, 8}, {1, -4}}) {
+    for (auto [nl, ne] : std::vector<std::pair<int64_t, int64_t>>{{0, 8}, {1, 0}, {-1, 8}, {1, -4}}) {
       CHECK(make_layout_gguf(gp, nl, ne), "write bad expert layout gguf");
       ms::Gguf g(std::vector<std::string>{gp});
       bool threw = false;
