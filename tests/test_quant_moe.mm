@@ -147,8 +147,38 @@ int main() {
       printf("  bitwise q_mv_b %-5s (n=%d): %d/%d differ max_ulp=%d max_abs=%.2e %s\n", mq::type_name(qt), N, diff, N * R, maxu, maxd, diff ? "DIFF" : "BIT-EXACT");
       dev.release(bW); dev.release(bX); dev.release(bY1); dev.release(bYn);
     }
+    // Real attention shapes with block-diagonal groups (o_a: 8192x4096, groups=8) and a large-row matrix (q_b).
+    struct GroupCase { mq::QType t; int rows, cols, groups; };
+    const GroupCase gcases[] = {
+        {mq::QType::Q6_K, 8192, 4096, 8}, {mq::QType::Q5_K, 8192, 4096, 8},
+        {mq::QType::Q6_K, 32768, 1280, 1}, {mq::QType::Q5_K, 32768, 1280, 1},
+        {mq::QType::Q8_0, 1280, 5120, 1}, {mq::QType::Q8_0, 512, 5120, 1},
+        {mq::QType::Q5_K, 5120, 8192, 1}, {mq::QType::Q5_K, 25600, 6144, 1},
+        {mq::QType::Q5_K, 129280, 5120, 1}};
+    for (const auto& c : gcases) {
+      auto W = ref::random_blocks(c.t, (int64_t)c.rows * c.cols, 77);
+      const size_t xs = (size_t)c.cols * c.groups;
+      std::vector<float> X((size_t)N * xs); fill_r(X, 78);
+      ms::Buffer bW = dev.alloc(W.size()), bX = dev.alloc(X.size() * 4);
+      ms::Buffer bY1 = dev.alloc((size_t)N * c.rows * 4), bYn = dev.alloc((size_t)N * c.rows * 4);
+      memcpy(bW.cpu(), W.data(), W.size()); memcpy(bX.cpu(), X.data(), X.size() * 4);
+      {
+        ms::Enc e;
+        for (int t = 0; t < N; t++)
+          mq::encode_matvec(e, c.t, bW, c.rows, c.cols, bX.sub((size_t)t * xs * 4, xs * 4),
+                            bY1.sub((size_t)t * c.rows * 4, (size_t)c.rows * 4), false, c.groups);
+        mq::encode_matvec_exact_n(e, c.t, bW, c.rows, c.cols, bX, bYn, N, false, c.groups);
+        e.wait();
+      }
+      int diff = 0;
+      const uint32_t* u1 = (const uint32_t*)bY1.cpu(), *un = (const uint32_t*)bYn.cpu();
+      for (int i = 0; i < N * c.rows; i++) diff += u1[i] != un[i];
+      printf("  bitwise q_mv_b grouped %-5s [%d x %d g%d] (n=%d): %d/%d differ %s\n", mq::type_name(c.t), c.rows, c.cols,
+             c.groups, N, diff, N * c.rows, diff ? "DIFF" : "BIT-EXACT");
+      dev.release(bW); dev.release(bX); dev.release(bY1); dev.release(bYn);
+    }
     // Shared MoE verify
-    for (mq::QType qt : {mq::QType::Q6_K, mq::QType::Q8_0}) {
+    for (mq::QType qt : {mq::QType::Q6_K, mq::QType::Q5_K, mq::QType::Q8_0}) {
       auto G = ref::random_blocks(qt, (int64_t)I * D, 111);
       auto U = ref::random_blocks(qt, (int64_t)I * D, 112);
       auto Dn = ref::random_blocks(qt, (int64_t)D * I, 113);
@@ -181,8 +211,9 @@ int main() {
       dev.release(scr1); dev.release(scrn); dev.release(dummy);
     }
     // Routed MoE verify (with shared expert ids across tokens!)
-    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS, mq::QType::IQ2_S, mq::QType::IQ3_XXS, mq::QType::IQ3_S,
-                         mq::QType::Q1_0, mq::QType::Q2_K, mq::QType::Q3_K, mq::QType::Q4_K, mq::QType::MXFP4}) {
+    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ1_M, mq::QType::IQ2_XXS, mq::QType::IQ2_XS, mq::QType::IQ2_S,
+                         mq::QType::IQ3_XXS, mq::QType::IQ3_S, mq::QType::Q1_0, mq::QType::Q2_K, mq::QType::Q3_K,
+                         mq::QType::Q4_K, mq::QType::MXFP4}) {
       const int NU = 9;
       std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
       size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
