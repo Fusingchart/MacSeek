@@ -202,7 +202,7 @@ std::string lower_copy(std::string s) {
   return s;
 }
 
-bool read_resp(int fd, std::string& buf, Resp& r) {
+bool read_resp(int fd, std::string& buf, Resp& r, bool expect_body = true) {
   auto fill = [&]() {
     char tmp[8192];
     ssize_t k;
@@ -217,6 +217,10 @@ bool read_resp(int fd, std::string& buf, Resp& r) {
   r.headers = buf.substr(0, he);
   r.status = r.headers.size() >= 12 ? atoi(r.headers.c_str() + 9) : 0;
   buf.erase(0, he + 4);
+  if (!expect_body) {
+    r.body.clear();
+    return true;
+  }
   std::string lh = lower_copy(r.headers);
   if (lh.find("transfer-encoding: chunked") != std::string::npos) {
     r.body.clear();
@@ -242,6 +246,25 @@ bool read_resp(int fd, std::string& buf, Resp& r) {
   return true;
 }
 
+Resp http_req_hdr(int port, const std::string& method, const std::string& path,
+                  const std::vector<std::pair<std::string, std::string>>& hdrs,
+                  const std::string& body = "") {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+  for (const auto& kv : hdrs) req += kv.first + ": " + kv.second + "\r\n";
+  if (!body.empty()) {
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  req += "\r\n" + body;
+  server::send_all(fd, req.data(), req.size());
+  std::string buf;
+  read_resp(fd, buf, r);
+  ::close(fd);
+  return r;
+}
+
 Resp http_req(int port, const std::string& method, const std::string& path, const std::string& body = "") {
   Resp r;
   int fd = connect_to(port);
@@ -251,7 +274,7 @@ Resp http_req(int port, const std::string& method, const std::string& path, cons
                     "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
   server::send_all(fd, req.data(), req.size());
   std::string buf;
-  read_resp(fd, buf, r);
+  read_resp(fd, buf, r, method != "HEAD");
   ::close(fd);
   return r;
 }
@@ -536,12 +559,13 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     CHECK(srv.start());
     int port = srv.port();
 
-    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH)
+    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH, no Content-Length)
     Resp opt = http_req(port, "OPTIONS", "/v1/chat/completions");
     CHECK_EQ(opt.status, 204);
     std::string lh = lower_copy(opt.headers);
     CHECK(lh.find("access-control-allow-origin") == std::string::npos);
     CHECK(lh.find("access-control-allow-headers: *") == std::string::npos);
+    CHECK(lh.find("content-length") == std::string::npos);
     CHECK(opt.body.empty());
 
     // Missing UI -> 404 on / and /index.html
@@ -634,13 +658,118 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
       CHECK_EQ(json::parse_or_null(pa.body)["choices"][0]["text"].str(), std::string("ok"));
     }
 
-    // 405 Method Not Allowed on wrong verbs
-    CHECK_EQ(http_req(port, "POST", "/v1/models").status, 405);
-    CHECK_EQ(http_req(port, "POST", "/models").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/v1/chat/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/chat/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/v1/completions").status, 405);
-    CHECK_EQ(http_req(port, "GET", "/completions").status, 405);
+    // 405 Method Not Allowed on wrong verbs, with RFC 9110 Allow header
+    auto check_405 = [&](const std::string& method, const std::string& path, const std::string& expected_allow) {
+      Resp r = http_req(port, method, path);
+      CHECK_EQ(r.status, 405);
+      std::string lh = lower_copy(r.headers);
+      CHECK(lh.find("allow: " + lower_copy(expected_allow)) != std::string::npos);
+    };
+    for (const char* path : {"/health", "/v1/health", "/stats", "/v1/stats", "/props", "/v1/props",
+                             "/v1/models", "/models"}) {
+      check_405("POST", path, "GET, HEAD, OPTIONS");
+    }
+    for (const char* path : {"/v1/tokenize", "/tokenize", "/v1/chat/completions", "/chat/completions",
+                             "/v1/completions", "/completions"}) {
+      check_405("GET", path, "POST, OPTIONS");
+      check_405("HEAD", path, "POST, OPTIONS");
+    }
+
+    // Pipelined HEAD /health followed by GET /v1/models on one keep-alive socket:
+    // HEAD must send Content-Length and zero body bytes so keep-alive framing stays synchronized.
+    {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string reqs = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                         "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, reqs.data(), reqs.size()));
+      std::string buf;
+      Resp r1, r2;
+      CHECK(read_resp(fd, buf, r1, false));
+      CHECK_EQ(r1.status, 200);
+      CHECK(lower_copy(r1.headers).find("content-length: 16") != std::string::npos);
+      CHECK(r1.body.empty());
+      CHECK(read_resp(fd, buf, r2, true));
+      CHECK_EQ(r2.status, 200);
+      CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+      auto mj = json::parse_or_null(r2.body);
+      CHECK_EQ(mj["object"].str(), std::string("list"));
+      CHECK_EQ(mj["data"][0]["id"].str(), std::string("route-model"));
+      ::close(fd);
+    }
+
+    // HEAD on /stats, /props, /v1/models, and error routes (/nonexistent, /v1/chat/completions):
+    // verify zero body bytes on the wire and matching Content-Length.
+    auto check_head_zero_body = [&](const std::string& path, int expected_status,
+                                    const std::string& expected_extra_hdr = "",
+                                    size_t expected_cl = 0) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string req = "HEAD " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, req.data(), req.size()));
+      std::string buf;
+      Resp r;
+      CHECK(read_resp(fd, buf, r, false));
+      // Drain until EOF; a compliant HEAD response must send zero bytes after \r\n\r\n.
+      char tmp[1024];
+      ssize_t k;
+      while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0 || (k < 0 && errno == EINTR)) {
+        if (k > 0) buf.append(tmp, (size_t)k);
+      }
+      ::close(fd);
+      CHECK_EQ(r.status, expected_status);
+      CHECK(buf.empty());
+      std::string lh = lower_copy(r.headers);
+      size_t p = lh.find("content-length:");
+      CHECK(p != std::string::npos);
+      size_t cl = strtoul(lh.c_str() + p + 15, nullptr, 10);
+      if (expected_cl > 0) {
+        CHECK_EQ(cl, expected_cl);
+      } else {
+        CHECK(cl > 0);
+      }
+      if (!expected_extra_hdr.empty()) {
+        CHECK(lh.find(lower_copy(expected_extra_hdr)) != std::string::npos);
+      }
+    };
+    for (const char* path : {"/health", "/v1/health", "/stats", "/v1/stats", "/props", "/v1/props",
+                             "/v1/models", "/models"}) {
+      Resp gr = http_req(port, "GET", path);
+      CHECK_EQ(gr.status, 200);
+      check_head_zero_body(path, 200, "", gr.body.size());
+    }
+    check_head_zero_body("/nonexistent", 404);
+    check_head_zero_body("/v1/chat/completions", 405, "allow: post, options");
+
+    // HEAD read-error paths in serve_conn() (413 oversized Content-Length, 501 Transfer-Encoding)
+    // must also emit zero body bytes on the wire.
+    auto check_raw_head_zero_body = [&](const std::string& raw_req, int expected_status) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      CHECK(server::send_all(fd, raw_req.data(), raw_req.size()));
+      std::string buf;
+      Resp r;
+      CHECK(read_resp(fd, buf, r, false));
+      char tmp[1024];
+      ssize_t k;
+      while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0 || (k < 0 && errno == EINTR)) {
+        if (k > 0) buf.append(tmp, (size_t)k);
+      }
+      ::close(fd);
+      CHECK_EQ(r.status, expected_status);
+      CHECK(buf.empty());
+      std::string lh = lower_copy(r.headers);
+      size_t p = lh.find("content-length:");
+      CHECK(p != std::string::npos);
+      CHECK(strtoul(lh.c_str() + p + 15, nullptr, 10) > 0);
+    };
+    check_raw_head_zero_body(
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(cfg.max_body_bytes + 1) + "\r\nConnection: close\r\n\r\n",
+        413);
+    check_raw_head_zero_body(
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        501);
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);
@@ -648,7 +777,116 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     srv.stop();
   }
 
-  // 2. Server with valid temp ui_path -> GET / and GET /index.html return 200 with HTML content
+  // 1b. Scoped CORS preflight header validation, fallback, disallowed origin, and keep-alive reuse after 204
+  {
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.ui_path = "";
+    cfg.cors_origins = {"https://app.example"};
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    // Allowlisted preflight with SDK headers (x-stainless-*) + case-insensitive deduplication
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            "Authorization, Content-Type, x-stainless-os, x-stainless-lang, X-Stainless-OS"}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+      CHECK(opt.headers.find(
+                "Access-Control-Allow-Headers: Authorization, Content-Type, x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+      CHECK(opt.body.empty());
+    }
+
+    // Malformed token filtering: drop '*', spaces, empty tokens, and keep valid tokens
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            " , *, x-stainless-os, bad header, x-foo*bar, (paren), x-stainless-lang , "}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(opt.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+    }
+
+    // All-invalid or overlong requested headers fall back to Authorization, Content-Type
+    {
+      Resp inv = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"},
+                               {"Access-Control-Request-Headers", "*, bad header, (invalid)"}});
+      CHECK_EQ(inv.status, 204);
+      CHECK(inv.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(inv.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(inv.headers).find("content-length") == std::string::npos);
+
+      std::string overlong(5000, 'a');
+      Resp big = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"}, {"Access-Control-Request-Headers", overlong}});
+      CHECK_EQ(big.status, 204);
+      CHECK(big.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(lower_copy(big.headers).find("content-length") == std::string::npos);
+    }
+
+    // Disallowed origin: no ACAO/ACAH/ACAM, Vary: Origin, and no Content-Length on 204
+    {
+      Resp bad = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://evil.example"},
+                               {"Access-Control-Request-Headers", "x-stainless-os, x-stainless-lang"}});
+      CHECK_EQ(bad.status, 204);
+      std::string lh = lower_copy(bad.headers);
+      CHECK(lh.find("access-control-allow-origin") == std::string::npos);
+      CHECK(lh.find("access-control-allow-headers") == std::string::npos);
+      CHECK(lh.find("access-control-allow-methods") == std::string::npos);
+      CHECK(bad.headers.find("Vary: Origin\r\n") != std::string::npos);
+      CHECK(lh.find("content-length") == std::string::npos);
+      CHECK(bad.body.empty());
+    }
+
+    // Keep-alive reuse after 204 No Content (without Content-Length) followed by GET /health
+    {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string raw =
+          "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Origin: https://app.example\r\n"
+          "Access-Control-Request-Headers: x-stainless-os, x-stainless-lang\r\n\r\n"
+          "GET /health HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Connection: close\r\n\r\n";
+      server::send_all(fd, raw.data(), raw.size());
+      std::string buf;
+      Resp r1, r2;
+      CHECK(read_resp(fd, buf, r1) && r1.status == 204);
+      std::string lh1 = lower_copy(r1.headers);
+      CHECK(lh1.find("connection: keep-alive") != std::string::npos);
+      CHECK(lh1.find("content-length") == std::string::npos);
+      CHECK(r1.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(r1.body.empty());
+
+      CHECK(read_resp(fd, buf, r2) && r2.status == 200);
+      CHECK(lower_copy(r2.headers).find("connection: close") != std::string::npos);
+      CHECK_EQ(json::parse_or_null(r2.body)["status"].str(), std::string("ok"));
+      ::close(fd);
+    }
+
+    srv.stop();
+  }
+
+  // 2. Server with valid temp ui_path -> GET/HEAD / and /index.html return 200 with HTML content
   {
     std::string ui_file = "/tmp/macseek_test_ui_" + std::to_string((long)getpid()) + ".html";
     const std::string html = "<!doctype html><html><body>MacSeek Test UI</body></html>";
@@ -676,10 +914,62 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
       CHECK(lh.find("content-type: text/html; charset=utf-8") != std::string::npos);
       CHECK(lh.find("cache-control: no-store") != std::string::npos);
       CHECK_EQ(r.body, html);
+
+      // HEAD on / and /index.html returns 200 with matching Content-Length and zero body bytes
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string hreq = std::string("HEAD ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+      CHECK(server::send_all(fd, hreq.data(), hreq.size()));
+      std::string buf;
+      Resp hr;
+      CHECK(read_resp(fd, buf, hr, false));
+      char tmp[1024];
+      ssize_t k;
+      while ((k = ::recv(fd, tmp, sizeof tmp, 0)) > 0 || (k < 0 && errno == EINTR)) {
+        if (k > 0) buf.append(tmp, (size_t)k);
+      }
+      ::close(fd);
+      CHECK_EQ(hr.status, 200);
+      CHECK(buf.empty());
+      std::string hlh = lower_copy(hr.headers);
+      CHECK(hlh.find("content-type: text/html; charset=utf-8") != std::string::npos);
+      CHECK(hlh.find("content-length: " + std::to_string(html.size())) != std::string::npos);
     }
 
-    // Non-GET to / falls through to 404
-    CHECK_EQ(http_req(port, "POST", "/").status, 404);
+    // Non-GET/HEAD to / and /index.html returns 405 with Allow header
+    for (const char* path : {"/", "/index.html"}) {
+      Resp pr = http_req(port, "POST", path);
+      CHECK_EQ(pr.status, 405);
+      CHECK(lower_copy(pr.headers).find("allow: get, head, options") != std::string::npos);
+    }
+
+    srv.stop();
+  }
+
+  // 2b. HEAD on auth-protected route without API key returns 401 with zero body bytes
+  {
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.api_key = "secret-key";
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string reqs = "HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                       "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, reqs.data(), reqs.size()));
+    std::string buf;
+    Resp r1, r2;
+    CHECK(read_resp(fd, buf, r1, false));
+    CHECK_EQ(r1.status, 401);
+    CHECK(lower_copy(r1.headers).find("www-authenticate: bearer") != std::string::npos);
+    CHECK(read_resp(fd, buf, r2, false));
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+    ::close(fd);
 
     srv.stop();
   }
@@ -1490,6 +1780,211 @@ void test_multimodal_guards(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 7: HTTP/1.0 unchunked SSE vs HTTP/1.1 chunked SSE framing
+// ---------------------------------------------------------------------------------------------------------------
+void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
+  auto send_raw_until_eof = [](int port, const std::string& raw_req,
+                               std::string& out_headers, std::string& out_raw_body, bool& eof_reached) {
+    out_headers.clear();
+    out_raw_body.clear();
+    eof_reached = false;
+    int fd = connect_to(port);
+    if (fd < 0) return false;
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (!server::send_all(fd, raw_req.data(), raw_req.size())) {
+      ::close(fd);
+      return false;
+    }
+    std::string wire;
+    char tmp[4096];
+    while (true) {
+      ssize_t k;
+      do { k = ::recv(fd, tmp, sizeof tmp, 0); } while (k < 0 && errno == EINTR);
+      if (k == 0) { eof_reached = true; break; }
+      if (k < 0) break;
+      wire.append(tmp, (size_t)k);
+    }
+    ::close(fd);
+    size_t he = wire.find("\r\n\r\n");
+    if (he == std::string::npos) return false;
+    out_headers = wire.substr(0, he);
+    out_raw_body = wire.substr(he + 4);
+    return true;
+  };
+
+  auto check_unchunked_sse_body = [](const std::string& raw_body, bool allow_keepalive) {
+    CHECK(!raw_body.empty());
+    CHECK(raw_body.find("\r\n") == std::string::npos);
+    CHECK(raw_body.find("0\r\n\r\n") == std::string::npos);
+    const std::string done_tail = "data: [DONE]\n\n";
+    CHECK(raw_body.size() >= done_tail.size() &&
+          raw_body.compare(raw_body.size() - done_tail.size(), done_tail.size(), done_tail) == 0);
+    size_t pos = 0;
+    while (pos < raw_body.size()) {
+      size_t end = raw_body.find("\n\n", pos);
+      CHECK(end != std::string::npos);
+      if (end == std::string::npos) break;
+      std::string frame = raw_body.substr(pos, end - pos);
+      bool ok_frame = (frame.rfind("data: ", 0) == 0) || (allow_keepalive && frame == ": keepalive");
+      CHECK(ok_frame);
+      pos = end + 2;
+    }
+  };
+
+  MockBackend be(tk);
+  be.set_reply_text("hello world");
+
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  const std::string chat_body = make_chat_req("hi", "chat", true).dump();
+  const std::string cmpl_body = R"({"prompt":"hi","stream":true})";
+
+  // 1. HTTP/1.0 SSE on /v1/chat/completions and /v1/completions (with and without Connection: keep-alive)
+  for (bool is_chat : {true, false}) {
+    const std::string path = is_chat ? "/v1/chat/completions" : "/v1/completions";
+    const std::string& body = is_chat ? chat_body : cmpl_body;
+    for (const char* conn_hdr : {"", "Connection: keep-alive\r\n"}) {
+      std::string raw_req = "POST " + path + " HTTP/1.0\r\nHost: 127.0.0.1\r\n" + std::string(conn_hdr) +
+                            "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                            "\r\n\r\n" + body;
+      std::string hdrs, raw_body;
+      bool eof = false;
+      CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
+      CHECK(eof);
+      CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+      std::string lh = lower_copy(hdrs);
+      CHECK(lh.find("content-type: text/event-stream") != std::string::npos);
+      CHECK(lh.find("transfer-encoding") == std::string::npos);
+      CHECK(lh.find("connection: close") != std::string::npos);
+      check_unchunked_sse_body(raw_body, false);
+
+      bool done = false;
+      auto ev = parse_sse(raw_body, &done);
+      CHECK(done);
+      std::string text, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        if (is_chat) text += e["choices"][0]["delta"]["content"].as_string();
+        else text += e["choices"][0]["text"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(text, std::string("hello world"));
+      CHECK_EQ(fin, std::string("stop"));
+    }
+  }
+
+  // 2. HTTP/1.0 SSE with Finish::Error mid-stream and Connection: keep-alive still closes cleanly at EOF
+  be.set_reply_text("partial", server::Finish::Error, /*append_eos=*/false);
+  for (bool is_chat : {true, false}) {
+    const std::string path = is_chat ? "/v1/chat/completions" : "/v1/completions";
+    const std::string& body = is_chat ? chat_body : cmpl_body;
+    std::string raw_req = "POST " + path +
+                          " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+    std::string hdrs, raw_body;
+    bool eof = false;
+    CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
+    CHECK(eof);
+    CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+    std::string lh = lower_copy(hdrs);
+    CHECK(lh.find("transfer-encoding") == std::string::npos);
+    CHECK(lh.find("connection: close") != std::string::npos);
+    check_unchunked_sse_body(raw_body, false);
+    bool done = false;
+    auto ev = parse_sse(raw_body, &done);
+    CHECK(done && !ev.empty());
+    CHECK_EQ(ev.back()["error"]["type"].as_string(), std::string("server_error"));
+  }
+
+  // 3. HTTP/1.1 SSE keeps chunked transfer encoding and supports keep-alive reuse on both endpoints
+  be.set_reply_text("hello world");
+  for (bool is_chat : {true, false}) {
+    const std::string path = is_chat ? "/v1/chat/completions" : "/v1/completions";
+    const std::string& body = is_chat ? chat_body : cmpl_body;
+
+    // Raw wire verification with Connection: close
+    std::string raw_req = "POST " + path +
+                          " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+    std::string hdrs, raw_body;
+    bool eof = false;
+    CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
+    CHECK(eof);
+    CHECK(hdrs.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+    std::string lh = lower_copy(hdrs);
+    CHECK(lh.find("transfer-encoding: chunked") != std::string::npos);
+    CHECK(lh.find("connection: close") != std::string::npos);
+    CHECK(raw_body.find("\r\ndata: ") != std::string::npos);
+    const std::string term = "0\r\n\r\n";
+    CHECK(raw_body.size() >= term.size() &&
+          raw_body.compare(raw_body.size() - term.size(), term.size(), term) == 0);
+
+    // Keep-alive reuse: HTTP/1.1 chunked SSE stream followed by GET /health on the same socket
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string ka_req = "POST " + path +
+                         " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                         "Content-Type: application/json\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\n\r\n" + body +
+                         "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, ka_req.data(), ka_req.size()));
+    std::string buf;
+    Resp r1, r2;
+    CHECK(read_resp(fd, buf, r1));
+    CHECK_EQ(r1.status, 200);
+    CHECK(lower_copy(r1.headers).find("transfer-encoding: chunked") != std::string::npos);
+    CHECK(lower_copy(r1.headers).find("connection: keep-alive") != std::string::npos);
+    bool done = false;
+    auto ev = parse_sse(r1.body, &done);
+    CHECK(done && !ev.empty());
+    CHECK(read_resp(fd, buf, r2));
+    CHECK_EQ(r2.status, 200);
+    ::close(fd);
+  }
+
+  srv.stop();
+
+  // 4. HTTP/1.0 SSE keepalive heartbeat comments are also emitted unchunked
+  {
+    MockBackend kbe(tk);
+    kbe.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                         const std::function<bool(int32_t)>& emit) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(160));
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+    server::ServerConfig kcfg;
+    kcfg.host = "127.0.0.1";
+    kcfg.port = 0;
+    kcfg.sse_keepalive_ms = 50;
+    server::Server ksrv(tk, kbe, kcfg);
+    CHECK(ksrv.start());
+    std::string raw_req = "POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
+    std::string hdrs, raw_body;
+    bool eof = false;
+    CHECK(send_raw_until_eof(ksrv.port(), raw_req, hdrs, raw_body, eof));
+    CHECK(eof);
+    CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+    CHECK(lower_copy(hdrs).find("transfer-encoding") == std::string::npos);
+    CHECK(raw_body.find(": keepalive\n\n") != std::string::npos);
+    check_unchunked_sse_body(raw_body, true);
+    ksrv.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1501,6 +1996,7 @@ int main() {
   test_chat_streaming_and_protocol(*tk);
   test_completions_validation(*tk);
   test_multimodal_guards(*tk);
+  test_http10_and_http11_sse_framing(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

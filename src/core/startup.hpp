@@ -39,7 +39,7 @@ void router_f32_to_bf16(const uint32_t* const* layer_srcs, uint16_t* dst_all, in
                         bool parallel = true, int max_threads = 0);
 void bf16_to_f32_layer(const uint16_t* src, uint32_t* dst, size_t n_el);
 
-// IEEE-754 binary32 -> binary16 bit conversion (hardware __fp16 on Apple Silicon, bit-exact RNE fallback elsewhere).
+// IEEE-754 binary32 -> binary16 bit conversion (ISO _Float16 when supported, bit-exact RNE fallback elsewhere).
 uint16_t f32_to_f16_bits(float v);
 
 // Quantize one [rows x cols] F32 or BF16 router matrix into Q4_0 (18 B / 32 elems) or Q8_0 (34 B / 32 elems) blocks.
@@ -50,6 +50,12 @@ void router_quantize_pred(const float* const* layer_srcs, uint8_t* dst_all, int 
 void router_quantize_pred_mixed(const void* const* layer_srcs, const uint8_t* layer_is_bf16, uint8_t* dst_all,
                                 int n_layers, int rows, int cols, bool pred_q4, bool parallel = true,
                                 int max_threads = 0);
+// Single-pass F32 router preparation: checks BF16 exactness, writes BF16 slices to bf16_dst_all (if non-null and
+// still BF16-exact), and quantizes pred_w (Q4_0 or Q8_0) to pred_dst_all in one cache-resident pass per layer.
+// Returns true iff all layers are BF16-exact (0-ULP byte-exact with the 3-pass sequence).
+bool router_prepare_weights(const float* const* layer_srcs, uint16_t* bf16_dst_all, uint8_t* pred_dst_all,
+                            int n_layers, int rows, int cols, bool pred_q4, bool parallel = true,
+                            int max_threads = 0);
 
 // Map a routed-expert GType to its Metal kernel suffix (e.g. GType::MXFP4 -> "mxfp4"), or nullptr if unsupported.
 const char* routed_quant_kernel_name(GType t);
