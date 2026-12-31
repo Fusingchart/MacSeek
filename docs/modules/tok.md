@@ -168,7 +168,7 @@ option (sets `MACSEEK_ENGRAM` for external standalone Engram tables).
 macseek tokenize    [-m GGUF] (-p TEXT | -f FILE | --stdin) [--no-parse-special] [--bos] [--pieces] [--count] [--bench N]
 macseek detok       [-m GGUF] (IDS... | -f FILE | --stdin) [--no-special] [--stream]
 macseek chat-format [-m GGUF] (-f REQ.json | --stdin) [--thinking-mode M] [--effort E] [--no-drop-thinking] [--no-gen-prompt] [--ids] [--batch]
-macseek serve       [-m GGUF] [--mmproj GGUF] [--engram GGUF] [--spec K] [--host H] [--port P] [--max-tokens N] [--ui PATH] [--model-id ID] [--api-key KEY] [--cors-origin ORIGIN] [--echo]
+macseek serve       [-m GGUF] [--mmproj GGUF] [--engram GGUF] [--spec K] [--host H] [--port P] [--max-tokens N] [--ui PATH] [--model-id ID] [--api-key KEY] [--cors-origin ORIGIN] [--allowed-hosts HOST] [--echo]
 macseek gen         (-p TEXT | --ids FILE) [--chat] [-n N] [--temp T] [--ignore-eos] [--spec K] [--state FILE] [--quiet] [--out FILE] [--stats]
 macseek bench       --ids FILE [--state FILE] [--decode N] [--prefill N] [--warm N] [--verify-exact K] [--spec K] [--spec-bigram 0|1] [--spec-byte 0|1] [--warm-ctrl 0|1] [--verify K] [--save-routing FILE] [--stats]
 macseek logits      --ids FILES --out FILES [--decode K] [--stats]

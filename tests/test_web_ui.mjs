@@ -447,7 +447,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "storage-import-notice", "storage-import-notice-text", "storage-import-notice-close",
     "storage-import-confirm", "storage-import-confirm-text",
     "storage-import-confirm-ok", "storage-import-confirm-cancel",
-    "f-api-key", "api-key-err", "api-base", "api-curl",
+    "f-api-key", "api-key-err", "api-base", "api-curl", "seg-format",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -476,6 +476,12 @@ function createHarness(initialMsgs = [], opts = {}) {
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
+  const segFormatBtns = ["text", "json_object", "json_schema"].map((v) => {
+    const b = new MockElement("button");
+    b.dataset.v = v;
+    return b;
+  });
+  byId.get("seg-format").append(...segFormatBtns);
 
   const storage = new Map();
   if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
@@ -520,6 +526,9 @@ function createHarness(initialMsgs = [], opts = {}) {
     querySelectorAll: (sel) => {
       if (sel === "#sidebar-tabs button[role='tab']" || sel === "#sidebar-tabs button") {
         return [byId.get("tab-btn-settings"), byId.get("tab-btn-engine")];
+      }
+      if (sel === "#seg-format button") {
+        return segFormatBtns;
       }
       return [];
     },
@@ -641,7 +650,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1636,8 +1645,9 @@ test("error responses parse JSON error.message, promote finish_reason=error, and
   assert.equal(h4.api.getMsgs()[1].errorOverflow, true);
 });
 
-test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
-  // 1) Mid-think continuation (!content && reasoning)
+test("CONTINUE preserves thinking_mode and prior reasoning and routes post-think continuations into content", async () => {
+  // 1) Empty-content thinking continuation (!content && reasoning):
+  //    Prompt already closed </think>, so both delta.content and fallback delta.reasoning_content route into a.content.
   const h1 = createHarness([
     { role: "user", content: "Solve puzzle" },
     { role: "assistant", content: "", reasoning: "Step 1...", meta: { finish: "length" } },
@@ -1648,9 +1658,10 @@ test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and po
     if (String(url).endsWith("/v1/chat/completions")) {
       sentBody1 = JSON.parse(opts.body);
       return makeSseResponse([
-        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Step 2." } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Fallback " } }] })}\n\n`,
         `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: 42" } }] })}\n\n`,
-        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1_0", type: "function", function: { name: "verify", arguments: "{\"n\":42}" } }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
         `data: [DONE]\n\n`,
       ]);
     }
@@ -1662,8 +1673,11 @@ test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and po
   assert.equal(sentBody1.chat_template_kwargs.add_generation_prompt, false);
   assert.equal(sentBody1.messages[1].wo_eos, true);
   assert.equal(sentBody1.messages[1].reasoning_content, "Step 1...");
-  assert.equal(a1.reasoning, "Step 1... Step 2.");
-  assert.equal(a1.content, "Answer: 42");
+  assert.equal(a1.reasoning, "Step 1...");
+  assert.equal(a1.content, "Fallback Answer: 42");
+  assert.equal(a1.tool_calls.length, 1);
+  assert.equal(a1.tool_calls[0].function.name, "verify");
+  assert.equal(a1.meta.finish, "tool_calls");
 
   // 2) Post-think continuation (content non-empty && reasoning present)
   const h2 = createHarness([
@@ -4346,6 +4360,136 @@ test("saved vision chat blocks submit when vision_loaded is false and clears on 
   assert.equal(h.api.getMsgs().length, 0);
   assert.equal(h.byId.get("send").disabled, false, "#send must be enabled in a fresh text-only chat");
   assert.equal(h.byId.get("attach-err").classList.contains("show"), false, "#attach-err must clear on fresh chat");
+});
+
+test("multimodal budgeting strips base64 from /v1/tokenize, includes staged images & response_format, and redacts #api-curl", async () => {
+  const h = createHarness();
+  const tokenizeBodies = [];
+  const chatBodies = [];
+  const fakePngDataUrl = "data:image/png;base64," + "A".repeat(4096);
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true, modalities: { vision: true } }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      tokenizeBodies.push(opts.body);
+      const parsed = JSON.parse(opts.body);
+      let n = 10;
+      for (const m of parsed.messages || []) {
+        if (Array.isArray(m.content)) {
+          for (const b of m.content) {
+            if (b.type === "image_url" && b.image_url && b.image_url.width) n += 184;
+            if (b.type === "text") n += b.text.length;
+          }
+        } else if (typeof m.content === "string") {
+          n += m.content.length;
+        }
+      }
+      if (parsed.response_format) n += JSON.stringify(parsed.response_format).length;
+      return { ok: true, json: async () => ({ count: n, context_max: 4096, remaining: Math.max(0, 4096 - n) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatBodies.push(opts.body);
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  // Add a historical multimodal user turn and a staged image.
+  h.api.addNode(null, {
+    role: "user",
+    content: "first turn",
+    images: [{ id: 1, name: "hist.png", type: "image/png", bytes: 3000, width: 64, height: 64, dataUrl: fakePngDataUrl }],
+  });
+  h.api.setStaged([
+    { id: 2, name: "staged.png", type: "image/png", bytes: 3000, width: 128, height: 96, dataUrl: fakePngDataUrl },
+  ]);
+
+  // Switch output format to json_schema -> triggers immediate scheduleBudget(true) and updateCurl().
+  const fmtBtn = h.byId.get("seg-format").querySelectorAll("button").find((b) => b.dataset.v === "json_schema");
+  assert.ok(fmtBtn, "Expected json_schema format button");
+  fmtBtn.click();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeBodies.length >= 1, "Expected /v1/tokenize call after switching format");
+  const lastTokRaw = tokenizeBodies[tokenizeBodies.length - 1];
+  assert.ok(!lastTokRaw.includes("data:image/"), "/v1/tokenize payload must contain zero data:image/ base64 strings");
+  assert.ok(lastTokRaw.length < 1024, `Expected compact /v1/tokenize payload (< 1024 B), got ${lastTokRaw.length}`);
+  const lastTok = JSON.parse(lastTokRaw);
+  assert.equal(lastTok.response_format?.type, "json_schema", "/v1/tokenize must include response_format");
+  const imgBlocks = lastTok.messages.flatMap((m) => Array.isArray(m.content) ? m.content.filter((b) => b.type === "image_url") : []);
+  assert.equal(imgBlocks.length, 2, "Both historical and staged images must be serialized as dimension blocks");
+  assert.deepEqual(imgBlocks[0].image_url, { width: 64, height: 64 });
+  assert.deepEqual(imgBlocks[1].image_url, { width: 128, height: 96 });
+
+  // #api-curl must redact both images cleanly in code textContent and dataset.copy.
+  h.api.updateCurl();
+  const curlEl = h.byId.get("api-curl");
+  const curlCmd = curlEl.dataset.copy;
+  assert.ok(!curlCmd.includes("A".repeat(64)), "#api-curl must not contain raw base64 bytes");
+  assert.ok(curlCmd.includes("data:image/png;base64,<REDACTED_IMAGE_1_64x64>"), "Expected redacted placeholder for image 1");
+  assert.ok(curlCmd.includes("data:image/png;base64,<REDACTED_IMAGE_2_128x96>"), "Expected redacted placeholder for image 2");
+  assert.equal(curlEl.querySelector("code").textContent, curlCmd);
+
+  // Actual buildBody() for /v1/chat/completions must preserve full base64 dataUrl.
+  const fullBody = h.api.buildBody();
+  const fullImgBlocks = fullBody.messages.flatMap((m) => Array.isArray(m.content) ? m.content.filter((b) => b.type === "image_url") : []);
+  assert.equal(fullImgBlocks[0].image_url.url, fakePngDataUrl);
+
+  // Editing #schema-body updates draft key and schedules budget recalculation.
+  const keyBefore = h.api.computeDraftKey();
+  const schemaBody = h.byId.get("schema-body");
+  schemaBody.value = '{"type":"object","properties":{"title":{"type":"string"}}}';
+  schemaBody.dispatchEvent({ type: "input", target: schemaBody });
+  assert.notEqual(h.api.computeDraftKey(), keyBefore, "computeDraftKey must change when #schema-body changes");
+
+  // Removing staged image via tray button updates #api-curl and triggers /v1/tokenize immediately.
+  h.api.renderTray();
+  assert.ok(h.byId.get("tray-tiles").innerHTML.includes("data-rm-staged=\"0\""), "Expected staged image remove button in tray HTML");
+  const tokCountBeforeRm = tokenizeBodies.length;
+  const mockRmBtn = { dataset: { rmStaged: "0" } };
+  h.byId.get("tray-tiles").dispatchEvent({ type: "click", target: { closest: (sel) => (sel === "[data-rm-staged]" ? mockRmBtn : null) } });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeBodies.length > tokCountBeforeRm, "Removing staged image must trigger /v1/tokenize");
+  assert.ok(!h.byId.get("api-curl").dataset.copy.includes("<REDACTED_IMAGE_2_128x96>"), "Removed staged image must disappear from #api-curl");
+});
+
+test("fallback budget mode (404 /v1/tokenize) estimates non-zero vision tokens and response_format tokens", async () => {
+  const h = createHarness();
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true, modalities: { vision: true } }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: false, status: 404, json: async () => ({ error: { message: "not found" } }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  h.api.setStaged([
+    { id: 1, name: "img.png", type: "image/png", bytes: 200, width: 64, height: 64, dataUrl: "data:image/png;base64,AAAA" },
+  ]);
+  await h.api.runBudget();
+  const imgOnlyBudget = h.api.getBudgetState();
+  assert.equal(imgOnlyBudget.exact, false);
+  assert.ok(imgOnlyBudget.count >= 184, `Expected >= 184 fallback tokens for 64x64 image, got ${imgOnlyBudget.count}`);
+
+  // Enable json_schema and verify fallback estimate increases to include schema tokens.
+  const fmtBtn = h.byId.get("seg-format").querySelectorAll("button").find((b) => b.dataset.v === "json_schema");
+  fmtBtn.click();
+  await h.api.runBudget();
+  const withSchemaBudget = h.api.getBudgetState();
+  assert.equal(withSchemaBudget.exact, false);
+  assert.ok(withSchemaBudget.count > imgOnlyBudget.count, "Fallback budget must include response_format schema tokens");
 });
 
 test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {

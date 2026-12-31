@@ -104,6 +104,8 @@ const std::vector<CommandSpec>& commands() {
               {"--api-key", "", true, "KEY", "", "Require Authorization: Bearer KEY on API routes (or MACSEEK_API_KEY)"},
               {"--cors-origin", "", true, "ORIGIN", "",
                "Allow CORS origin (repeatable or comma-separated; or MACSEEK_CORS_ORIGINS)"},
+              {"--allowed-hosts", "", true, "HOST", "",
+               "Allow extra Host header values (repeatable or comma-separated; or MACSEEK_ALLOWED_HOSTS)"},
               {"--echo", "", false, "", "", "Run with EchoBackend instead of loading model weights"},
           },
       },
