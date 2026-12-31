@@ -509,7 +509,7 @@ void test_stage4_moe_overwrite() {
 }
 
 void test_flag_gating() {
-  // Unset: default 0 for all stages
+  // Unset: default 1 for all stages
   {
     ScopedEnv m("MACSEEK_PF_FUSE", nullptr);
     ScopedEnv s1("MACSEEK_PF_FUSE_WOA", nullptr);
@@ -517,7 +517,7 @@ void test_flag_gating() {
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", nullptr);
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", nullptr);
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(!o.woa && !o.hc_norm && !o.router && !o.moe_overwrite, "default MACSEEK_PF_FUSE must be all off");
+    CHECK(o.woa && o.hc_norm && o.router && o.moe_overwrite, "default MACSEEK_PF_FUSE must be all on");
   }
   // Master=0: all off
   {

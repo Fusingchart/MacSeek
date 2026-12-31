@@ -36,7 +36,7 @@ struct Options {
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
-  bool dec_list_opt = false;   // opt-in 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline, 1: opt-in).
+  bool dec_list_opt = true;    // 32-key aliased TG SRAM candidate-list decode scorer (1: default, 0: 64-key baseline).
                                // env MACSEEK_IDX_DEC_LIST_OPT
   int dec_cand_cap = 32768;    // candidate capacity of the decode compaction (overflow -> exact fallback)
   bool pf_cand_union = true;  // prefill layers 24..36 score only the per-tile union of candidate blocks (0: dense
@@ -55,8 +55,8 @@ struct Options {
   bool pf2_packed = false;  // folded path: <= 16 KiB threadgroup SRAM variants (attn_pf2_scores_packed / attn_pf2_pv_packed). env MACSEEK_ATTN_PF2_PACKED
   int pf_idx_qblock = 256;  // prefill candidate-union layers: score/merge per block of this many queries, 2 blocks in
                             // flight (score rows stay cache-resident; 0: whole chunk). env MACSEEK_ATTN_PF_IDX_QBLOCK
-  bool pf_idx_opt = false;  // opt-in prefill indexer optimization path: causal tile skip in attn_idx_score_pf2,
-                            // dense query blocking, and k=2048 filtered merge (0: baseline). env MACSEEK_ATTN_PF_IDX_OPT
+  bool pf_idx_opt = true;   // prefill indexer optimization path: causal tile skip in attn_idx_score_pf2 (default 1;
+                            // optional dense query blocking and k=2048 filtered merge remain opt-in = 0). env MACSEEK_ATTN_PF_IDX_OPT
   int pf_dense_qblock = 0;  // opt-in dense prefill index layers (L2/8/14/20): queries per block (e.g. 128), 2 blocks
                             // in flight so S+BS stay within 24-32 MiB SLC (0: whole chunk). env MACSEEK_ATTN_PF_DENSE_QBLOCK
   bool pf_merge_filter_2048 = false;  // opt-in prefill Layer 20 BS running top-k merge (k=2048) threshold-filtered

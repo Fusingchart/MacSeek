@@ -68,7 +68,7 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `max_chunk` | — (engine: `MACSEEK_CHUNK`) | 2048 (engine sets 4096) | largest prefill chunk |
 | `key_chunk` | `MACSEEK_ATTN_KCHUNK` | 16384 | prefill indexer key chunk (bounds the score scratch) |
 | `dec_fast_index` | `MACSEEK_ATTN_DEC_FAST` | 1 | tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer + single-TG radix select) |
-| `dec_list_opt` | `MACSEEK_IDX_DEC_LIST_OPT` | 0 | opt-in 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, 0: 64-key `attn_idx_score_dec2_list` baseline) |
+| `dec_list_opt` | `MACSEEK_IDX_DEC_LIST_OPT` | 1 | 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, 0: 64-key `attn_idx_score_dec2_list` baseline; measured −16.4% on M5 Pro L24 at 200K) |
 | `pf_cand_union` | `MACSEEK_ATTN_PF_UNION` | 1 | prefill layers 24..36 score only the union of the candidate blocks of each 2-query tile (0: dense + mask) |
 | `pf_mpp` | `MACSEEK_ATTN_PF_MPP` | 1 | prefill sparse attention two-pass on tensor units (0: flash simdgroup kernel) |
 | `pf_fold_softmax` | `MACSEEK_ATTN_PF_FOLD` | 1 | two-pass with the softmax folded into both passes (`attn_sparse_pf2.metal`); 0: 3-kernel two-pass (scores f32 → softmax → P·V) |
@@ -77,7 +77,7 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `pf_score_reg` | `MACSEEK_ATTN_PF_SCORE_REG` | 1 | prefill indexer scorers (dense + candidate union) sum the heads in registers (0: threadgroup-memory epilogue) |
 | `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-k merge compacts only chunk elements above the running minimum (exact) |
 | `pf_idx_qblock` | `MACSEEK_ATTN_PF_IDX_QBLOCK` | 256 | candidate-union layers: score/merge chain per block of 256 queries, 2 blocks in flight (0: whole chunk) |
-| `pf_idx_opt` | `MACSEEK_ATTN_PF_IDX_OPT` | 0 | opt-in prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (0: baseline; Apple Silicon M5 Pro GPU timing/bandwidth gains untested until local hardware verification) |
+| `pf_idx_opt` | `MACSEEK_ATTN_PF_IDX_OPT` | 1 | prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2` (default 1, measured −0.8% on M5 Pro 200K L2/L20; `pf_dense_qblock` and `pf_merge_filter_2048` remain opt-in 0 after measuring slower on M5 Pro) |
 | `pf_dense_qblock` | `MACSEEK_ATTN_PF_DENSE_QBLOCK` | 0 | opt-in dense index layers (L2/8/14/20): score/merge chain per block of queries (e.g. `128`), 2 blocks in flight so `S + BS` stays within 24–32 MiB SLC (0: whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT`) |
 | `pf_merge_filter_2048` | `MACSEEK_ATTN_PF_MFILTER_2048` | 0 | opt-in Layer 20 `BS` running top-2048 merge using threshold-filtered compaction in `attn_topk_merge_f` (exact; gated by `MACSEEK_ATTN_PF_IDX_OPT` and `MACSEEK_ATTN_PF_MFILTER`) |
 | `dec_rows_split` | `MACSEEK_ATTN_DEC_SPLIT` | 64 | decode split-K rows per threadgroup |

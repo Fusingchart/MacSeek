@@ -181,11 +181,11 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_GROUP_SMALL_MAX` | `0` | `src/model/ds41.mm` | Maximum prefill chunk token count for `MACSEEK_MOE_GROUP_SMALL`. |
 | `MACSEEK_MATVEC_N_MAX` | `16` | `src/model/ds41.mm` | Maximum batch size `n` using the small-`n` `matvec_n` path instead of GEMM. |
 | `MACSEEK_PF_X16` | `1` | `src/model/ds41.mm` | Convert `P.x`/`P.qrn` to F16 once per prefill layer for reuse across projections. |
-| `MACSEEK_PF_FUSE` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Master switch for prefill (`n > mvn_max`) DRAM-reduction fusions (`wo_a` strided F16, HC/RMSNorm F16, shared router F16, MoE group-0 overwrite). |
-| `MACSEEK_PF_FUSE_WOA` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Write `wo_a` directly to strided F16 `oa_use`, skipping `P.otmp`, `m_ungroup`, and `L.o_b` F32→F16 conversion. |
-| `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
-| `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
-| `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
+| `MACSEEK_PF_FUSE` | `1` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Master switch for prefill (`n > mvn_max`) DRAM-reduction fusions (`wo_a` strided F16, HC/RMSNorm F16, shared router F16, MoE group-0 overwrite; `0` = rollback). |
+| `MACSEEK_PF_FUSE_WOA` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Write `wo_a` directly to strided F16 `oa_use`, skipping `P.otmp`, `m_ungroup`, and `L.o_b` F32→F16 conversion. |
+| `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
+| `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
+| `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
 | `MACSEEK_PF_CANCEL` | `1` | `src/model/ds41.mm` | Cancel stale pending prefetches when moving to the next layer. |
 | `MACSEEK_PF_GPU_WAIT` | `0` (CPU waits) | `src/model/ds41.mm` | Use GPU `MTLSharedEvent` waits for prefill expert I/O (`0` = CPU waits before commit). |
@@ -230,13 +230,13 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_LAZY_KV_ALLOC` | `0` | `src/kernels/attn.mm` | Skip eager startup zero-fill of compressed KV (`ckv`) and indexer key (`ikey`) buffers (`0` = eager zero-fill, `1` = opt-in lazy allocation). |
-| `MACSEEK_BATCH_LAYOUT_PROBES` | `0` | `src/kernels/attn.mm` | Batch startup `attn_pf2`, `attn_idx`, and prefill MoE cooperative-tensor layout probes into a single command buffer (`0` = separate probes, `1` = batched). |
+| `MACSEEK_LAZY_KV_ALLOC` | `1` | `src/kernels/attn.mm` | Skip eager startup zero-fill of compressed KV (`ckv`) and indexer key (`ikey`) buffers (`1` = default lazy allocation, `0` = eager zero-fill rollback). |
+| `MACSEEK_BATCH_LAYOUT_PROBES` | `1` | `src/kernels/attn.mm` | Batch startup `attn_pf2`, `attn_idx`, and prefill MoE cooperative-tensor layout probes into a single command buffer (`1` = default batched, `0` = separate probes rollback). |
 | `MACSEEK_ATTN_KCHUNK` | `16384` | `src/kernels/attn.mm` | Prefill indexer key chunk size (multiple of 64). |
 | `MACSEEK_ATTN_DEC_SPLIT` | `64` | `src/kernels/attn.mm` | Decode split-K rows per threadgroup (multiple of 16). |
 | `MACSEEK_ATTN_DEC_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in decode (`8` or `16`). |
 | `MACSEEK_ATTN_DEC_FAST` | `1` | `src/kernels/attn.mm` | Tensor-op decode indexer scorer + histogram/compaction top-k (`0` = simdgroup fallback). |
-| `MACSEEK_IDX_DEC_LIST_OPT` | `0` | `src/kernels/attn.mm` | Opt-in 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, `0` = 64-key baseline, `1` = opt-in). |
+| `MACSEEK_IDX_DEC_LIST_OPT` | `1` | `src/kernels/attn.mm` | 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, `1` = default, `0` = 64-key baseline rollback). |
 | `MACSEEK_ATTN_DEC_MPP` | `0` | `src/kernels/attn.mm` | Route decode sparse attention through the two-pass tensor path (`1` = enabled). |
 | `MACSEEK_ATTN_PF_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in prefill (`8` or `16`). |
 | `MACSEEK_ATTN_PF_UNION` | `1` | `src/kernels/attn.mm` | Score only the per-tile union of candidate blocks on prefill layers 24..36. |
@@ -248,7 +248,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_PF2_QBLOCK` | `64` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Queries per pipelined block in folded two-pass prefill attention. |
 | `MACSEEK_ATTN_PF2_PACKED` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in `<= 16 KiB` packed threadgroup-SRAM folded two-pass prefill attention kernels (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`; `0` = baseline, `1` = packed). |
 | `MACSEEK_ATTN_PF_IDX_QBLOCK` | `256` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Queries per pipelined block in prefill candidate-union indexer (`0` = whole chunk). |
-| `MACSEEK_ATTN_PF_IDX_OPT` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (`0` = baseline, `1` = opt-in). |
+| `MACSEEK_ATTN_PF_IDX_OPT` | `1` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2` (`1` = default, `0` = baseline rollback; optional `MACSEEK_ATTN_PF_DENSE_QBLOCK` and `MACSEEK_ATTN_PF_MFILTER_2048` remain opt-in `0`). |
 | `MACSEEK_ATTN_PF_DENSE_QBLOCK` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in dense prefill index layers (L2/8/14/20) query block size (e.g. `128`; `0` = whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT=1`). |
 | `MACSEEK_ATTN_PF_MFILTER_2048` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in Layer 20 `BS` running top-2048 threshold-filtered merge in `attn_topk_merge_f` (`0` = baseline, `1` = opt-in; gated by `MACSEEK_ATTN_PF_IDX_OPT=1` and `MACSEEK_ATTN_PF_MFILTER=1`). |
 

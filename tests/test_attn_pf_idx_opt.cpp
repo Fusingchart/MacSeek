@@ -385,11 +385,11 @@ static void test_env_and_dispatch_helpers() {
   ScopedEnv g_mf("MACSEEK_ATTN_PF_MFILTER", nullptr);
   ScopedEnv g_iqb("MACSEEK_ATTN_PF_IDX_QBLOCK", nullptr);
 
-  // Defaults (all opt-in off)
+  // Defaults (causal tile skip enabled; dense qblock and mfilter_2048 remain opt-in off)
   {
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
-    CHECK(o.pf_idx_opt == false, "default pf_idx_opt should be false (opt-in)");
+    CHECK(o.pf_idx_opt == true, "default pf_idx_opt should be true (causal skip)");
     CHECK(o.pf_dense_qblock == 0, "default pf_dense_qblock should be 0 (opt-in)");
     CHECK(o.pf_merge_filter_2048 == false, "default pf_merge_filter_2048 should be false (opt-in)");
     CHECK(ms::attn::effective_pf_idx_qblock(o, false, 4096) == 4096, "dense default QBQ == whole chunk");

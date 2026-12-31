@@ -46,7 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
-  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;
@@ -97,7 +97,7 @@ void init(State& s, const Options& o) {
   make_rope_table((float*)s.rope_plain.cpu(), o.max_pos, false);
   make_rope_table((float*)s.rope_yarn.cpu(), o.max_pos, true);
   for (int L = 0; L < kLayers; L++) s.win[L] = d.alloc((size_t)kWin * kD * 2, "attn.win");
-  const bool lazy_kv_alloc = env_int("MACSEEK_LAZY_KV_ALLOC", 0) != 0;
+  const bool lazy_kv_alloc = env_int("MACSEEK_LAZY_KV_ALLOC", 1) != 0;
   const int srcs[4] = {2, 8, 14, 20};
   for (int i = 0; i < 4; i++) {
     int r = ratio_of(srcs[i]);
@@ -136,7 +136,7 @@ void init(State& s, const Options& o) {
   s.Bk = AS((size_t)nmax * kCandBlocks * 4, "attn.Bk");
   s.Bi = AS((size_t)nmax * kCandBlocks * 4, "attn.Bi");
   s.Bc = AS((size_t)nmax * 4, "attn.Bc");
-  const bool batch_probes = env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) != 0;
+  const bool batch_probes = env_int("MACSEEK_BATCH_LAYOUT_PROBES", 1) != 0;
   const bool need_pf2 = o.pf_mpp && o.pf_fold_softmax && nmax > 1;
   const bool need_idx = o.pf_score_reg;
   const int pf2_qb = std::max(1, o.pf2_qblock);
