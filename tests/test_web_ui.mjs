@@ -43,6 +43,23 @@ class MockNode {
     this.childNodes.push(node);
     return node;
   }
+  insertBefore(node, refNode) {
+    if (!refNode) return this.appendChild(node);
+    if (node.nodeType === 11) {
+      const moved = [...node.childNodes];
+      for (const c of moved) this.insertBefore(c, refNode);
+      return node;
+    }
+    if (node.parentNode) {
+      const oldIdx = node.parentNode.childNodes.indexOf(node);
+      if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
+    }
+    const idx = this.childNodes.indexOf(refNode);
+    if (idx < 0) throw new Error("NotFoundError: reference node is not a child");
+    node.parentNode = this;
+    this.childNodes.splice(idx, 0, node);
+    return node;
+  }
   append(...nodes) {
     for (const n of nodes) this.appendChild(n);
   }
@@ -93,6 +110,59 @@ class MockFragment extends MockNode {
   }
 }
 
+const VOID_HTML_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+
+function parseTopLevelHtml(html) {
+  const s = String(html);
+  if (!s) return [];
+  const nodes = [];
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== "<") {
+      const next = s.indexOf("<", i);
+      const end = next === -1 ? s.length : next;
+      nodes.push(new MockText(s.slice(i, end)));
+      i = end;
+      continue;
+    }
+    const openMatch = s.slice(i).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?>/);
+    if (!openMatch) {
+      nodes.push(new MockText(s.slice(i)));
+      break;
+    }
+    const tag = openMatch[1].toLowerCase();
+    const attrStr = openMatch[2] || "";
+    const openEnd = i + openMatch[0].length;
+    let blockEnd = openEnd;
+    if (!VOID_HTML_TAGS.has(tag) && !openMatch[0].endsWith("/>")) {
+      let depth = 1;
+      const tagRe = new RegExp(`<(/?)(${tag})(?=[\\s/>])[^>]*>`, "gi");
+      tagRe.lastIndex = openEnd;
+      let m;
+      while ((m = tagRe.exec(s)) !== null) {
+        if (m[1] === "/") depth--;
+        else if (!m[0].endsWith("/>")) depth++;
+        if (depth === 0) {
+          blockEnd = tagRe.lastIndex;
+          break;
+        }
+      }
+      if (depth !== 0) blockEnd = s.length;
+    }
+    const raw = s.slice(i, blockEnd);
+    const el = new MockElement(tag);
+    el._rawOuterHTML = raw;
+    const clsMatch = attrStr.match(/\bclass="([^"]*)"/);
+    if (clsMatch) el.className = clsMatch[1];
+    nodes.push(el);
+    i = blockEnd;
+  }
+  return nodes;
+}
+
 class MockElement extends MockNode {
   constructor(tagName) {
     super(1, tagName);
@@ -107,6 +177,7 @@ class MockElement extends MockNode {
     this.clientHeight = 1000;
     this._open = false;
     this._rawInnerHTML = null;
+    this._rawOuterHTML = null;
     this.innerHTMLWrites = 0;
     this.classList = {
       add: (...classes) => {
@@ -152,6 +223,11 @@ class MockElement extends MockNode {
     if (k.startsWith("data-")) delete this.dataset[k.slice(5)];
   }
   get innerHTML() {
+    if (this._rawOuterHTML !== null && this.childNodes.length === 0) {
+      const gt = this._rawOuterHTML.indexOf(">");
+      const close = this._rawOuterHTML.lastIndexOf("</");
+      return gt >= 0 && close > gt ? this._rawOuterHTML.slice(gt + 1, close) : "";
+    }
     if (this._rawInnerHTML !== null && this.childNodes.length === 0) {
       return this._rawInnerHTML;
     }
@@ -161,11 +237,15 @@ class MockElement extends MockNode {
   }
   set innerHTML(html) {
     this.innerHTMLWrites++;
+    this._rawOuterHTML = null;
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
-    this._rawInnerHTML = String(html);
+    const s = String(html);
+    this._rawInnerHTML = s;
+    for (const node of parseTopLevelHtml(s)) this.appendChild(node);
   }
   get outerHTML() {
+    if (this._rawOuterHTML !== null) return this._rawOuterHTML;
     const tag = this.tagName.toLowerCase();
     const attrs = [];
     if (this.className) attrs.push(`class="${this.className}"`);
@@ -178,6 +258,9 @@ class MockElement extends MockNode {
     return `<${tag}${attrStr}>${this.innerHTML}</${tag}>`;
   }
   get textContent() {
+    if (this._rawOuterHTML !== null && this.childNodes.length === 0) {
+      return this._rawOuterHTML.replace(/<[^>]+>/g, "");
+    }
     if (this._rawInnerHTML !== null && this.childNodes.length === 0) {
       return this._rawInnerHTML.replace(/<[^>]+>/g, "");
     }
@@ -185,6 +268,7 @@ class MockElement extends MockNode {
   }
   set textContent(v) {
     this._rawInnerHTML = null;
+    this._rawOuterHTML = null;
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
     const s = String(v);
@@ -1789,4 +1873,85 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("streaming freezes completed markdown blocks with stable DOM identity and flattens tail on finalization", () => {
+  const h = createHarness();
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const contentSlot = h.log.children[0].querySelector(".slot-content");
+
+  // Frame 1: heading + first paragraph + blank line commits both blocks, leaving empty tail.
+  a.content += "# Overview\nFirst paragraph.\n\n";
+  h.api.patchActiveMessage();
+  assert.equal(contentSlot.innerHTMLWrites, 0, ".slot-content.innerHTML must not be rewritten during incremental streaming");
+  const headingNode = contentSlot.children[0];
+  const paraNode = contentSlot.children[1];
+  const tailNode = contentSlot.querySelector(".slot-content-tail");
+  assert.equal(headingNode.tagName, "H1");
+  assert.equal(paraNode.tagName, "P");
+  assert.ok(tailNode, "Expected .slot-content-tail during live streaming");
+
+  // Frame 2: open code fence stays in tail while committed nodes keep identity.
+  a.content += "```js\nconst x = 1;\n";
+  h.api.patchActiveMessage();
+  assert.strictEqual(contentSlot.children[0], headingNode, "Committed heading must keep DOM identity");
+  assert.strictEqual(contentSlot.children[1], paraNode, "Committed paragraph must keep DOM identity");
+  assert.strictEqual(contentSlot.children[2], tailNode, "Tail container must keep DOM identity");
+  assert.ok(tailNode.innerHTML.includes("const x = 1;"));
+
+  // Frame 3: closing fence commits <pre>, and a trailing paragraph stays in tail.
+  a.content += "```\n\nFinal **summary**";
+  h.api.patchActiveMessage();
+  const preNode = contentSlot.children[2];
+  assert.strictEqual(contentSlot.children[0], headingNode);
+  assert.strictEqual(contentSlot.children[1], paraNode);
+  assert.equal(preNode.tagName, "PRE");
+  assert.strictEqual(contentSlot.children[3], tailNode);
+  assert.equal(tailNode.innerHTML, "<p>Final <b>summary</b></p>");
+
+  // Frame 4: appending to trailing paragraph updates only tailNode without touching committed nodes.
+  a.content += " line.";
+  h.api.patchActiveMessage();
+  assert.strictEqual(contentSlot.children[0], headingNode);
+  assert.strictEqual(contentSlot.children[1], paraNode);
+  assert.strictEqual(contentSlot.children[2], preNode);
+  assert.equal(tailNode.innerHTML, "<p>Final <b>summary</b> line.</p>");
+
+  // Finalization flattens tailNode directly into .slot-content and matches md(a.content) exactly.
+  h.api.finalizeActiveMessage();
+  assert.equal(contentSlot.querySelector(".slot-content-tail"), null, "Finalized message must not retain .slot-content-tail");
+  assert.strictEqual(contentSlot.children[0], headingNode, "Committed heading must survive finalization");
+  assert.strictEqual(contentSlot.children[1], paraNode, "Committed paragraph must survive finalization");
+  assert.strictEqual(contentSlot.children[2], preNode, "Committed <pre> must survive finalization");
+  assert.equal(contentSlot.children[3].tagName, "P");
+  assert.equal(contentSlot.innerHTML, h.api.md(a.content));
+});
+
+test("incremental streaming resets cleanly on prefix rewrite or content clear", () => {
+  const h = createHarness();
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const contentSlot = h.log.children[0].querySelector(".slot-content");
+
+  a.content = "# Original\nBody\n\nTail";
+  h.api.patchActiveMessage();
+  assert.equal(contentSlot.children[0].tagName, "H1");
+
+  // Non-monotonic prefix replacement must reset committed blocks and re-render accurately.
+  a.content = "## Replaced\nNew body";
+  h.api.patchActiveMessage();
+  h.api.finalizeActiveMessage();
+  assert.equal(contentSlot.innerHTML, h.api.md("## Replaced\nNew body"));
+
+  // Re-open live streaming and clear content to empty string.
+  const b = h.api.addNode(a.id, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(b, 1, true);
+  const slotB = h.log.children[1].querySelector(".slot-content");
+  b.content = "# Temp\n\nText";
+  h.api.patchActiveMessage();
+  b.content = "";
+  h.api.patchActiveMessage();
+  h.api.finalizeActiveMessage();
+  assert.equal(slotB.innerHTML, "");
 });
