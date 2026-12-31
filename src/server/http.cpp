@@ -21,6 +21,7 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <system_error>
 
@@ -664,9 +665,59 @@ class SseWriter {
 // Server
 // ---------------------------------------------------------------------------------------------------------------
 
-Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t), be_(b), cfg_(std::move(cfg)) {
+namespace {
+
+uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+std::string make_instance_nonce() {
+  static std::atomic<uint64_t> instance_counter{0};
+  const uint64_t seq = instance_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t t_sys =
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+  const uint64_t t_steady =
+      static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const uint64_t pid = static_cast<uint64_t>(::getpid());
+
+  uint64_t r0 = 0;
+  uint64_t r1 = 0;
+  try {
+    std::random_device rd;
+    r0 = static_cast<uint64_t>(rd());
+    r1 = static_cast<uint64_t>(rd());
+  } catch (...) {
+    // Fall back to clock, PID, and process-wide atomic counter entropy if random_device throws.
+  }
+
+  uint64_t h = splitmix64(t_sys);
+  h = splitmix64(h ^ t_steady);
+  h = splitmix64(h ^ pid);
+  h = splitmix64(h ^ seq);
+  h = splitmix64(h ^ ((r0 << 32) ^ r1));
+
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[h & 0xfU];
+    h >>= 4;
+  }
+  return out;
+}
+
+}  // namespace
+
+Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg)
+    : tok_(t), be_(b), cfg_(std::move(cfg)), id_nonce_(make_instance_nonce()) {
   if (cfg_.model_name.empty()) cfg_.model_name = be_.model_id();
   max_conns_ = std::max(1, cfg_.max_connections);
+}
+
+std::string Server::next_request_suffix() {
+  return id_nonce_ + "_" + std::to_string(++req_counter_);
 }
 Server::~Server() {
   stop();
@@ -1466,8 +1517,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
-  const uint64_t req_id = ++req_counter_;
-  const std::string id = "chatcmpl-" + std::to_string(req_id);
+  const std::string req_suffix = next_request_suffix();
+  const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
@@ -1587,7 +1638,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         for (const Value& tc : rep.tool_calls.arr()) {
           Value t = tc;
           t.set("index", Value(idx));
-          t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx)));
+          t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx)));
           idx++;
           tcs.push_back(std::move(t));
         }
@@ -1640,7 +1691,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     int idx = 0;
     for (const Value& tc : rep.tool_calls.arr()) {
       Value t = Value::object();
-      t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx++)));
+      t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx++)));
       t.set("type", Value("function"));
       t.set("function", tc["function"]);
       tcs.push_back(std::move(t));
@@ -1724,7 +1775,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
   const bool stream = body["stream"].as_bool(false);
-  const std::string id = "cmpl-" + std::to_string(++req_counter_);
+  const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
   int n_gen = 0;
