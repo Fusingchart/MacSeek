@@ -221,7 +221,7 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     for (int r = 0; r < 128; r++) {
       for (int b = 0; b < 512 / 32; b++) {
         const uint8_t* blk = src + ((size_t)r * (512 / 32) + (size_t)b) * 34;
-        __fp16 dh; memcpy(&dh, blk, 2);
+        _Float16 dh; memcpy(&dh, blk, 2);
         const float sc = (float)dh;
         const int8_t* qs = (const int8_t*)(blk + 2);
         for (int i = 0; i < 32; i++) dst[(size_t)r * 512 + (size_t)b * 32 + (size_t)i] = f32_to_bf16(sc * (float)qs[i]);
@@ -231,7 +231,7 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     const float* fs = (const float*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16(fs[i]);
   } else if (src_type == QType::F16) {
-    const __fp16* hs = (const __fp16*)src;
+    const _Float16* hs = (const _Float16*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16((float)hs[i]);
   } else {
     fprintf(stderr, "macseek: unsupported indexer.attn_k type %s (%d)\n", q::type_name(src_type), (int)src_type);
@@ -393,7 +393,7 @@ const MemStatus& Model::mem_base() const { return p_->mem_base; }
 
 bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
 
-Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
+Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
   std::string ext_engram_path;
@@ -915,7 +915,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     std::vector<uint32_t> hs((size_t)m * 48);
     std::unique_ptr<bool[]> bmask;
     if (mask_u8) {
-      bmask.reset(new bool[(size_t)m]);
+      bmask = std::make_unique<bool[]>((size_t)m);
       for (int t = 0; t < m; t++) bmask[t] = mask_u8[t] != 0;
     }
     EngramHasher::State next_st;

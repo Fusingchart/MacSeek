@@ -73,7 +73,7 @@ void EngramFetcher::init() {
     ages_.assign(n_sets_ * kWays, 0);
     data_.resize(n_sets_ * kWays * row_bytes_);
   }
-  stripes_.reset(new Stripe[kStripes]);
+  stripes_ = std::make_unique<Stripe[]>(kStripes);
 }
 
 EngramFetcher::~EngramFetcher() { pool_.reset(); }
