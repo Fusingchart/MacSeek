@@ -204,6 +204,23 @@ void test_env_flag() {
     CHECK(o.raw_prob_cal == false);
   }
   unsetenv("MACSEEK_SPEC_RAW_CAL");
+
+  unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
+  {
+    SpecDrafter::Options o;
+    CHECK(o.reset_tier_on_sync == true);
+  }
+  setenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC", "1", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.reset_tier_on_sync == true);
+  }
+  setenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC", "0", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.reset_tier_on_sync == false);
+  }
+  unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
 }
 
 struct ReplayStats {
@@ -216,27 +233,27 @@ struct ReplayStats {
   double total_ms = 0.0;
   double wasted_miss_ms = 0.0;
 
+  double tok_per_step() const {
+    return steps > 0 ? (double)(steps + drafts_acc) / (double)steps : 0.0;
+  }
+
   bool operator==(const ReplayStats& o) const {
     return steps == o.steps && spec_steps == o.spec_steps && k1_steps == o.k1_steps &&
            miss_steps == o.miss_steps && drafts_prop == o.drafts_prop && drafts_acc == o.drafts_acc;
   }
 };
 
-ReplayStats replay_tokens(const std::vector<int32_t>& ids, int prompt_len, SpecDrafter::Options opt) {
-  SpecDrafter d(opt, nullptr);
+ReplayStats replay_generation(SpecDrafter& d, const std::vector<int32_t>& ids, int prompt_len,
+                              std::vector<int32_t>* emitted = nullptr) {
   ReplayStats st;
   const int N = (int)ids.size();
   if (N < prompt_len + 2) return st;
-
-  if (prompt_len > 0) {
-    d.observe(ids.data(), prompt_len, false);
-    d.mark_prompt_end();
-  }
 
   int pos = prompt_len;
   while (pos + 1 < N) {
     int32_t cur = ids[pos];
     d.observe_one(cur, true, -1.0f);
+    if (emitted) emitted->push_back(cur);
     int32_t in_buf[8] = {};
     float pred_p[8] = {};
     int tier = 0;
@@ -270,11 +287,24 @@ ReplayStats replay_tokens(const std::vector<int32_t>& ids, int prompt_len, SpecD
 
     for (int j = 1; j < keep && pos + j < N; j++) {
       d.observe_one(ids[pos + j], true, -1.0f);
+      if (emitted) emitted->push_back(ids[pos + j]);
     }
     pos += keep;
     st.steps++;
   }
   return st;
+}
+
+ReplayStats replay_tokens(const std::vector<int32_t>& ids, int prompt_len, SpecDrafter::Options opt) {
+  SpecDrafter d(opt, nullptr);
+  const int N = (int)ids.size();
+  if (N < prompt_len + 2) return {};
+
+  if (prompt_len > 0) {
+    d.observe(ids.data(), prompt_len, false);
+    d.mark_prompt_end();
+  }
+  return replay_generation(d, ids, prompt_len, nullptr);
 }
 
 void test_prompt_replays() {
@@ -342,6 +372,258 @@ void test_prompt_replays() {
   CHECK(total_raw_misses <= total_leg_misses);
 }
 
+void test_sync_prompt_resets_tier_preserves_costs() {
+  // Build base prompt that triggers Tier 3 (Trigram) with raw_p = 0.75f at (kTokA, kTokB) -> kTokC.
+  std::vector<int32_t> base_prompt;
+  for (int i = 0; i < 3; i++) {
+    base_prompt.push_back(kTokSep + i);
+    base_prompt.push_back(kTokA);
+    base_prompt.push_back(kTokB);
+    base_prompt.push_back(kTokC);
+  }
+  const size_t ckpt_pos = base_prompt.size();
+  base_prompt.push_back(kTokSep + 100);
+  base_prompt.push_back(kTokA);
+  base_prompt.push_back(kTokB);
+
+  auto make_opts = [](bool reset_on_sync) {
+    SpecDrafter::Options o;
+    o.max_k = 2;
+    o.min_suffix = 99;
+    o.use_trigram = true;
+    o.use_bigram = false;
+    o.use_resync = false;
+    o.use_byte = false;
+    o.use_rare = false;
+    o.use_indent = false;
+    o.adaptive = true;
+    o.raw_prob_cal = true;
+    o.reset_tier_on_sync = reset_on_sync;
+    return o;
+  };
+
+  auto lock_out_tier3 = [](SpecDrafter& d) {
+    // Warm K=1 cost away from legacy 39.0ms and drive Tier 3 into lockout via consecutive misses.
+    d.record_step(1, 1, 52.0, 0, nullptr);
+    int32_t out_toks[8] = {};
+    float pred_p[8] = {};
+    int tier = 0;
+    bool locked_out = false;
+    for (int s = 0; s < 20; s++) {
+      int k = d.propose(kTokB, out_toks, tier, pred_p);
+      if (k == 1) {
+        locked_out = true;
+        break;
+      }
+      d.record_step(k, 1, 80.0, tier, pred_p);
+    }
+    return locked_out;
+  };
+
+  // 1) reset_tier_on_sync=true: Incremental and RolledBack both reset tier priors while keeping costs warm.
+  {
+    SpecDrafter d(make_opts(true), nullptr);
+    CHECK(d.sync_prompt(base_prompt.data(), base_prompt.size(), ckpt_pos) == SpecDrafter::SyncMode::Incremental);
+    CHECK(lock_out_tier3(d));
+    CHECK(d.tier_props(3) > 0);
+
+    const float cost_k1 = d.cost_ms(1);
+    const float cost_k2 = d.cost_ms(2);
+    const float cost_miss_k2 = d.cost_miss_ms(2);
+    CHECK(std::fabs(cost_k1 - 39.0f) > 1.0f);
+    CHECK(std::fabs(cost_miss_k2 - 58.0f) > 1.0f);
+
+    // Turn 2 (Incremental): extend history cleanly and sync_prompt.
+    std::vector<int32_t> inc_prompt = base_prompt;
+    inc_prompt.push_back(kTokC);  // completes (kTokA, kTokB)->kTokC so cnt=4, total=4 => raw_p=0.80
+    inc_prompt.push_back(kTokSep + 101);
+    inc_prompt.push_back(kTokA);
+    inc_prompt.push_back(kTokB);
+    auto mode_inc = d.sync_prompt(inc_prompt.data(), inc_prompt.size(), ckpt_pos);
+    CHECK(mode_inc == SpecDrafter::SyncMode::Incremental);
+    CHECK(d.cost_ms(1) == cost_k1);
+    CHECK(d.cost_ms(2) == cost_k2);
+    CHECK(d.cost_miss_ms(2) == cost_miss_k2);
+    CHECK(d.tier_props(3) == 0);
+    CHECK(d.tier_hits(3) == 0);
+
+    int32_t out_toks[8] = {};
+    float pred_p[8] = {};
+    int tier = 0;
+    int k_after_inc = d.propose(kTokB, out_toks, tier, pred_p);
+    CHECK(k_after_inc == 2);
+    CHECK(tier == 3);
+    CHECK(std::fabs(pred_p[1] - 0.80f * (4.2f / 5.0f)) < 1e-3f);
+
+    // Lock out Tier 3 again and warm K=1 cost further, then trigger RolledBack via diverged suffix at checkpoint.
+    CHECK(lock_out_tier3(d));
+    d.record_step(1, 1, 60.0, 0, nullptr);
+    const float cost_k1_rb = d.cost_ms(1);
+    const float cost_k2_rb = d.cost_ms(2);
+    const float cost_miss_k2_rb = d.cost_miss_ms(2);
+
+    std::vector<int32_t> rb_prompt(base_prompt.begin(), base_prompt.begin() + (ptrdiff_t)ckpt_pos);
+    rb_prompt.push_back(kTokSep + 202);
+    rb_prompt.push_back(kTokA);
+    rb_prompt.push_back(kTokB);
+    auto mode_rb = d.sync_prompt(rb_prompt.data(), rb_prompt.size(), ckpt_pos);
+    CHECK(mode_rb == SpecDrafter::SyncMode::RolledBack);
+    CHECK(d.cost_ms(1) == cost_k1_rb);
+    CHECK(d.cost_ms(2) == cost_k2_rb);
+    CHECK(d.cost_miss_ms(2) == cost_miss_k2_rb);
+    CHECK(d.tier_props(3) == 0);
+    CHECK(d.tier_hits(3) == 0);
+
+    int k_after_rb = d.propose(kTokB, out_toks, tier, pred_p);
+    CHECK(k_after_rb == 2);
+    CHECK(tier == 3);
+    CHECK(std::fabs(pred_p[1] - 0.75f * (4.2f / 5.0f)) < 1e-3f);
+  }
+
+  // 2) MACSEEK_SPEC_RESET_TIER_ON_SYNC=0: locked-out tier stays locked out across Incremental and RolledBack.
+  {
+    setenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC", "0", 1);
+    SpecDrafter::Options o = make_opts(false);
+    SpecDrafter::Options o_env;
+    CHECK(o_env.reset_tier_on_sync == false);
+    o.reset_tier_on_sync = o_env.reset_tier_on_sync;
+    unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
+
+    SpecDrafter d(o, nullptr);
+    CHECK(d.sync_prompt(base_prompt.data(), base_prompt.size(), ckpt_pos) == SpecDrafter::SyncMode::Incremental);
+    CHECK(lock_out_tier3(d));
+    const long props_before = d.tier_props(3);
+    CHECK(props_before > 0);
+
+    std::vector<int32_t> inc_prompt = base_prompt;
+    inc_prompt.push_back(kTokSep + 101);
+    inc_prompt.push_back(kTokA);
+    inc_prompt.push_back(kTokB);
+    CHECK(d.sync_prompt(inc_prompt.data(), inc_prompt.size(), base_prompt.size()) == SpecDrafter::SyncMode::Incremental);
+    CHECK(d.tier_props(3) == props_before);
+    int32_t out_toks[8] = {};
+    int tier = 0;
+    CHECK(d.propose(kTokB, out_toks, tier, nullptr) == 1);
+
+    std::vector<int32_t> rb_prompt(inc_prompt.begin(), inc_prompt.begin() + (ptrdiff_t)base_prompt.size());
+    rb_prompt.push_back(kTokSep + 202);
+    rb_prompt.push_back(kTokA);
+    rb_prompt.push_back(kTokB);
+    CHECK(d.sync_prompt(rb_prompt.data(), rb_prompt.size(), base_prompt.size()) == SpecDrafter::SyncMode::RolledBack);
+    CHECK(d.tier_props(3) == props_before);
+    CHECK(d.propose(kTokB, out_toks, tier, nullptr) == 1);
+  }
+}
+
+void test_multiturn_prose_to_structured_recovery() {
+  const auto prose_ids = load_ids("tools/prompts/en_prose.ids");
+  const auto py_ids = load_ids("tools/prompts/code_python.ids");
+  const auto json_ids = load_ids("tools/prompts/json.ids");
+  CHECK(!prose_ids.empty());
+  CHECK(!py_ids.empty());
+  CHECK(!json_ids.empty());
+  if (prose_ids.empty() || py_ids.empty() || json_ids.empty()) return;
+
+  constexpr int kProsePromptLen = 32;
+  constexpr int kTurn2PromptLen = 64;
+
+  struct TwoTurnResult {
+    ReplayStats turn1;
+    ReplayStats turn2;
+    SpecDrafter::SyncMode turn2_mode = SpecDrafter::SyncMode::FullReset;
+  };
+
+  auto run_two_turn = [&](const std::vector<int32_t>& turn1_ids, int turn1_plen,
+                          const std::vector<int32_t>& turn2_ids, int turn2_plen,
+                          SpecDrafter::Options opt, bool use_rollback) -> TwoTurnResult {
+    SpecDrafter d(opt, nullptr);
+    TwoTurnResult res;
+
+    // Turn 1: prompt + decode.
+    std::vector<int32_t> p1(turn1_ids.begin(), turn1_ids.begin() + turn1_plen);
+    const size_t cut1 = use_rollback ? (p1.size() - 1) : p1.size();
+    d.sync_prompt(p1.data(), p1.size(), cut1);
+    std::vector<int32_t> conv = p1;
+    res.turn1 = replay_generation(d, turn1_ids, turn1_plen, &conv);
+
+    // Turn 2: either exact continuation (Incremental) or stripped reply at checkpoint (RolledBack).
+    std::vector<int32_t> p2;
+    if (use_rollback) {
+      p2.assign(conv.begin(), conv.begin() + (ptrdiff_t)cut1);
+      p2.push_back(999991);  // distinct turn-boundary marker simulating stripped <think> reply
+    } else {
+      p2 = conv;
+    }
+    p2.insert(p2.end(), turn2_ids.begin(), turn2_ids.begin() + turn2_plen);
+    res.turn2_mode = d.sync_prompt(p2.data(), p2.size(), p2.size());
+    res.turn2 = replay_generation(d, turn2_ids, turn2_plen, nullptr);
+    return res;
+  };
+
+  struct Turn2Case {
+    const char* name;
+    const std::vector<int32_t>* ids;
+    int prompt_len;
+  };
+  const Turn2Case structured_cases[] = {
+      {"code_python", &py_ids, kTurn2PromptLen},
+      {"json", &json_ids, kTurn2PromptLen},
+  };
+
+  for (bool use_rollback : {false, true}) {
+    const char* mode_name = use_rollback ? "RolledBack" : "Incremental";
+    const auto expected_mode = use_rollback ? SpecDrafter::SyncMode::RolledBack : SpecDrafter::SyncMode::Incremental;
+
+    for (const auto& c : structured_cases) {
+      unsetenv("MACSEEK_SPEC_RAW_CAL");
+      unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
+      SpecDrafter::Options opt_on;
+      CHECK(opt_on.reset_tier_on_sync == true);
+      TwoTurnResult r_on = run_two_turn(prose_ids, kProsePromptLen, *c.ids, c.prompt_len, opt_on, use_rollback);
+
+      SpecDrafter::Options opt_off;
+      opt_off.reset_tier_on_sync = false;
+      TwoTurnResult r_off = run_two_turn(prose_ids, kProsePromptLen, *c.ids, c.prompt_len, opt_off, use_rollback);
+
+      setenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC", "0", 1);
+      SpecDrafter::Options opt_env0;
+      CHECK(opt_env0.reset_tier_on_sync == false);
+      TwoTurnResult r_env0 = run_two_turn(prose_ids, kProsePromptLen, *c.ids, c.prompt_len, opt_env0, use_rollback);
+      unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
+
+      fprintf(stderr,
+              "  multiturn %-11s en_prose->%-11s | reset=1: %.4f tok/step (acc=%ld/%ld) | "
+              "reset=0: %.4f tok/step (acc=%ld/%ld) | en_prose=%.4f\n",
+              mode_name, c.name, r_on.turn2.tok_per_step(), r_on.turn2.drafts_acc, r_on.turn2.drafts_prop,
+              r_off.turn2.tok_per_step(), r_off.turn2.drafts_acc, r_off.turn2.drafts_prop,
+              r_on.turn1.tok_per_step());
+
+      CHECK(r_on.turn2_mode == expected_mode);
+      CHECK(r_off.turn2_mode == expected_mode);
+      CHECK(r_env0.turn2_mode == expected_mode);
+      // Turn 1 en_prose parity: 1.000 tok/step (0 accepted drafts).
+      CHECK(r_on.turn1.drafts_acc == 0);
+      CHECK(std::fabs(r_on.turn1.tok_per_step() - 1.0) < 1e-9);
+      // Turn 2 structured recovery: resetting tier priors on sync_prompt beats carrying prose lockouts.
+      CHECK(r_on.turn2.tok_per_step() > r_off.turn2.tok_per_step());
+      CHECK(r_on.turn2.drafts_acc > r_off.turn2.drafts_acc);
+      // MACSEEK_SPEC_RESET_TIER_ON_SYNC=0 rollback matches explicit reset_tier_on_sync=false bit-for-bit.
+      CHECK(r_env0.turn1 == r_off.turn1);
+      CHECK(r_env0.turn2 == r_off.turn2);
+    }
+
+    // Verify novel Turn 2 en_prose after code_python preserves 1.000 tok/step parity (no extra verify cost).
+    unsetenv("MACSEEK_SPEC_RAW_CAL");
+    unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
+    SpecDrafter::Options opt_on;
+    TwoTurnResult r_code_to_prose =
+        run_two_turn(py_ids, kTurn2PromptLen, prose_ids, kProsePromptLen, opt_on, use_rollback);
+    CHECK(r_code_to_prose.turn2_mode == expected_mode);
+    CHECK(r_code_to_prose.turn2.drafts_acc == 0);
+    CHECK(std::fabs(r_code_to_prose.turn2.tok_per_step() - 1.0) < 1e-9);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +631,8 @@ int main() {
   test_out_p_calibrated_and_fallback();
   test_env_flag();
   test_prompt_replays();
+  test_sync_prompt_resets_tier_preserves_costs();
+  test_multiturn_prose_to_structured_recovery();
   fprintf(stderr, "test_spec_drafter_cal: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
