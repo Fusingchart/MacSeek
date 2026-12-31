@@ -388,7 +388,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     server::HttpRequest rq;
     std::string err;
-    CHECK(!run_read_request("POST /x HTTP/1.1\r\nContent-Length: 20\r\n\r\n12345", 1024, rq, err));
+    CHECK(!run_read_request("POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n12345", 1024, rq, err));
     CHECK_EQ(err, std::string("connection closed in body"));
   }
 
@@ -433,7 +433,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     server::HttpRequest rq;
     std::string err;
     int status = 0;
-    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nContent-Length: 200\r\n\r\n",
+    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 200\r\n\r\n",
                             100, rq, err, nullptr, &status));
     CHECK_EQ(status, 413);
     CHECK_EQ(err, std::string("body too large"));
@@ -463,7 +463,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -477,7 +477,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "GET /health HTTP/1.1\r\nHost: x\r\nX-Big: ";
+    std::string raw = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: ";
     raw.append((64u << 10) + 4096, 'A');
     raw += "\r\n\r\n";
     std::thread writer([&]() { server::send_all(fd, raw.data(), raw.size()); });
@@ -494,7 +494,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "GET /health HTTP/1.0\r\nHost: x\r\n\r\n";
+    std::string raw = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -512,8 +512,8 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     int fd = connect_to(port);
     CHECK(fd >= 0);
     std::string raw =
-        "GET /health HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"
-        "GET /v1/health HTTP/1.0\r\nHost: x\r\n\r\n";
+        "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+        "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r1, r2;
@@ -534,8 +534,8 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     int fd = connect_to(port);
     CHECK(fd >= 0);
     std::string raw =
-        "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
-        "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r1, r2;

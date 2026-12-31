@@ -157,7 +157,8 @@ struct ServerConfig {
   std::string ui_path;     // GET / serves this HTML file (read per request, bounded by max_ui_bytes); "" = no UI
   size_t max_body_bytes = 64u << 20;
   std::string api_key;  // empty = no auth; non-empty = require Authorization: Bearer <api_key>
-  std::vector<std::string> cors_origins;  // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> cors_origins;   // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> allowed_hosts;  // optional extra allowed Host values (host or host:port)
   size_t max_ui_bytes = 4u << 20;
   size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;
@@ -262,6 +263,7 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
 bool send_all(int fd, const void* p, size_t n, int timeout_ms = -1);
 bool constant_time_equals(std::string_view a, std::string_view b);
 void append_cors_origins(std::vector<std::string>& out, std::string_view raw);
+void append_allowed_hosts(std::vector<std::string>& out, std::string_view raw);
 
 // Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
 bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,

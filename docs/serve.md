@@ -9,7 +9,8 @@
   `--port P` (default `8080`), `--max-tokens N` (default `1024`), `--ui PATH` (default `web/index.html`),
   `--model-id ID` (default `deepseek-v4.1-flash`), `--api-key KEY` (require `Authorization: Bearer KEY` on API routes;
   or `MACSEEK_API_KEY`), `--cors-origin ORIGIN` (repeatable/comma-separated CORS allowlist; or `MACSEEK_CORS_ORIGINS`),
-  `--echo` (run with `EchoBackend` without loading weights).
+  `--allowed-hosts HOST` (repeatable/comma-separated extra allowed `Host` values for reverse proxies; or
+  `MACSEEK_ALLOWED_HOSTS`), `--echo` (run with `EchoBackend` without loading weights).
 - Web UI: `http://127.0.0.1:8080/` (`web/index.html`, read per request, bounded by `max_ui_bytes`: edit + reload).
   Includes an **Engine** telemetry sidebar tab (live runtime phase/prefill/decode/context/KV prefix/vision, expert cache
   hit rate/evictions/prefetch, arena residency and SSD I/O, speculative decoding stats, Engram/memory/quantization
@@ -107,6 +108,11 @@ Returns live engine state as JSON (`{}` on backends without live telemetry, such
   `Authorization: Bearer <key>` (compared in constant time). Missing or invalid credentials return `401 Unauthorized`
   with `WWW-Authenticate: Bearer` and `{"error": {"message": ..., "type": "authentication_error"}}`.
   - **Exempt routes:** `OPTIONS` preflight requests, `/health`, `/v1/health`, `GET /`, and `GET /index.html`.
+- **Host & Origin hardening (`--allowed-hosts` / `MACSEEK_ALLOWED_HOSTS`):** loopback listeners validate the `Host`
+  header against loopback aliases (`localhost`, `127.0.0.1`, `[::1]`) plus any configured `--allowed-hosts` entries
+  (`host` or `host:port`), rejecting disallowed hosts with `403 Forbidden` before reading request bodies. JSON `POST`
+  routes also require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) and block cross-origin
+  browser `Origin` headers unless same-origin or allowlisted via `--cors-origin`.
 - **CORS (`--cors-origin` / `MACSEEK_CORS_ORIGINS`):** same-origin by default (`Access-Control-Allow-Origin` is omitted
   when the allowlist is empty). Only exact allowlisted origins are echoed; wildcard `*` and CR/LF origins are always
   rejected. `Vary: Origin` is included whenever an allowlist is configured. Allowed `OPTIONS` preflight requests return

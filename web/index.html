@@ -2829,7 +2829,7 @@ function inline(s) {
   const formatted = protectedText
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   if (!codes.length) return formatted;
   return formatted.replace(new RegExp(`${tok}C(\\d+)${tok}`, "g"), (_, idx) => codes[Number(idx)]);
 }

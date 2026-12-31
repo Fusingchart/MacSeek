@@ -262,6 +262,11 @@ int cmd_serve(const cli::ParsedArgs& a) {
   } else if (const char* env_cors = getenv("MACSEEK_CORS_ORIGINS")) {
     server::append_cors_origins(cfg.cors_origins, env_cors);
   }
+  if (a.has("--allowed-hosts")) {
+    for (const std::string& raw : a.get_all("--allowed-hosts")) server::append_allowed_hosts(cfg.allowed_hosts, raw);
+  } else if (const char* env_hosts = getenv("MACSEEK_ALLOWED_HOSTS")) {
+    server::append_allowed_hosts(cfg.allowed_hosts, env_hosts);
+  }
   {
     std::string src = __FILE__;   // <repo>/src/app/main.cpp -> <repo>/web/index.html
     std::string root = src.substr(0, src.rfind("/src/app/"));

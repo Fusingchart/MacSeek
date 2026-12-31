@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -1206,6 +1208,14 @@ void test_header_validation_before_body_read(const tok::Tokenizer& tk) {
     ::close(fd);
   }
 
+  // 8e. Disallowed Host on unknown path with large Content-Length rejects with 403 before body read (not 404).
+  send_headers_only_expect(
+      "POST /nonexistent HTTP/1.1\r\nHost: evil.example\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      403);
+  send_headers_only_expect(
+      "PUT /nonexistent HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 1048576\r\n\r\n",
+      403);
+
   srv.stop();
 }
 
@@ -1576,6 +1586,335 @@ void test_tokenize_limits_and_serialization(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 13: HTTP security hardening (Host, Origin, LAN 0.0.0.0, Content-Type, security headers, sanitized UI errors)
+// ---------------------------------------------------------------------------------------------------------------
+Resp send_raw_http(int port, const std::string& raw, int timeout_ms = 5000) {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  if (server::send_all(fd, raw.data(), raw.size(), timeout_ms)) {
+    std::string buf;
+    read_resp_timeout(fd, buf, r, timeout_ms);
+  }
+  ::close(fd);
+  return r;
+}
+
+std::string lower_hdrs(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) c = (char)tolower((unsigned char)c);
+  return out;
+}
+
+class CountingBackend : public server::EchoBackend {
+ public:
+  explicit CountingBackend(const tok::Tokenizer& tk) : EchoBackend(tk) {}
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls.fetch_add(1, std::memory_order_relaxed);
+    return EchoBackend::generate(prompt, p, emit);
+  }
+  std::atomic<int> generate_calls{0};
+};
+
+void test_http_security_hardening(const tok::Tokenizer& tk) {
+  const std::string ui_path = "/tmp/macseek_sec_ui_" + std::to_string((long)getpid()) + ".html";
+  const std::string ui_html = "<!doctype html><html><body>MacSeek UI</body></html>";
+  {
+    std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+    out << ui_html;
+  }
+
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = ui_path;
+  cfg.max_ui_bytes = 512;
+  cfg.cors_origins = {"https://allowed.example"};
+  server::append_allowed_hosts(cfg.allowed_hosts, "proxy.internal, edge.example:8443");
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto check_baseline = [&](const std::string& hdrs) {
+    std::string lh = lower_hdrs(hdrs);
+    CHECK(lh.find("x-content-type-options: nosniff\r\n") != std::string::npos);
+    CHECK(lh.find("x-frame-options: deny\r\n") != std::string::npos);
+    CHECK(lh.find("referrer-policy: no-referrer\r\n") != std::string::npos);
+    CHECK(lh.find("content-security-policy:") != std::string::npos);
+  };
+
+  // 1. Host header validation (DNS rebinding protection + duplicate/missing Host + allowed_hosts)
+  {
+    Resp evil = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(evil.status, 403);
+
+    Resp wrong_port = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(wrong_port.status, 403);
+
+    Resp dup = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup.status, 400);
+
+    Resp missing_11 = send_raw_http(port, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(missing_11.status, 400);
+
+    Resp ok_ip = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_ip.status, 200);
+
+    Resp ok_lh = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_lh.status, 200);
+
+    Resp ok_v6 = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: [::1]:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_v6.status, 200);
+
+    Resp ok_allowed = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_allowed.status, 200);
+
+    // Reverse proxy Host without port and explicit host:port entry in allowed_hosts
+    Resp ok_proxy_noport = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_proxy_noport.status, 200);
+
+    Resp ok_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:8443\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_edge_port.status, 200);
+
+    Resp bad_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:9999\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(bad_edge_port.status, 403);
+  }
+
+  // 2. Content-Type validation on /v1/tokenize, /v1/chat/completions, /v1/completions
+  {
+    const std::pair<std::string, std::string> endpoints[] = {
+        {"/v1/tokenize", R"({"content":"hello"})"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})"},
+        {"/v1/completions", R"({"prompt":"hi","stream":false})"},
+    };
+    for (const auto& [path, body] : endpoints) {
+      int calls_before = be.generate_calls.load();
+      std::string req_plain = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                              "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_plain = send_raw_http(port, req_plain);
+      CHECK_EQ(r_plain.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_missing = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                                "\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_missing = send_raw_http(port, req_missing);
+      CHECK_EQ(r_missing.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_ok = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                           "\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_ok = send_raw_http(port, req_ok);
+      CHECK_EQ(r_ok.status, 200);
+    }
+  }
+
+  // 3. Origin validation on JSON POST routes (never invokes Backend::generate() on rejection)
+  {
+    const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})";
+    auto post_with_origin = [&](const std::string& path, const std::string& body, const std::string& origin_hdr,
+                                const std::string& host_hdr = "") {
+      std::string host = host_hdr.empty() ? ("127.0.0.1:" + std::to_string(port)) : host_hdr;
+      std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + host +
+                        "\r\nContent-Type: application/json\r\n";
+      if (!origin_hdr.empty()) req += "Origin: " + origin_hdr + "\r\n";
+      req += "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      return send_raw_http(port, req);
+    };
+
+    int calls_before = be.generate_calls.load();
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/completions", R"({"prompt":"hi","stream":false})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/tokenize", R"({"content":"hi"})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "null").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example", "proxy.internal").status, 403);
+    CHECK_EQ(be.generate_calls.load(), calls_before);
+
+    // Same-origin (loopback, reverse-proxy Host) and allowlisted origins succeed
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://127.0.0.1:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://localhost:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://allowed.example").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://proxy.internal", "proxy.internal").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://edge.example:8443", "edge.example:8443").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "").status, 200);
+  }
+
+  // 4. Security headers on HTML, JSON, SSE, and 204 OPTIONS (omitting Content-Length + preserving ACRH reflection)
+  {
+    Resp r_html = http_req(port, "GET", "/");
+    CHECK_EQ(r_html.status, 200);
+    check_baseline(r_html.headers);
+    {
+      std::string lh = lower_hdrs(r_html.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("script-src 'self' 'unsafe-inline'") != std::string::npos);
+      CHECK(lh.find("img-src 'self' data: blob:") != std::string::npos);
+      CHECK(lh.find("frame-ancestors 'none'") != std::string::npos);
+    }
+
+    Resp r_json = http_req(port, "GET", "/health");
+    CHECK_EQ(r_json.status, 200);
+    check_baseline(r_json.headers);
+    {
+      std::string lh = lower_hdrs(r_json.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    Resp r_sse = http_req(
+        port, "POST", "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":true})");
+    CHECK_EQ(r_sse.status, 200);
+    check_baseline(r_sse.headers);
+    {
+      std::string lh = lower_hdrs(r_sse.headers);
+      CHECK(lh.find("cache-control: no-cache, no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    // 204 OPTIONS must omit Content-Length and preserve ACRH reflection + Vary
+    Resp r_opt = send_raw_http(
+        port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: https://allowed.example\r\n"
+                  "Access-Control-Request-Headers: X-Custom-Header, Authorization\r\n"
+                  "Connection: close\r\n\r\n");
+    CHECK_EQ(r_opt.status, 204);
+    check_baseline(r_opt.headers);
+    {
+      std::string lh = lower_hdrs(r_opt.headers);
+      CHECK(lh.find("content-length:") == std::string::npos);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-origin: https://allowed.example\r\n") != std::string::npos);
+      CHECK(lh.find("vary: origin, access-control-request-headers\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-headers: x-custom-header, authorization\r\n") != std::string::npos);
+    }
+  }
+
+  // 5. Sanitized UI error responses never leak ui_path or strerror(errno)
+  {
+    auto check_no_leak = [&](const Resp& r, int expected_status, const std::string& expected_msg) {
+      CHECK_EQ(r.status, expected_status);
+      CHECK(r.body.find(ui_path) == std::string::npos);
+      CHECK(r.body.find(strerror(ENOENT)) == std::string::npos);
+      CHECK(r.body.find(strerror(EACCES)) == std::string::npos);
+      CHECK(r.body.find(expected_msg) != std::string::npos);
+    };
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << std::string(1024, 'X');
+    }
+    check_no_leak(http_req(port, "GET", "/"), 413, "UI file exceeds maximum size");
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << "<html>ok</html>";
+    }
+    if (::chmod(ui_path.c_str(), 0000) == 0 && ::geteuid() != 0) {
+      check_no_leak(http_req(port, "GET", "/"), 500, "failed to load UI file");
+      ::chmod(ui_path.c_str(), 0600);
+    }
+
+    ::unlink(ui_path.c_str());
+    check_no_leak(http_req(port, "GET", "/"), 404, "UI file not available");
+
+    CHECK(::mkdir(ui_path.c_str(), 0700) == 0);
+    check_no_leak(http_req(port, "GET", "/index.html"), 500, "failed to load UI file");
+    ::rmdir(ui_path.c_str());
+  }
+
+  srv.stop();
+
+  // 6. Wildcard LAN bind (0.0.0.0): allow same-origin LAN Origin matching Host, block cross-origin Origin
+  {
+    server::EchoBackend lan_be(tk);
+    server::ServerConfig lan_cfg;
+    lan_cfg.host = "0.0.0.0";
+    lan_cfg.port = 0;
+    server::Server lan_srv(tk, lan_be, lan_cfg);
+    CHECK(lan_srv.start(&err));
+    const int lan_port = lan_srv.port();
+    CHECK(lan_port > 0);
+    CHECK(!lan_srv.is_loopback());
+
+    const std::string body = R"({"content":"lan test"})";
+    const std::string lan_host = "192.168.1.50:" + std::to_string(lan_port);
+
+    // Same-origin LAN browser request -> 200
+    Resp ok_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://" + lan_host +
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(ok_lan.status, 200);
+
+    // Cross-origin request on wildcard bind -> 403
+    Resp evil_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://evil.example"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(evil_lan.status, 403);
+
+    // Different-port Origin on same LAN IP -> 403
+    Resp wrong_port_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://192.168.1.50:1"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(wrong_port_lan.status, 403);
+
+    lan_srv.stop();
+  }
+
+  // 7. Preformatted 503 rejection response includes baseline security headers + CSP + Cache-Control
+  {
+    server::EchoBackend cap_be(tk);
+    server::ServerConfig cap_cfg;
+    cap_cfg.port = 0;
+    cap_cfg.max_connections = 1;
+    cap_cfg.worker_threads = 1;
+    cap_cfg.header_timeout_ms = 5000;
+    server::Server cap_srv(tk, cap_be, cap_cfg);
+    CHECK(cap_srv.start(&err));
+    const int cap_port = cap_srv.port();
+
+    int hold_fd = connect_to(cap_port);
+    CHECK(hold_fd >= 0);
+    std::string partial = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    CHECK(server::send_all(hold_fd, partial.data(), partial.size(), 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    Resp r503 = http_req(cap_port, "GET", "/health", "", 2000);
+    CHECK_EQ(r503.status, 503);
+    check_baseline(r503.headers);
+    {
+      std::string lh = lower_hdrs(r503.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    ::close(hold_fd);
+    cap_srv.stop();
+  }
+}
 }  // namespace
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
@@ -1621,6 +1960,7 @@ int main() {
   test_pending_rejects_bounded_no_fd_leak(*tk);
   test_stop_fast_during_503_backpressure(*tk);
   test_tokenize_limits_and_serialization(*tk);
+  test_http_security_hardening(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
