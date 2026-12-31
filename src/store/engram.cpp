@@ -68,7 +68,7 @@ void EngramFetcher::init() {
     ages_.assign(n_sets_ * kWays, 0);
     data_.resize(n_sets_ * kWays * row_bytes_);
   }
-  locks_.reset(new std::mutex[kStripes]);
+  locks_ = std::make_unique<std::mutex[]>(kStripes);
 }
 
 EngramFetcher::~EngramFetcher() { pool_.reset(); }

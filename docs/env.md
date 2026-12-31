@@ -241,6 +241,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MVN_SG` | `0` (auto) | `src/kernels/quant.mm` | `matvec_n` simdgroups per threadgroup override (`0` = auto). |
 | `MACSEEK_MVB_NR` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` rows per thread override (`0` = auto). |
 | `MACSEEK_MVB_NSG` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` simdgroups per threadgroup override (`0` = auto). |
+| `MACSEEK_MVB_KQUANT_EXACT` | `1` | `src/kernels/quant.mm` | Enable single-unpack `dot_b` reuse in `q_mv_b` for `Q4_K`, `Q3_K`, and `Q2_K` (`0` = fall back to per-token `Q::dot`). |
 | `MACSEEK_MM_TILE` | `""` (auto by `n`) | `src/kernels/quant.mm` | Fused matmul tile override (`TMxTN_bNB[_sNSG]`, e.g. `128x64_b2_s4`). |
 | `MACSEEK_MM_PREDEQ_N` | `512` | `src/kernels/quant.mm` | Minimum `n` to pre-dequantize weights to F16 for dense GEMM (`0` = never). |
 | `MACSEEK_MOE_GU_NR` | `2` | `src/kernels/quant.mm` | Decode routed MoE gate+up rows per thread. |
