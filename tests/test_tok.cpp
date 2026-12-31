@@ -129,6 +129,80 @@ static void test_json() {
   static_assert(sizeof(json::Value) <= 40, "ms::json::Value must stay compact (<= 40 bytes)");
   CHECK(sizeof(json::Value) <= 40);
 
+  // Object key count boundaries (0, 1, 16, 17, 32) and duplicate keys before/at/after 16-key hybrid threshold
+  {
+    for (int n : {0, 1, 16, 17, 32}) {
+      std::string s = "{";
+      for (int i = 0; i < n; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += "}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK(obj.is_object());
+      CHECK_EQ(obj.size(), (size_t)n);
+      for (int i = 0; i < n; i++) {
+        CHECK_EQ(obj.obj()[i].first, "k" + std::to_string(i));
+        CHECK_EQ(obj.obj()[i].second.as_int(-1), (long long)i);
+      }
+    }
+
+    // Duplicates before threshold (small object linear path): first-seen order preserved, last-wins
+    {
+      json::Value obj;
+      CHECK(json::parse(R"({"a":1,"b":2,"c":3,"a":10,"c":30,"b":20,"a":100})", obj, &err));
+      CHECK_EQ(obj.size(), (size_t)3);
+      CHECK_EQ(obj.dump(), std::string(R"({"a": 100, "b": 20, "c": 30})"));
+    }
+
+    // Duplicates at the 16-key threshold (stays on linear path without allocating map)
+    {
+      std::string s = "{";
+      for (int i = 0; i < 16; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += ",\"k0\":100,\"k8\":800,\"k15\":1500,\"k0\":1000}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK_EQ(obj.size(), (size_t)16);
+      CHECK_EQ(obj.obj()[0].first, std::string("k0"));
+      CHECK_EQ(obj.obj()[8].first, std::string("k8"));
+      CHECK_EQ(obj.obj()[15].first, std::string("k15"));
+      CHECK_EQ(obj["k0"].as_int(-1), 1000LL);
+      CHECK_EQ(obj["k8"].as_int(-1), 800LL);
+      CHECK_EQ(obj["k15"].as_int(-1), 1500LL);
+      CHECK_EQ(obj["k7"].as_int(-1), 7LL);
+    }
+
+    // Duplicates before, across, and after the 16->17 promotion threshold
+    {
+      std::string s = "{";
+      for (int i = 0; i < 16; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      // Duplicate before 17th unique key, then 17th..32nd unique keys, then duplicates of pre-, at-, and post-threshold keys
+      s += ",\"k0\":100";
+      for (int i = 16; i < 32; i++) {
+        s += ",\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += ",\"k0\":200,\"k15\":1500,\"k16\":1600,\"k31\":3100}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK_EQ(obj.size(), (size_t)32);
+      for (int i = 0; i < 32; i++) {
+        CHECK_EQ(obj.obj()[i].first, "k" + std::to_string(i));
+      }
+      CHECK_EQ(obj["k0"].as_int(-1), 200LL);
+      CHECK_EQ(obj["k1"].as_int(-1), 1LL);
+      CHECK_EQ(obj["k15"].as_int(-1), 1500LL);
+      CHECK_EQ(obj["k16"].as_int(-1), 1600LL);
+      CHECK_EQ(obj["k31"].as_int(-1), 3100LL);
+    }
+  }
+
   // Large object with duplicate keys: seeded hashing, O(N) parsing, insertion order preserved, last-wins
   {
     std::string big = "{";
@@ -160,6 +234,28 @@ static void test_json() {
     CHECK_EQ(v["b"].as_int(), 20LL);
     CHECK_EQ(v.obj()[1].first, std::string("b"));
     CHECK(!json::parse(R"({"a":1,"b":2,"c":3,"d":4,"e":5})", v, &err, kopt));
+
+    // Cap enforcement across the 16/17 hybrid promotion boundary (linear phase & promoted-map phase)
+    for (size_t cap : {(size_t)16, (size_t)17, (size_t)20}) {
+      json::ParseOptions bopt;
+      bopt.max_object_keys = cap;
+      std::string at_cap = "{";
+      for (size_t i = 0; i < cap; i++) {
+        if (i) at_cap += ',';
+        at_cap += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      std::string with_dup = at_cap + ",\"k0\":999,\"k" + std::to_string(cap - 1) + "\":888}";
+      std::string over_cap = at_cap + ",\"overflow\":1}";
+      at_cap += '}';
+      CHECK(json::parse(at_cap, v, &err, bopt));
+      CHECK_EQ(v.size(), cap);
+      CHECK(json::parse(with_dup, v, &err, bopt));
+      CHECK_EQ(v.size(), cap);
+      CHECK_EQ(v["k0"].as_int(), 999LL);
+      CHECK_EQ(v["k" + std::to_string(cap - 1)].as_int(), 888LL);
+      CHECK_EQ(v.obj()[0].first, std::string("k0"));
+      CHECK(!json::parse(over_cap, v, &err, bopt));
+    }
 
     std::string ok_keys = "{";
     for (int i = 0; i < 16384; i++) {

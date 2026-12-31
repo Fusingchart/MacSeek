@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
@@ -421,14 +422,26 @@ struct Parser {
       ws();
       if (p < e && *p == '}') { p++; }
       else {
-        std::unordered_map<std::string, size_t, KeyHash> key_idx(0, KeyHash(hash_seed));
+        constexpr size_t kSmallObjectLimit = 16;
+        constexpr size_t kNotFound = std::numeric_limits<size_t>::max();
+        using KeyMap = std::unordered_map<std::string, size_t, KeyHash>;
+        std::optional<KeyMap> key_idx;
+        auto& obj = out.obj();
         while (true) {
           ws();
           if (p >= e || *p != '"') { ok = fail("expected key"); break; }
           std::string k;
           if (!string(k)) { ok = false; break; }
-          auto it = key_idx.find(k);
-          if (it == key_idx.end() && out.obj().size() >= opt.max_object_keys) {
+          size_t dup_idx = kNotFound;
+          if (!key_idx) {
+            for (size_t i = 0; i < obj.size(); i++) {
+              if (obj[i].first == k) { dup_idx = i; break; }
+            }
+          } else {
+            auto it = key_idx->find(k);
+            if (it != key_idx->end()) dup_idx = it->second;
+          }
+          if (dup_idx == kNotFound && obj.size() >= opt.max_object_keys) {
             ok = fail("too many object keys");
             break;
           }
@@ -437,12 +450,23 @@ struct Parser {
           p++;
           Value v;
           if (!value(v)) { ok = false; break; }
-          if (it != key_idx.end()) {
-            out.obj()[it->second].second = std::move(v);  // duplicate keys: last wins (Python)
+          if (dup_idx != kNotFound) {
+            obj[dup_idx].second = std::move(v);  // duplicate keys: last wins (Python)
+          } else if (!key_idx) {
+            if (obj.size() < kSmallObjectLimit) {
+              obj.emplace_back(std::move(k), std::move(v));
+            } else {
+              auto& map = key_idx.emplace(0, KeyHash(hash_seed));
+              map.reserve(kSmallObjectLimit * 2);
+              for (size_t i = 0; i < obj.size(); i++) map.emplace(obj[i].first, i);
+              size_t idx = obj.size();
+              map.emplace(k, idx);
+              obj.emplace_back(std::move(k), std::move(v));
+            }
           } else {
-            size_t idx = out.obj().size();
-            key_idx.emplace(k, idx);
-            out.obj().emplace_back(std::move(k), std::move(v));
+            size_t idx = obj.size();
+            key_idx->emplace(k, idx);
+            obj.emplace_back(std::move(k), std::move(v));
           }
           ws();
           if (p < e && *p == ',') { p++; continue; }
