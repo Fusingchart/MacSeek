@@ -181,6 +181,8 @@ std::unique_ptr<tok::Tokenizer> make_test_tokenizer() {
   v.types.push_back(tok::kTokUserDefined);
   v.tokens.push_back("</think>");
   v.types.push_back(tok::kTokUserDefined);
+  v.tokens.push_back("<｜deepseek_image｜>");
+  v.types.push_back(tok::kTokControl);
 
   v.bos = 0;
   v.eos = 1;
@@ -1010,7 +1012,279 @@ void test_worker_exception_containment(const tok::Tokenizer& tk) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Test 8: Auth, bodyless routes, and method/path checks reject before reading body bytes and close connection
+// Test 8: /v1/tokenize vision token expansion (dimensions + raw base64 header), response_format parity, unloaded rejection
+// ---------------------------------------------------------------------------------------------------------------
+class VisionTestBackend : public server::Backend {
+ public:
+  explicit VisionTestBackend(const tok::Tokenizer& tk)
+      : tk_(tk), img_tok_id_(tk.find_token("<｜deepseek_image｜>")), tok_a_(tk.find_token("A")) {}
+
+  std::string model_id() const override { return "vision-test"; }
+  int max_context() const override { return 4096; }
+
+  server::BackendCapabilities capabilities() const override {
+    server::BackendCapabilities c;
+    c.vision_loaded = true;
+    c.max_images_per_request = 4;
+    c.max_image_edge = 4096;
+    c.max_image_pixels = 4000000ull;
+    c.max_request_pixels = 6000000ull;
+    c.max_image_bytes = 1048576ull;
+    return c;
+  }
+
+  static int siglip2_tokens(int width, int height) {
+    const int p = 14, r = 3, min_pixels = 295936, max_n_token = 1024;
+    int w = width, h = height;
+    if (w > 0 && h > 0 && (int64_t)w * (int64_t)h < (int64_t)min_pixels) {
+      const double ratio = std::sqrt((double)min_pixels / ((double)w * (double)h));
+      w = (int)(w * ratio);
+      h = (int)(h * ratio);
+    }
+    int best_w = ((w + p - 1) / p) * p;
+    int best_h = ((h + p - 1) / p) * p;
+    auto llm_grid = [&](int bh, int bw, int& lh, int& lw) {
+      lh = ((bh / p) + r - 1) / r;
+      lw = ((bw / p) + r - 1) / r;
+    };
+    auto num_tok = [](int lh, int lw) { return lh * (lw + 1) + 2; };
+    int lh = 0, lw = 0;
+    llm_grid(best_h, best_w, lh, lw);
+    if (num_tok(lh, lw) > max_n_token) {
+      const double asp = (double)h / (double)w;
+      const double max_w_f = std::sqrt((double)(max_n_token - 2) / asp + 0.25) - 0.5;
+      const double max_h_f = max_w_f * asp;
+      const int cell = p * r;
+      if (max_w_f < 1.0) {
+        best_h = ((max_n_token - 2) / 2) * cell;
+        best_w = cell;
+      } else if (max_h_f < 1.0) {
+        best_h = cell;
+        best_w = (max_n_token - 3) * cell;
+      } else {
+        const double beta = std::min(std::floor(max_w_f) * cell / (double)w, std::floor(max_h_f) * cell / (double)h);
+        best_h = (int)std::floor((double)h * beta / p) * p;
+        best_w = (int)std::floor((double)w * beta / p) * p;
+      }
+      llm_grid(best_h, best_w, lh, lw);
+    }
+    return num_tok(lh, lw);
+  }
+
+  bool inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                            std::string* err, int* http_status = nullptr) const override {
+    if (http_status) *http_status = 400;
+    width = 0;
+    height = 0;
+    if (len >= 24 && memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(bytes + 12, "IHDR", 4) == 0) {
+      auto be32 = [](const uint8_t* p) -> uint32_t {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+      };
+      width = (int)be32(bytes + 16);
+      height = (int)be32(bytes + 20);
+      if (width > 0 && height > 0) return true;
+    }
+    if (err) *err = "unsupported or corrupted image header";
+    return false;
+  }
+
+  bool count_image_tokens(int width, int height, int& out_tokens,
+                          std::string* err, int* http_status = nullptr) const override {
+    if (http_status) *http_status = 400;
+    if (width <= 0 || height <= 0) {
+      if (err) *err = "image dimensions must be positive";
+      return false;
+    }
+    out_tokens = siglip2_tokens(width, height);
+    return true;
+  }
+
+  bool prepare_images(const std::vector<json::Value>& image_blocks,
+                      const std::vector<int32_t>& raw_ids,
+                      std::vector<int32_t>& expanded_ids,
+                      std::vector<server::ImageAttachment>& out_atts,
+                      std::string* err,
+                      int* http_status = nullptr) override {
+    prepare_calls_++;
+    expanded_ids.clear();
+    out_atts.clear();
+    size_t idx = 0;
+    for (int32_t id : raw_ids) {
+      if (id != img_tok_id_) {
+        expanded_ids.push_back(id);
+        continue;
+      }
+      if (idx >= image_blocks.size()) {
+        if (http_status) *http_status = 400;
+        if (err) *err = "image placeholder mismatch";
+        return false;
+      }
+      idx++;
+      int n_tokens = siglip2_tokens(64, 64);
+      expanded_ids.insert(expanded_ids.end(), (size_t)n_tokens, img_tok_id_);
+    }
+    return true;
+  }
+
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    last_prompt_tokens_ = (int)prompt.size();
+    emit(tok_a_);
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  int prepare_calls_ = 0;
+  int last_prompt_tokens_ = 0;
+
+ private:
+  const tok::Tokenizer& tk_;
+  int32_t img_tok_id_ = -1;
+  int32_t tok_a_ = 0;
+};
+
+void test_tokenize_vision_and_schema(const tok::Tokenizer& tk) {
+  // Minimal valid 64x64 PNG header (24 bytes: PNG signature + IHDR length/type/width=64/height=64) in base64:
+  // 89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52 00 00 00 40 00 00 00 40
+  const std::string png64_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+  const std::string png64_data_url = "data:image/png;base64," + png64_b64;
+
+  // 1. Unloaded vision backend rejects images in /v1/tokenize with HTTP 400.
+  {
+    server::EchoBackend echo_be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, echo_be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const std::string req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"hi"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r = http_req(srv.port(), "POST", "/v1/tokenize", req, 2000);
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("vision projector") != std::string::npos);
+    srv.stop();
+  }
+
+  // 2. Vision-enabled backend: dimension metadata, raw base64 header, response_format parity, and limits.
+  {
+    VisionTestBackend vbe(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // Baseline text-only count.
+    const std::string text_req =
+        R"({"messages":[{"role":"user","content":"describe this"}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_text = http_req(port, "POST", "/v1/tokenize", text_req, 2000);
+    CHECK_EQ(r_text.status, 200);
+    json::Value j_text;
+    CHECK(json::parse(r_text.body, j_text));
+    const long long text_count = j_text["count"].as_int();
+    CHECK(text_count > 0);
+    CHECK(j_text["image_tokens"].is_null());
+
+    // Dimension-only multimodal request (64x64 -> 184 SigLIP2 tokens).
+    const std::string dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_dim = http_req(port, "POST", "/v1/tokenize", dim_req, 2000);
+    CHECK_EQ(r_dim.status, 200);
+    json::Value j_dim;
+    CHECK(json::parse(r_dim.body, j_dim));
+    const long long dim_count = j_dim["count"].as_int();
+    CHECK_EQ(j_dim["image_tokens"].as_int(), 184);
+    CHECK_EQ(j_dim["context_max"].as_int(), 4096);
+    CHECK_EQ(j_dim["remaining"].as_int(), 4096 - dim_count);
+    CHECK_EQ(vbe.prepare_calls_, 0);  // must NOT call prepare_images / GPU path
+
+    // Raw base64 PNG header inspection matches dimension metadata count exactly.
+    const std::string b64_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")") +
+        png64_data_url +
+        R"("}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_b64 = http_req(port, "POST", "/v1/tokenize", b64_req, 2000);
+    CHECK_EQ(r_b64.status, 200);
+    json::Value j_b64;
+    CHECK(json::parse(r_b64.body, j_b64));
+    CHECK_EQ(j_b64["count"].as_int(), dim_count);
+    CHECK_EQ(j_b64["image_tokens"].as_int(), 184);
+    CHECK_EQ(vbe.prepare_calls_, 0);
+
+    // Parity with Server::handle_chat for identical multimodal + json_schema request.
+    const std::string schema_str =
+        R"("response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}})";
+    const std::string mm_schema_tok_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"},)") +
+        schema_str + "}";
+    Resp r_mm_schema_tok = http_req(port, "POST", "/v1/tokenize", mm_schema_tok_req, 2000);
+    CHECK_EQ(r_mm_schema_tok.status, 200);
+    json::Value j_mm_schema_tok;
+    CHECK(json::parse(r_mm_schema_tok.body, j_mm_schema_tok));
+    CHECK(j_mm_schema_tok["count"].as_int() > dim_count);
+
+    const std::string mm_schema_chat_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")") +
+        png64_data_url +
+        R"("}},{"type":"text","text":"describe this"}]}],"stream":false,"chat_template_kwargs":{"thinking_mode":"chat"},)" +
+        schema_str + "}";
+    Resp r_chat = http_req(port, "POST", "/v1/chat/completions", mm_schema_chat_req, 2000);
+    CHECK_EQ(r_chat.status, 200);
+    json::Value j_chat;
+    CHECK(json::parse(r_chat.body, j_chat));
+    CHECK_EQ(j_mm_schema_tok["count"].as_int(), j_chat["usage"]["prompt_tokens"].as_int());
+    CHECK_EQ(j_mm_schema_tok["count"].as_int(), (long long)vbe.last_prompt_tokens_);
+
+    // Invalid explicit dimensions return 400.
+    const std::string bad_dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":-1,"height":64}}]}]})";
+    Resp r_bad_dim = http_req(port, "POST", "/v1/tokenize", bad_dim_req, 2000);
+    CHECK_EQ(r_bad_dim.status, 400);
+
+    // Oversized dimensions exceed max_image_edge -> 413.
+    const std::string big_dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":5000,"height":64}}]}]})";
+    Resp r_big_dim = http_req(port, "POST", "/v1/tokenize", big_dim_req, 2000);
+    CHECK_EQ(r_big_dim.status, 413);
+
+    // return_tokens=true expands image placeholder tokens so tokens.size() == count.
+    const std::string ret_tok_req =
+        R"({"return_tokens":true,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"image_url","image_url":{"width":120,"height":80}},{"type":"text","text":"compare"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_ret_tok = http_req(port, "POST", "/v1/tokenize", ret_tok_req, 2000);
+    CHECK_EQ(r_ret_tok.status, 200);
+    json::Value j_ret_tok;
+    CHECK(json::parse(r_ret_tok.body, j_ret_tok));
+    const long long expected_img_toks = (long long)VisionTestBackend::siglip2_tokens(64, 64) +
+                                        (long long)VisionTestBackend::siglip2_tokens(120, 80);
+    CHECK_EQ(j_ret_tok["image_tokens"].as_int(), expected_img_toks);
+    CHECK(j_ret_tok["tokens"].is_array());
+    CHECK_EQ(j_ret_tok["tokens"].size(), (size_t)j_ret_tok["count"].as_int());
+    const int32_t img_tok_id = tk.find_token("<｜deepseek_image｜>");
+    long long expanded_img_count = 0;
+    for (const auto& tv : j_ret_tok["tokens"].arr()) {
+      if (tv.as_int() == (long long)img_tok_id) expanded_img_count++;
+    }
+    CHECK_EQ(expanded_img_count, expected_img_toks);
+
+    // Strict base64 rejection matches VisionEncoder (non-zero trailing padding bits, bad padding, 1-char remainder).
+    const std::vector<std::string> bad_b64 = {
+        "AB==", "AAB=", "AAAA=", "AA=", "AAA==", "AA=A", "AA==xyz", "A",
+    };
+    for (const auto& bad : bad_b64) {
+      const std::string bad_req =
+          std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+          bad + R"("}}]}]})";
+      Resp r_bad = http_req(port, "POST", "/v1/tokenize", bad_req, 2000);
+      CHECK_EQ(r_bad.status, 400);
+    }
+
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Auth, bodyless routes, and method/path checks reject before reading body bytes and close connection
 // ---------------------------------------------------------------------------------------------------------------
 void test_header_validation_before_body_read(const tok::Tokenizer& tk) {
   std::string ui_file = "/tmp/macseek_http_srv_ui_" + std::to_string((long)getpid()) + ".html";
@@ -1951,6 +2225,7 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_tokenize_vision_and_schema(*tk);
   test_skip_prefill_on_shutdown(*tk);
   test_skip_prefill_on_sse_disconnect(*tk);
   test_nonblocking_503_stalled_peers(*tk);

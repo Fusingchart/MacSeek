@@ -388,6 +388,54 @@ class TestVisionBackend final : public server::Backend {
       : tk_(tk), ve_(ve), model_dim_(model_dim) {}
   void set_model_dim(int dim) { model_dim_ = dim; }
   std::string model_id() const override { return "test-vision"; }
+  server::BackendCapabilities capabilities() const override {
+    server::BackendCapabilities c;
+    if (ve_) {
+      const auto& lim = ve_->limits();
+      c.vision_loaded = true;
+      c.max_images_per_request = lim.max_images_per_request;
+      c.max_image_edge = lim.max_image_edge;
+      c.max_image_pixels = lim.max_image_pixels;
+      c.max_request_pixels = lim.max_request_pixels;
+      c.max_image_bytes = lim.max_image_bytes;
+    }
+    return c;
+  }
+  bool inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                            std::string* err, int* http_status) const override {
+    if (http_status) *http_status = 400;
+    width = 0;
+    height = 0;
+    if (!ve_) {
+      if (err) *err = "vision projector is not loaded";
+      return false;
+    }
+    if (!ve_->validate_for_model_dim(model_dim_, err)) return false;
+    bool over_budget = false;
+    if (!ve_->inspect_image_header(bytes, len, width, height, err, &over_budget)) {
+      if (over_budget && http_status) *http_status = 413;
+      return false;
+    }
+    return true;
+  }
+  bool count_image_tokens(int width, int height, int& out_tokens,
+                          std::string* err, int* http_status) const override {
+    if (http_status) *http_status = 400;
+    out_tokens = 0;
+    if (!ve_) {
+      if (err) *err = "vision projector is not loaded";
+      return false;
+    }
+    if (!ve_->validate_for_model_dim(model_dim_, err)) return false;
+    if (width <= 0 || height <= 0) {
+      if (err) *err = "image dimensions must be positive";
+      return false;
+    }
+    int lh = 0, lw = 0, bh = 0, bw = 0;
+    ve_->plan_grid(width, height, lh, lw, bh, bw);
+    out_tokens = lh * (lw + 1) + 2;
+    return true;
+  }
   bool prepare_images(const std::vector<json::Value>& image_blocks,
                       const std::vector<int32_t>& raw_ids,
                       std::vector<int32_t>& expanded_ids,
@@ -1319,6 +1367,48 @@ int main() {
           err.clear();
           CHECK(!ve->encode_json_block(jb, /*allow_local_file=*/false, &err, &ob));
           CHECK(!ob && !err.empty());
+          // /v1/tokenize must reject the exact same malformed base64 with HTTP 400.
+          const std::string bad_url = "data:image/png;base64," + bad;
+          CHECK(http_post_json(port, "/v1/tokenize", make_chat_body({bad_url})).status == 400);
+        }
+
+        // Real full valid PNG (120x80) through VisionEncoder::inspect_image_header and /v1/tokenize (return_tokens=true)
+        // must match /v1/chat/completions prompt_tokens and expand tokens.size() == count.
+        {
+          int rw = 0, rh = 0;
+          bool ob = false;
+          err.clear();
+          CHECK(ve->inspect_image_header(png_120x80.data(), png_120x80.size(), rw, rh, &err, &ob));
+          CHECK(!ob && rw == 120 && rh == 80);
+
+          json::Value tok_req;
+          CHECK(json::parse(make_chat_body({url_120x80}), tok_req, &err));
+          tok_req.set("return_tokens", json::Value(true));
+          HttpResp r_tok = http_post_json(port, "/v1/tokenize", tok_req.dump());
+          CHECK(r_tok.status == 200);
+          json::Value j_tok;
+          CHECK(json::parse(r_tok.body, j_tok, &err));
+          int exp_lh = 0, exp_lw = 0, exp_bh = 0, exp_bw = 0;
+          ve->plan_grid(120, 80, exp_lh, exp_lw, exp_bh, exp_bw);
+          const long long exp_img_toks = (long long)(exp_lh * (exp_lw + 1) + 2);
+          CHECK(j_tok["image_tokens"].as_int() == exp_img_toks);
+          CHECK(j_tok["tokens"].is_array() && j_tok["tokens"].size() == (size_t)j_tok["count"].as_int());
+
+          HttpResp r_chat = http_post_json(port, "/v1/chat/completions", make_chat_body({url_120x80}));
+          CHECK(r_chat.status == 200);
+          json::Value j_chat;
+          CHECK(json::parse(r_chat.body, j_chat, &err));
+          CHECK(j_tok["count"].as_int() == j_chat["usage"]["prompt_tokens"].as_int());
+
+          // Truncated 24-byte PNG header must be rejected consistently by /v1/tokenize (HTTP 400).
+          const std::string trunc_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+          CHECK(http_post_json(port, "/v1/tokenize", make_chat_body({trunc_url})).status == 400);
+
+          // Mismatched model_dim must be rejected consistently on both /v1/tokenize and /v1/chat/completions.
+          be.set_model_dim(PD + 64);
+          CHECK(http_post_json(port, "/v1/tokenize", make_chat_body({url_120x80})).status == 400);
+          CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url_120x80})).status == 400);
+          be.set_model_dim(PD);
         }
 
         // Valid unpadded base64 must remain accepted

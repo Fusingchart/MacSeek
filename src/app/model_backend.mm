@@ -203,6 +203,64 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                            out_atts, err, http_status);
 }
 
+bool ModelBackend::inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                                        std::string* err, int* http_status) const {
+  if (http_status) *http_status = 400;
+  width = 0;
+  height = 0;
+  const ds41::VisionEncoder* ve = m_ ? m_->vision() : nullptr;
+  if (!ve) {
+    if (err) {
+      *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
+    }
+    return false;
+  }
+  if (!ve->validate_for_model_dim(m_->config().dim, err)) {
+    return false;
+  }
+  bool over_budget = false;
+  if (!ve->inspect_image_header(bytes, len, width, height, err, &over_budget)) {
+    if (over_budget && http_status) *http_status = 413;
+    return false;
+  }
+  return true;
+}
+
+bool ModelBackend::count_image_tokens(int width, int height, int& out_tokens,
+                                      std::string* err, int* http_status) const {
+  if (http_status) *http_status = 400;
+  out_tokens = 0;
+  const ds41::VisionEncoder* ve = m_ ? m_->vision() : nullptr;
+  if (!ve) {
+    if (err) {
+      *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
+    }
+    return false;
+  }
+  if (!ve->validate_for_model_dim(m_->config().dim, err)) {
+    return false;
+  }
+  if (width <= 0 || height <= 0) {
+    if (err) *err = "image dimensions must be positive";
+    return false;
+  }
+  const auto& lim = ve->limits();
+  if (width > lim.max_image_edge || height > lim.max_image_edge ||
+      (uint64_t)width > lim.max_image_pixels / (uint64_t)height) {
+    if (http_status) *http_status = 413;
+    if (err) {
+      *err = "image dimensions (" + std::to_string(width) + "x" + std::to_string(height) +
+             ") exceed vision budget (" + std::to_string(lim.max_image_edge) + " max edge, " +
+             std::to_string(lim.max_image_pixels) + " max pixels)";
+    }
+    return false;
+  }
+  int n_llm_h = 0, n_llm_w = 0, best_h = 0, best_w = 0;
+  ve->plan_grid(width, height, n_llm_h, n_llm_w, best_h, best_w);
+  out_tokens = n_llm_h * (n_llm_w + 1) + 2;
+  return true;
+}
+
 Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParams& p,
                               const std::function<bool(int32_t)>& emit) {
   {

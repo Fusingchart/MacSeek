@@ -2125,6 +2125,204 @@ struct TextStream {
   }
 };
 
+// Strict base64 decoder with upper byte bound (ignores ASCII whitespace; supports standard +/ and URL-safe -_).
+// Matches ds41::VisionEncoder's strict base64 rules: rejects invalid padding counts, mid-stream padding,
+// 1-char trailing remainders, and non-zero trailing padding bits.
+bool decode_base64_bounded(std::string_view src, std::vector<uint8_t>& out, size_t max_bytes, bool* over_budget) {
+  static const int8_t kLut[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  if (over_budget) *over_budget = false;
+  out.clear();
+  out.reserve(std::min(max_bytes, (src.size() / 4) * 3 + 3));
+  uint32_t val = 0;
+  int quantum = 0;
+  int pad = 0;
+  for (unsigned char c : src) {
+    int8_t d = kLut[c];
+    if (d == -2) continue;  // whitespace
+    if (d == -3) {          // '=' padding
+      pad++;
+      if (pad > 2) {
+        out.clear();
+        return false;
+      }
+      continue;
+    }
+    if (d < 0 || pad > 0) {
+      out.clear();
+      return false;
+    }
+    val = (val << 6) | (uint32_t)d;
+    quantum++;
+    if (quantum == 4) {
+      if (out.size() + 3 > max_bytes) {
+        out.clear();
+        if (over_budget) *over_budget = true;
+        return false;
+      }
+      out.push_back((uint8_t)((val >> 16) & 0xFFu));
+      out.push_back((uint8_t)((val >> 8) & 0xFFu));
+      out.push_back((uint8_t)(val & 0xFFu));
+      val = 0;
+      quantum = 0;
+    }
+  }
+  if (quantum == 0) {
+    if (pad != 0) {
+      out.clear();
+      return false;
+    }
+  } else if (quantum == 1) {
+    out.clear();
+    return false;
+  } else if (quantum == 2) {
+    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 1 > max_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 4) & 0xFFu));
+  } else if (quantum == 3) {
+    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 2 > max_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 10) & 0xFFu));
+    out.push_back((uint8_t)((val >> 2) & 0xFFu));
+  }
+  return !out.empty();
+}
+
+// Extract explicit positive integer (width, height) metadata if present on an image block.
+// Returns 1 if valid dims found, 0 if no dim metadata present, -1 if dim metadata is present but invalid.
+int extract_explicit_image_dims(const Value& block, int& width, int& height, std::string* err) {
+  auto try_obj = [&](const Value& obj) -> int {
+    if (!obj.is_object()) return 0;
+    const Value* vw = obj.find("width");
+    const Value* vh = obj.find("height");
+    const bool has_w = vw && !vw->is_null();
+    const bool has_h = vh && !vh->is_null();
+    if (!has_w && !has_h) return 0;
+    if (!has_w || !has_h) {
+      if (err) *err = "image block must specify both 'width' and 'height'";
+      return -1;
+    }
+    int w = 0, h = 0;
+    if (!vw->try_as_int<int>(w, 1, std::numeric_limits<int>::max()) ||
+        !vh->try_as_int<int>(h, 1, std::numeric_limits<int>::max())) {
+      if (err) *err = "image 'width' and 'height' must be positive integers";
+      return -1;
+    }
+    width = w;
+    height = h;
+    return 1;
+  };
+  if (int rc = try_obj(block); rc != 0) return rc;
+  if (const Value* iu = block.find("image_url"); iu && iu->is_object()) {
+    if (int rc = try_obj(*iu); rc != 0) return rc;
+  }
+  if (const Value* src = block.find("source"); src && src->is_object()) {
+    if (int rc = try_obj(*src); rc != 0) return rc;
+  }
+  return 0;
+}
+
+// Extract and base64-decode inline image bytes from an OpenAI/Anthropic/DeepSeek image block.
+bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vector<uint8_t>& out,
+                                std::string* err, bool* over_budget) {
+  if (over_budget) *over_budget = false;
+  const size_t max_b64_chars = (max_bytes / 3 + 2) * 4 + 4096;
+  auto extract = [&](const std::string& url, bool is_raw_b64) -> bool {
+    if (is_raw_b64) {
+      if (url.size() > max_b64_chars) {
+        if (over_budget) *over_budget = true;
+        if (err) *err = "base64 image payload exceeds compressed size limit";
+        return false;
+      }
+      bool b64_over = false;
+      if (!decode_base64_bounded(url, out, max_bytes, &b64_over)) {
+        if (b64_over) {
+          if (over_budget) *over_budget = true;
+          if (err) *err = "base64 image payload exceeds compressed size limit";
+        } else if (err) {
+          *err = "invalid base64 image data";
+        }
+        return false;
+      }
+      return true;
+    }
+    if (url.rfind("data:", 0) == 0) {
+      const std::string_view url_sv(url);
+      const size_t comma = url_sv.find(',');
+      if (comma == std::string_view::npos || url_sv.substr(0, comma).find(";base64") == std::string_view::npos) {
+        if (err) *err = "unsupported data: image URL (expected ;base64,)";
+        return false;
+      }
+      const std::string_view payload = url_sv.substr(comma + 1);
+      if (payload.size() > max_b64_chars) {
+        if (over_budget) *over_budget = true;
+        if (err) *err = "data: image URL exceeds compressed size limit";
+        return false;
+      }
+      bool b64_over = false;
+      if (!decode_base64_bounded(payload, out, max_bytes, &b64_over)) {
+        if (b64_over) {
+          if (over_budget) *over_budget = true;
+          if (err) *err = "data: image URL exceeds compressed size limit";
+        } else if (err) {
+          *err = "invalid base64 payload in data: image URL";
+        }
+        return false;
+      }
+      return true;
+    }
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+      if (err) *err = "remote http(s) image URLs are disabled in local mode; send base64 data: URLs or width/height";
+      return false;
+    }
+    if (err) *err = "local file image paths are not allowed over HTTP; send base64 data: URLs or width/height";
+    return false;
+  };
+
+  if (block["data"].is_string() && !block["data"].str().empty()) {
+    return extract(block["data"].str(), true);
+  }
+  if (block["source"].is_object()) {
+    const auto& src = block["source"];
+    if (src["data"].is_string() && !src["data"].str().empty()) return extract(src["data"].str(), true);
+    if (src["url"].is_string() && !src["url"].str().empty()) return extract(src["url"].str(), false);
+    if (err) *err = "image.source missing data or url";
+    return false;
+  }
+  if (block["image_url"].is_object() && block["image_url"]["url"].is_string()) {
+    return extract(block["image_url"]["url"].str(), false);
+  }
+  if (block["image_url"].is_string()) {
+    return extract(block["image_url"].str(), false);
+  }
+  if (block["url"].is_string() && !block["url"].str().empty()) {
+    return extract(block["url"].str(), false);
+  }
+  if (err) *err = "unrecognized image block format";
+  return false;
+}
+
 constexpr size_t kHttpJsonMaxNodes = 65536;
 constexpr size_t kHttpJsonMaxCompletionNodes = 300000;
 constexpr size_t kHttpJsonMaxObjectKeys = 4096;
@@ -2174,11 +2372,15 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
 
   const bool return_tokens = body["return_tokens"].as_bool(false);
   std::vector<int32_t> ids;
+  std::vector<Value> image_blocks;
+  std::vector<int> image_token_counts;
+  int32_t img_tok_id = -1;
+  long long image_tokens = 0;
   const size_t max_prompt = prompt_byte_limit();
   if (has_msgs) {
     chat::Options opt;
     std::string prompt;
-    if (!chat::format_request(std::move(body), prompt, &err, &opt))
+    if (!chat::format_request(std::move(body), prompt, &err, &opt, &image_blocks))
       return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
     if (prompt.size() > max_prompt) {
       return send_response(fd, 413,
@@ -2187,6 +2389,84 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
                            keep_alive, cors_hdrs, wto);
     }
     ids = tok_.encode(prompt, true, false);
+    if (!image_blocks.empty()) {
+      const BackendCapabilities caps = be_.capabilities();
+      if (!caps.vision_loaded) {
+        return send_response(
+            fd, 400,
+            error_json("vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ"),
+            keep_alive, cors_hdrs, wto);
+      }
+      if (caps.max_images_per_request > 0 && (int)image_blocks.size() > caps.max_images_per_request) {
+        return send_response(
+            fd, 413,
+            error_json("too many images in request (" + std::to_string(image_blocks.size()) +
+                       " > max " + std::to_string(caps.max_images_per_request) + ")"),
+            keep_alive, cors_hdrs, wto);
+      }
+      img_tok_id = tok_.find_token("<｜deepseek_image｜>");
+      size_t n_ph = 0;
+      if (img_tok_id >= 0) {
+        for (int32_t id : ids) if (id == img_tok_id) n_ph++;
+      }
+      if (n_ph != image_blocks.size()) {
+        return send_response(
+            fd, 400,
+            error_json("image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
+                       std::to_string(image_blocks.size()) + " image blocks)"),
+            keep_alive, cors_hdrs, wto);
+      }
+      const size_t max_image_bytes = caps.max_image_bytes > 0 ? caps.max_image_bytes : (32ull << 20);
+      uint64_t rem_pixels = caps.max_request_pixels;
+      image_token_counts.reserve(image_blocks.size());
+      for (const Value& block : image_blocks) {
+        int w = 0, h = 0;
+        const int dim_rc = extract_explicit_image_dims(block, w, h, &err);
+        if (dim_rc < 0)
+          return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+        if (dim_rc == 0) {
+          std::vector<uint8_t> raw;
+          bool over_budget = false;
+          if (!extract_inline_image_bytes(block, max_image_bytes, raw, &err, &over_budget)) {
+            return send_response(fd, over_budget ? 413 : 400, error_json(err), keep_alive, cors_hdrs, wto);
+          }
+          int status = 400;
+          if (!be_.inspect_image_header(raw.data(), raw.size(), w, h, &err, &status)) {
+            const int code = (status >= 400 && status < 500) ? status : 400;
+            return send_response(fd, code, error_json(err), keep_alive, cors_hdrs, wto);
+          }
+        }
+        if ((caps.max_image_edge > 0 && (w > caps.max_image_edge || h > caps.max_image_edge)) ||
+            (caps.max_image_pixels > 0 && (uint64_t)w > caps.max_image_pixels / (uint64_t)h)) {
+          return send_response(
+              fd, 413,
+              error_json("image dimensions (" + std::to_string(w) + "x" + std::to_string(h) +
+                         ") exceed vision budget (" + std::to_string(caps.max_image_edge) + " max edge, " +
+                         std::to_string(caps.max_image_pixels) + " max pixels)"),
+              keep_alive, cors_hdrs, wto);
+        }
+        if (caps.max_request_pixels > 0) {
+          const uint64_t px = (uint64_t)w * (uint64_t)h;
+          if (px > rem_pixels) {
+            return send_response(
+                fd, 413,
+                error_json("total image pixels in request exceed vision budget (" +
+                           std::to_string(caps.max_request_pixels) + " max pixels)"),
+                keep_alive, cors_hdrs, wto);
+          }
+          rem_pixels -= px;
+        }
+        int n_tokens = 0;
+        int status = 400;
+        if (!be_.count_image_tokens(w, h, n_tokens, &err, &status)) {
+          const int code = (status >= 400 && status < 500) ? status : 400;
+          return send_response(fd, code, error_json(err), keep_alive, cors_hdrs, wto);
+        }
+        if (n_tokens < 1) n_tokens = 1;
+        image_token_counts.push_back(n_tokens);
+        image_tokens += (long long)n_tokens;
+      }
+    }
   } else {
     if (!content->is_string())
       return send_response(fd, 400, error_json("'content' must be a string"), keep_alive, cors_hdrs, wto);
@@ -2201,12 +2481,25 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
     ids = tok_.encode(content->str(), parse_special, add_special);
   }
 
-  const long long count = (long long)ids.size();
+  const long long count = (long long)ids.size() + image_tokens - (long long)image_blocks.size();
+  if (return_tokens && !image_blocks.empty()) {
+    std::vector<int32_t> expanded;
+    expanded.reserve((size_t)count);
+    size_t img_idx = 0;
+    for (int32_t id : ids) {
+      if (id == img_tok_id) {
+        expanded.insert(expanded.end(), (size_t)image_token_counts[img_idx++], img_tok_id);
+      } else {
+        expanded.push_back(id);
+      }
+    }
+    ids = std::move(expanded);
+  }
   const long long ctx_max = (long long)be_.max_context();
   const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
 
   std::string resp;
-  resp.reserve(128 + (return_tokens ? ids.size() * 8 : 0));
+  resp.reserve(160 + (return_tokens ? (size_t)count * 8 : 0));
   auto append_int = [&](auto v) {
     char buf[32];
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
@@ -2219,6 +2512,10 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   append_int(ctx_max);
   resp += ", \"remaining\": ";
   append_int(remaining);
+  if (!image_blocks.empty()) {
+    resp += ", \"image_tokens\": ";
+    append_int(image_tokens);
+  }
   if (return_tokens) {
     resp += ", \"tokens\": [";
     for (size_t i = 0; i < ids.size(); i++) {

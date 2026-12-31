@@ -2141,6 +2141,8 @@ async function addImageFiles(fileList) {
   }
   setAttachError(errs.length ? errs[0] + (errs.length > 1 ? ` (+${errs.length - 1} MORE)` : "") : "");
   renderTray();
+  updateCurl();
+  scheduleBudget(true);
 }
 
 function parseTools(raw = prefs.tools) {
@@ -2704,11 +2706,12 @@ document.querySelectorAll("#seg-format button").forEach((b) => b.addEventListene
   prefs.output_format = b.dataset.v;
   syncModeEffortUI();
   savePrefs();
+  scheduleBudget(true);
 }));
 
-$("#schema-name").addEventListener("input", (e) => { prefs.schema_name = e.target.value; savePrefs(true); });
+$("#schema-name").addEventListener("input", (e) => { prefs.schema_name = e.target.value; savePrefs(true); scheduleBudget(); });
 $("#schema-name").addEventListener("blur", () => updateCurl());
-$("#schema-body").addEventListener("input", (e) => { prefs.schema_body = e.target.value; updateSchemaUI(); savePrefs(true); });
+$("#schema-body").addEventListener("input", (e) => { prefs.schema_body = e.target.value; updateSchemaUI(); savePrefs(true); scheduleBudget(); });
 $("#schema-body").addEventListener("blur", () => updateCurl());
 $("#schema-format").addEventListener("click", () => {
   const res = parseSchema();
@@ -2717,6 +2720,7 @@ $("#schema-format").addEventListener("click", () => {
   $("#schema-body").value = prefs.schema_body;
   updateSchemaUI();
   savePrefs();
+  scheduleBudget(true);
 });
 
 document.querySelectorAll("#seg-ignore-eos button").forEach((b) => b.addEventListener("click", () => {
@@ -4032,6 +4036,8 @@ if ($("#tray-tiles")) {
       staged.splice(rmIdx, 1);
       setAttachError("");
       renderTray();
+      updateCurl();
+      scheduleBudget(true);
       const nextIdx = staged.length ? Math.min(rmIdx, staged.length - 1) : -1;
       restoreFocus([
         () => (nextIdx >= 0 ? $(`#tray-tiles button.tile-rm[data-rm-staged="${nextIdx}"]`) : null),
@@ -4240,7 +4246,43 @@ if ($("#text-file-input")) {
   });
 }
 
-function estimatePayloadTokens(messages) {
+function estimateImageTokens(width, height) {
+  const p = 14, r = 3, minPixels = 295936, maxNToken = 1024;
+  let w = Math.round(Number(width) || 0);
+  let h = Math.round(Number(height) || 0);
+  if (w <= 0 || h <= 0) { w = 512; h = 512; }
+  if (w * h < minPixels) {
+    const ratio = Math.sqrt(minPixels / (w * h));
+    w = Math.floor(w * ratio);
+    h = Math.floor(h * ratio);
+  }
+  let bestW = Math.ceil(w / p) * p;
+  let bestH = Math.ceil(h / p) * p;
+  const llmGrid = (bh, bw) => [Math.ceil((bh / p) / r), Math.ceil((bw / p) / r)];
+  const numTok = (lh, lw) => lh * (lw + 1) + 2;
+  let [lh, lw] = llmGrid(bestH, bestW);
+  if (numTok(lh, lw) > maxNToken) {
+    const asp = h / w;
+    const maxWF = Math.sqrt((maxNToken - 2) / asp + 0.25) - 0.5;
+    const maxHF = maxWF * asp;
+    const cell = p * r;
+    if (maxWF < 1) {
+      bestH = Math.floor((maxNToken - 2) / 2) * cell;
+      bestW = cell;
+    } else if (maxHF < 1) {
+      bestH = cell;
+      bestW = (maxNToken - 3) * cell;
+    } else {
+      const beta = Math.min(Math.floor(maxWF) * cell / w, Math.floor(maxHF) * cell / h);
+      bestH = Math.floor((h * beta) / p) * p;
+      bestW = Math.floor((w * beta) / p) * p;
+    }
+    [lh, lw] = llmGrid(bestH, bestW);
+  }
+  return numTok(lh, lw);
+}
+
+function estimatePayloadTokens(messages, responseFormat = buildResponseFormat()) {
   let n = 0;
   for (const m of messages) {
     if (typeof m.content === "string") {
@@ -4248,7 +4290,17 @@ function estimatePayloadTokens(messages) {
     } else if (Array.isArray(m.content)) {
       let t = 4;
       for (const b of m.content) {
-        if (b && b.type === "text" && typeof b.text === "string") t += approxTokens(b.text);
+        if (!b || typeof b !== "object") continue;
+        if (b.type === "text" && typeof b.text === "string") {
+          t += approxTokens(b.text);
+        } else if (b.type === "image_url" || b.type === "image") {
+          const dimObj = (b.image_url && typeof b.image_url === "object" && (b.image_url.width || b.image_url.height))
+            ? b.image_url
+            : (b.source && typeof b.source === "object" && (b.source.width || b.source.height))
+              ? b.source
+              : b;
+          t += estimateImageTokens(dimObj.width, dimObj.height);
+        }
       }
       n += t;
     } else {
@@ -4260,6 +4312,9 @@ function estimatePayloadTokens(messages) {
   const parsedTools = parseTools();
   if (parsedTools.valid && parsedTools.tools && parsedTools.tools.length) {
     n += approxTokens(JSON.stringify(parsedTools.tools));
+  }
+  if (responseFormat) {
+    n += approxTokens(JSON.stringify(responseFormat)) + 16;
   }
   return n;
 }
@@ -4284,7 +4339,8 @@ function computeDraftKey(includeDraft = true) {
   }
   const inputVal = $("#input") ? $("#input").value : "";
   const attSig = attachments.map((a) => `${a.id}:${a.size}:${a.name}`).join(",");
-  return `${base}|${hashString(inputVal)}|${attSig}`;
+  const imgSig = staged.map((img) => `${img.id}:${img.width || 0}x${img.height || 0}:${img.bytes || 0}`).join(",");
+  return `${base}|${hashString(inputVal)}|${attSig}|${imgSig}`;
 }
 
 function isOverflow() {
@@ -4392,8 +4448,9 @@ function isBudgetFresh(draftKey) {
 
 function runBudget({ includeDraft = true } = {}) {
   const draftKey = computeDraftKey(includeDraft);
-  const messages = buildMessagesPayload(null, { includeDraft });
-  if (!messages.length) {
+  const messages = buildMessagesPayload(null, { includeDraft, imageMode: "dimensions" });
+  const responseFormat = buildResponseFormat();
+  if (!messages.length && !responseFormat) {
     if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: 0, exact: tokenizeSupported, pending: false };
     budgetDirty = false;
@@ -4405,7 +4462,7 @@ function runBudget({ includeDraft = true } = {}) {
     renderBudget();
     return Promise.resolve();
   }
-  const fallbackCount = estimatePayloadTokens(messages);
+  const fallbackCount = estimatePayloadTokens(messages, responseFormat);
   if (!tokenizeSupported) {
     if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: fallbackCount, exact: false, pending: false };
@@ -4434,6 +4491,7 @@ function runBudget({ includeDraft = true } = {}) {
         chat_template_kwargs: { thinking_mode: prefs.mode, drop_thinking: Boolean(prefs.drop_thinking) },
         reasoning_effort: prefs.effort,
       };
+      if (responseFormat) payload.response_format = responseFormat;
       const parsedTools = parseTools();
       if (parsedTools.valid && parsedTools.tools && parsedTools.tools.length) payload.tools = parsedTools.tools;
       const r = await apiFetch("/v1/tokenize", {
@@ -4536,15 +4594,54 @@ function validateBeforeSend() {
   setComposerError("");
   return true;
 }
-function serializeUserMessage(mOrText, atts) {
+function buildResponseFormat() {
+  if (prefs.output_format === "json_object") {
+    return { type: "json_object" };
+  }
+  if (prefs.output_format === "json_schema") {
+    const res = parseSchema();
+    if (res.ok) {
+      return {
+        type: "json_schema",
+        json_schema: { name: prefs.schema_name.trim() || "response", schema: res.value },
+      };
+    }
+  }
+  return null;
+}
+function redactImageUrl(img, idx) {
+  let prefix = "data:image/png;base64,";
+  if (img && typeof img.dataUrl === "string") {
+    const m = img.dataUrl.match(/^(data:image\/[a-z0-9.+-]+;base64,)/i);
+    if (m) prefix = m[1];
+  } else if (img && typeof img.type === "string" && /^image\/[a-z0-9.+-]+$/i.test(img.type)) {
+    prefix = `data:${img.type};base64,`;
+  }
+  const w = Math.round(Number(img && img.width) || 0);
+  const h = Math.round(Number(img && img.height) || 0);
+  const dims = (w > 0 && h > 0) ? `_${w}x${h}` : "";
+  return `${prefix}<REDACTED_IMAGE_${idx}${dims}>`;
+}
+function serializeUserMessage(mOrText, atts, { imageMode = "full", redactState = null } = {}) {
   if (mOrText && typeof mOrText === "object") {
     const m = mOrText;
     const text = serializeUserText(m.content || "", m.attachments);
     const validImgs = Array.isArray(m.images)
-      ? m.images.filter((img) => img && safeImageUrl(img.dataUrl))
+      ? m.images.filter((img) => img && (safeImageUrl(img.dataUrl) || (imageMode === "dimensions" && Number(img.width) > 0 && Number(img.height) > 0)))
       : [];
     if (validImgs.length) {
-      const blocks = validImgs.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }));
+      const blocks = validImgs.map((img) => {
+        if (imageMode === "dimensions") {
+          const w = Math.round(Number(img.width) || 0);
+          const h = Math.round(Number(img.height) || 0);
+          return { type: "image_url", image_url: { width: w > 0 ? w : 512, height: h > 0 ? h : 512 } };
+        }
+        if (imageMode === "redacted") {
+          const idx = redactState ? ++redactState.count : 1;
+          return { type: "image_url", image_url: { url: redactImageUrl(img, idx) } };
+        }
+        return { type: "image_url", image_url: { url: img.dataUrl } };
+      });
       if (text) blocks.push({ type: "text", text });
       return { role: "user", content: blocks };
     }
@@ -4552,7 +4649,8 @@ function serializeUserMessage(mOrText, atts) {
   }
   return serializeUserText(mOrText, atts);
 }
-function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null } = {}) {
+function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null, imageMode = "full", redactState = null } = {}) {
+  const imgOpts = { imageMode, redactState };
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   const parsedTools = parseTools();
@@ -4567,7 +4665,7 @@ function buildMessagesPayload(extraImages, { includeDraft = false, continueNode 
       out.push(msg);
     } else if (m.role === "user") {
       if (m.content || (Array.isArray(m.images) && m.images.length) || (Array.isArray(m.attachments) && m.attachments.length)) {
-        out.push(serializeUserMessage(m));
+        out.push(serializeUserMessage(m, null, imgOpts));
       }
     } else if (m.role === "tool") {
       out.push({ role: "tool", tool_call_id: m.tool_call_id || "", content: String(m.content ?? "") });
@@ -4593,13 +4691,13 @@ function buildMessagesPayload(extraImages, { includeDraft = false, continueNode 
   }
   if (includeDraft) {
     const draftText = ($("#input") && $("#input").value) || "";
-    if (draftText.trim() || attachments.length) {
-      out.push(serializeUserMessage({ role: "user", content: draftText, attachments }));
+    if (draftText.trim() || staged.length || attachments.length) {
+      out.push(serializeUserMessage({ role: "user", content: draftText, images: staged, attachments }, null, imgOpts));
     } else if (out.length === 1 && out[0].role === "system") {
       out.push({ role: "user", content: "" });
     }
   } else if (Array.isArray(extraImages) && extraImages.length) {
-    out.push(serializeUserMessage({ role: "user", content: ($("#input") && $("#input").value) || "", images: extraImages, attachments }));
+    out.push(serializeUserMessage({ role: "user", content: ($("#input") && $("#input").value) || "", images: extraImages, attachments }, null, imgOpts));
   }
   return out;
 }
@@ -4609,11 +4707,13 @@ function buildBody(opts = {}) {
   const excludeId = typeof opts === "object" && opts ? opts.excludeId || null : null;
   const parsedTools = parseTools();
   const hasActiveTools = Boolean(parsedTools.valid && parsedTools.tools && parsedTools.tools.length);
-  const out = buildMessagesPayload(null, { continueNode, excludeId });
+  const imageMode = forCurl ? "redacted" : "full";
+  const redactState = forCurl ? { count: 0 } : null;
+  const out = buildMessagesPayload(null, { continueNode, excludeId, imageMode, redactState });
   if (forCurl) {
     const draft = $("#input") ? $("#input").value : "";
     if (draft.trim() || staged.length || attachments.length) {
-      out.push(serializeUserMessage({ role: "user", content: draft, images: staged, attachments }));
+      out.push(serializeUserMessage({ role: "user", content: draft, images: staged, attachments }, null, { imageMode, redactState }));
     } else if (!out.some((m) => m.role === "user")) {
       out.push({ role: "user", content: "hi" });
     }
@@ -4629,17 +4729,8 @@ function buildBody(opts = {}) {
     chat_template_kwargs: kw,
     reasoning_effort: prefs.effort,
   };
-  if (prefs.output_format === "json_object") {
-    body.response_format = { type: "json_object" };
-  } else if (prefs.output_format === "json_schema") {
-    const res = parseSchema();
-    if (res.ok) {
-      body.response_format = {
-        type: "json_schema",
-        json_schema: { name: prefs.schema_name.trim() || "response", schema: res.value },
-      };
-    }
-  }
+  const responseFormat = buildResponseFormat();
+  if (responseFormat) body.response_format = responseFormat;
   if (hasActiveTools) body.tools = parsedTools.tools;
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
   const stop = prefs.stop.split(",").map((s) => s.trim()).filter(Boolean);
