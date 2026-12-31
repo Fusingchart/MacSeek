@@ -1147,9 +1147,13 @@ function apiFetch(path, init = {}) {
 }
 const rawSavedPrefs = store.get("prefs", null);
 const savedPrefs = rawSavedPrefs && typeof rawSavedPrefs === "object" && !Array.isArray(rawSavedPrefs) ? rawSavedPrefs : null;
-const hasSavedMaxTokens = !!(savedPrefs && typeof savedPrefs.max_tokens === "number" && Number.isFinite(savedPrefs.max_tokens));
+let hasSavedMaxTokens = !!(savedPrefs && typeof savedPrefs.max_tokens === "number" && Number.isFinite(savedPrefs.max_tokens));
 let userEditedMaxTokens = false;
 let serverProps = null;
+let lastStatsModel = "";
+let serverReachability = "unknown"; // "unknown" | "online" | "offline" | "authRequired"
+let propsInFlight = null;
+let propsSeq = 0;
 let prefs = Object.assign({}, INITIAL_PREFS, savedPrefs || {});
 for (const [k] of FIELDS) {
   const v = prefs[k];
@@ -1966,8 +1970,11 @@ function syncComposerState() {
   if (attachTextBtn) attachTextBtn.disabled = busy;
   const attachBtn = $("#attach");
   if (attachBtn) {
-    attachBtn.disabled = visionEnabled === false || busy;
-    attachBtn.title = visionEnabled === false ? "Vision disabled (no mmproj loaded)" : "Attach images";
+    const serverDown = serverReachability === "offline" || serverReachability === "authRequired";
+    attachBtn.disabled = visionEnabled === false || serverDown || busy;
+    attachBtn.title = visionEnabled === false
+      ? "Vision disabled (no mmproj loaded)"
+      : (serverDown ? "Server unavailable" : "Attach images");
   }
   const sendBtn = $("#send");
   if (!sendBtn) return;
@@ -2501,7 +2508,9 @@ function deleteSubtree(nodeId) {
 }
 
 function currentModel() {
-  return (serverProps && typeof serverProps.model === "string" && serverProps.model) ? serverProps.model : "macseek";
+  if (serverProps && typeof serverProps.model === "string" && serverProps.model) return serverProps.model;
+  if (lastStatsModel) return lastStatsModel;
+  return "macseek";
 }
 
 function parseSchema() {
@@ -2599,7 +2608,11 @@ function renderFields() {
   updateCurl();
 }
 function savePrefs(debounceCurl = false) {
-  store.set("prefs", prefs);
+  const toStore = Object.assign({}, prefs);
+  if (!hasSavedMaxTokens && !userEditedMaxTokens) {
+    delete toStore.max_tokens;
+  }
+  store.set("prefs", toStore);
   if (debounceCurl === "skip") return;
   if (debounceCurl) scheduleCurlUpdate();
   else updateCurl();
@@ -2744,6 +2757,7 @@ $("#tools-clear").addEventListener("click", () => {
 });
 $("#resetdefaults").addEventListener("click", () => {
   Object.assign(prefs, SAMPLING_DEFAULTS);
+  hasSavedMaxTokens = false;
   userEditedMaxTokens = false;
   savePrefs();
   renderFields();
@@ -5042,7 +5056,8 @@ function renderTelemetryProps(p) {
     }
   } else {
     setText("#d-engram-cache", "—");
-    setText("#d-engram-src", "—");
+    const srcEl = $("#d-engram-src");
+    if (srcEl) { srcEl.textContent = "—"; srcEl.title = ""; }
   }
   if (dw) {
     const lockTxt = dw.locked ? "WIRED (MLOCK)" : "UNLOCKED";
@@ -5051,6 +5066,32 @@ function renderTelemetryProps(p) {
   } else {
     setText("#d-dense", "—");
   }
+}
+function clearServerTelemetry() {
+  serverProps = null;
+  visionEnabled = null;
+  visionLimits = Object.assign({}, DEFAULT_VISION_LIMITS);
+  setText("#e-phase", "—");
+  setText("#e-vision", "—");
+  setText("#e-spec", "—");
+  renderTelemetryProps(null);
+  renderTray();
+}
+function statsPropsDrifted(s) {
+  if (!serverProps || !s || typeof s !== "object") return false;
+  const statsModel = typeof s.model === "string" && s.model ? s.model : "";
+  const propsModel = typeof serverProps.model === "string" && serverProps.model ? serverProps.model : "";
+  if (statsModel && propsModel && statsModel !== propsModel) return true;
+  if (isNum(s.context_max) && s.context_max > 0 && isNum(serverProps.n_ctx) && serverProps.n_ctx > 0) {
+    if (Math.round(s.context_max) !== Math.round(serverProps.n_ctx)) return true;
+  }
+  const sp = s.spec && typeof s.spec === "object" ? s.spec : null;
+  const psp = serverProps.speculation && typeof serverProps.speculation === "object" ? serverProps.speculation : null;
+  if (sp && psp) {
+    if (typeof sp.enabled === "boolean" && typeof psp.enabled === "boolean" && sp.enabled !== psp.enabled) return true;
+    if (isNum(sp.k) && isNum(psp.spec_k) && Math.round(sp.k) !== Math.round(psp.spec_k)) return true;
+  }
+  return false;
 }
 function setAuthError(active, msg = "401 Unauthorized — API key required") {
   const ak = $("#f-api-key");
@@ -5103,9 +5144,11 @@ function refreshStats({ fromTimer = false } = {}) {
           const r = await apiFetch("/v1/stats");
           if (r.status === 401) {
             authRequired = true;
+            serverReachability = "authRequired";
             $("#dot").className = "dot off";
             $("#phase").textContent = "AUTH REQUIRED";
             if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+            clearServerTelemetry();
             setAuthError(true);
             renderApiBox();
             continue;
@@ -5113,12 +5156,13 @@ function refreshStats({ fromTimer = false } = {}) {
           if (!r.ok) throw new Error("http " + r.status);
           const s = await r.json();
           if (!s || typeof s !== "object") throw new Error("bad stats");
+          const wasUnreachable = serverReachability === "offline" || serverReachability === "authRequired";
+          serverReachability = "online";
           if (authRequired) {
             authRequired = false;
             if (!busy) $("#hint-left").textContent = "READY";
             setAuthError(false);
             renderApiBox();
-            if (!serverProps) loadProps();
           } else {
             setAuthError(false);
           }
@@ -5139,8 +5183,14 @@ function refreshStats({ fromTimer = false } = {}) {
       $("#phase").textContent = phase ? phase.toUpperCase() : "IDLE";
     }
     const modelName = typeof s.model === "string" && s.model ? s.model : "";
+    const statsModelChanged = Boolean(modelName && modelName !== lastStatsModel);
+    if (modelName) lastStatsModel = modelName;
     $("#model").textContent = modelName || "—";
     $("#model").title = modelName;
+    if (!serverProps && statsModelChanged) renderApiBox();
+    if (!serverProps || wasUnreachable || statsPropsDrifted(s)) {
+      loadProps();
+    }
     if (isNum(s.context_max) && s.context_max > 0) contextMax = Math.round(s.context_max);
     $("#ctx").textContent = isNum(s.context_used) ? Math.round(s.context_used).toLocaleString() : "—";
     $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
@@ -5257,7 +5307,10 @@ function refreshStats({ fromTimer = false } = {}) {
     }
     renderBudget();
         } catch {
-          $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
+          serverReachability = "offline";
+          $("#dot").className = "dot off";
+          $("#phase").textContent = "OFFLINE";
+          clearServerTelemetry();
         }
       } while (statsPending && !document.hidden);
     } finally {
@@ -5273,6 +5326,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
   } else {
+    if (serverReachability === "online") loadProps();
     refreshStats();
   }
 });
@@ -5306,14 +5360,18 @@ function renderApiBox() {
   }
   updateCurl();
 }
+function propsVisionValue(p) {
+  if (!p || typeof p !== "object") return null;
+  if (p.capabilities && typeof p.capabilities.vision_loaded === "boolean") return p.capabilities.vision_loaded;
+  if (p.modalities && typeof p.modalities.vision === "boolean") return p.modalities.vision;
+  if (typeof p.vision_loaded === "boolean") return p.vision_loaded;
+  return null;
+}
 function applyVisionProps(p) {
   if (!p || typeof p !== "object") return false;
   const prevEnabled = visionEnabled;
   const prevLimitsJson = JSON.stringify(visionLimits);
-  const v = p.modalities && typeof p.modalities.vision === "boolean"
-    ? p.modalities.vision
-    : (typeof p.vision_loaded === "boolean" ? p.vision_loaded : null);
-  if (v !== null) visionEnabled = v;
+  visionEnabled = propsVisionValue(p);
   const nextLim = Object.assign({}, DEFAULT_VISION_LIMITS);
   if (typeof p.max_body_bytes === "number" && Number.isFinite(p.max_body_bytes) && p.max_body_bytes > 0) {
     nextLim.max_body_bytes = p.max_body_bytes;
@@ -5329,66 +5387,79 @@ function applyVisionProps(p) {
 }
 function renderCapabilities() {
   if (!serverProps) return;
-  const v = serverProps.modalities && typeof serverProps.modalities.vision === "boolean"
-    ? serverProps.modalities.vision
-    : (typeof serverProps.vision_loaded === "boolean" ? serverProps.vision_loaded : null);
+  const v = propsVisionValue(serverProps);
   if (v !== null) {
     const lim = serverProps.vision_limits;
-    $("#e-vision").textContent = v
+    setText("#e-vision", v
       ? (lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON")
-      : "OFF";
+      : "OFF");
+  } else {
+    setText("#e-vision", "—");
   }
   const sp = serverProps.speculation;
   if (sp && typeof sp.enabled === "boolean") {
-    $("#e-spec").textContent = sp.enabled ? `ON · K=${sp.spec_k}` : "OFF";
+    setText("#e-spec", sp.enabled ? `ON · K=${sp.spec_k}` : "OFF");
+  } else {
+    setText("#e-spec", "—");
   }
 }
-async function loadProps() {
-  try {
-    const r = await apiFetch("/props");
-    if (r.status === 401) {
-      authRequired = true;
-      $("#dot").className = "dot off";
-      $("#phase").textContent = "AUTH REQUIRED";
-      if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
-      setAuthError(true);
-      renderApiBox();
-      return;
-    }
-    if (!r.ok) return;
-    const p = await r.json();
-    if (!p || typeof p !== "object") return;
-    if (authRequired) {
-      authRequired = false;
-      if (!busy) $("#hint-left").textContent = "READY";
-    }
-    setAuthError(false);
-    serverProps = p;
-    if (typeof p.default_max_tokens === "number" && p.default_max_tokens > 0) {
-      DEFAULTS.max_tokens = p.default_max_tokens;
-      if (!hasSavedMaxTokens && !userEditedMaxTokens) {
-        prefs.max_tokens = p.default_max_tokens;
-        const el = $("#f-max_tokens");
-        if (el) el.value = prefs.max_tokens;
+function loadProps(force = false) {
+  if (propsInFlight && !force) return propsInFlight;
+  const seq = ++propsSeq;
+  const req = (async () => {
+    try {
+      const r = await apiFetch("/props");
+      if (seq !== propsSeq) return;
+      if (r.status === 401) {
+        authRequired = true;
+        serverReachability = "authRequired";
+        $("#dot").className = "dot off";
+        $("#phase").textContent = "AUTH REQUIRED";
+        if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+        clearServerTelemetry();
+        setAuthError(true);
+        renderApiBox();
+        return;
       }
-    }
-    if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
-    if (typeof p.n_ctx === "number" && p.n_ctx > 0) {
-      contextMax = p.n_ctx;
-      if ($("#ctxmax").textContent === "—") $("#ctxmax").textContent = p.n_ctx.toLocaleString();
-    }
-    if (typeof p.tokenize === "boolean") tokenizeSupported = p.tokenize;
-    const visionChanged = applyVisionProps(p);
-    renderApiBox();
-    renderCapabilities();
-    renderTelemetryProps(p);
-    renderBudget();
-    scheduleBudget(true);
-    if (visionChanged) {
-      attachErrDismissed = false;
+      if (!r.ok) return;
+      const p = await r.json();
+      if (seq !== propsSeq) return;
+      if (!p || typeof p !== "object") return;
+      if (authRequired) {
+        authRequired = false;
+        if (!busy) $("#hint-left").textContent = "READY";
+      }
+      setAuthError(false);
+      serverReachability = "online";
+      serverProps = p;
+      if (typeof p.default_max_tokens === "number" && p.default_max_tokens > 0) {
+        DEFAULTS.max_tokens = p.default_max_tokens;
+        if (!hasSavedMaxTokens && !userEditedMaxTokens) {
+          prefs.max_tokens = p.default_max_tokens;
+          const el = $("#f-max_tokens");
+          if (el) el.value = prefs.max_tokens;
+        }
+      }
+      if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
+      if (typeof p.n_ctx === "number" && p.n_ctx > 0) {
+        contextMax = p.n_ctx;
+        if ($("#ctxmax").textContent === "—") $("#ctxmax").textContent = p.n_ctx.toLocaleString();
+      }
+      if (typeof p.tokenize === "boolean") tokenizeSupported = p.tokenize;
+      const visionChanged = applyVisionProps(p);
+      renderApiBox();
+      renderCapabilities();
+      renderTelemetryProps(p);
+      if (visionChanged) attachErrDismissed = false;
       renderTray();
+      renderBudget();
+      scheduleBudget(true);
+    } catch {} finally {
+      if (propsInFlight === req) propsInFlight = null;
     }
-  } catch {}
+  })();
+  propsInFlight = req;
+  return req;
 }
 
 // ---------- API box & auth ----------
@@ -5401,13 +5472,13 @@ if (apiKeyInput) {
     renderApiBox();
   });
   apiKeyInput.addEventListener("change", () => {
-    loadProps();
+    loadProps(true);
     refreshStats();
   });
   apiKeyInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      loadProps();
+      loadProps(true);
       refreshStats();
     }
   });

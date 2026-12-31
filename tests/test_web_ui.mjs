@@ -495,6 +495,8 @@ function createHarness(initialMsgs = [], opts = {}) {
 
   const document = {
     hidden: Boolean(opts.hidden),
+    get visibilityState() { return this.hidden ? "hidden" : "visible"; },
+    set visibilityState(v) { this.hidden = (v === "hidden"); },
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
     activeElement: null,
@@ -639,7 +641,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -652,7 +654,10 @@ function createHarness(initialMsgs = [], opts = {}) {
     setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
-    setFetch: (fn) => { fetchImpl = fn; },
+    setFetch: (fn) => {
+      fetchImpl = fn;
+      context.__test.clearInitProps();
+    },
     flushRaf: () => {
       const batch = rafQueue.splice(0);
       for (const item of batch) {
@@ -2222,6 +2227,368 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("503-to-200 startup recovery retries /props automatically and updates model, vision, telemetry, and max_tokens", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+  h.api.setServerProps(null);
+
+  let mode = "503";
+  let propsCalls = 0;
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/props")) {
+      propsCalls++;
+      if (mode === "503") return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "startup-model-v1",
+          n_ctx: 16384,
+          default_max_tokens: 2048,
+          modalities: { vision: false },
+          vision_loaded: false,
+          speculation: { enabled: true, spec_k: 4 },
+          quant_profile: { routed_gate_up: ["IQ1_S"], routed_down: ["IQ2_S"], shared: ["Q6_K"], token_embd: "Q6_K", engram: "IQ4_NL" },
+          engram: { external: false, type: "IQ4_NL", cache_bytes: 256 * 1048576, mode: "exact", threads: 8 },
+          dense_weights: { bytes: 4 * 1073741824, locked: true, token_embd_resident: true },
+        }),
+      };
+    }
+    if (mode === "503") return { ok: false, status: 503, json: async () => ({}) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        phase: "idle",
+        model: "startup-model-v1",
+        context_used: 0,
+        context_max: 16384,
+        requests: 0,
+        last: {},
+        spec: { enabled: true, active: false, k: 4 },
+      }),
+    };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(propsCalls, 1);
+  assert.equal(h.api.getServerReachability(), "offline");
+  assert.equal(h.byId.get("phase").textContent, "OFFLINE");
+  assert.equal(h.byId.get("e-phase").textContent, "—");
+
+  // Server finishes loading and returns 200.
+  mode = "200";
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(propsCalls, 2);
+  assert.equal(h.api.getServerReachability(), "online");
+  assert.equal(h.api.currentModel(), "startup-model-v1");
+  assert.equal(h.api.prefs.max_tokens, 2048);
+  assert.equal(h.byId.get("attach").disabled, true);
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+  assert.equal(h.byId.get("e-spec").textContent, "ON · K=4");
+  assert.equal(h.byId.get("e-quant").textContent, "IQ1_S / IQ4_NL");
+  assert.equal(h.byId.get("d-q-rgu").textContent, "IQ1_S");
+  assert.equal(h.byId.get("d-dense").textContent, "4.00 GIB · WIRED (MLOCK) · EMBD");
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes('"model":"startup-model-v1"'));
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes('"max_tokens":2048'));
+
+  // Steady-state polling must NOT re-fetch /props.
+  await h.api.refreshStats();
+  await h.api.refreshStats();
+  assert.equal(propsCalls, 2);
+});
+
+test("Model-A -> OFFLINE -> Model-B restart clears stale telemetry while preserving draft/staged and refreshes on recovery", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let state = "A";
+  let propsCalls = 0;
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (state === "OFFLINE") throw new Error("ECONNREFUSED");
+    if (u.endsWith("/props")) {
+      propsCalls++;
+      if (state === "A") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: "model-alpha",
+            n_ctx: 8192,
+            default_max_tokens: 1024,
+            modalities: { vision: false },
+            vision_loaded: false,
+            speculation: { enabled: false, spec_k: 0 },
+            quant_profile: { routed_gate_up: ["IQ1_S"], routed_down: ["IQ2_S"], shared: ["Q6_K"], token_embd: "Q6_K", engram: "IQ4_NL" },
+            engram: { external: false, type: "IQ4_NL", cache_bytes: 128 * 1048576, mode: "exact", threads: 4 },
+            dense_weights: { bytes: 2 * 1073741824, locked: false, token_embd_resident: false },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "model-beta-vision",
+          n_ctx: 32768,
+          default_max_tokens: 4096,
+          modalities: { vision: true },
+          vision_loaded: true,
+          vision_limits: { max_images_per_request: 8 },
+          speculation: { enabled: true, spec_k: 6 },
+          quant_profile: { routed_gate_up: ["Q4_K"], routed_down: ["Q4_K"], shared: ["Q8_0"], token_embd: "Q8_0", engram: "Q4_0" },
+          engram: { external: true, filename: "ext.gguf", type: "Q4_0", cache_bytes: 512 * 1048576, mode: "exact", threads: 16 },
+          dense_weights: { bytes: 8 * 1073741824, locked: true, token_embd_resident: true },
+        }),
+      };
+    }
+    if (state === "A") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ phase: "idle", model: "model-alpha", context_used: 0, context_max: 8192, requests: 1, last: {}, spec: { enabled: false, k: 0 } }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ phase: "idle", model: "model-beta-vision", context_used: 0, context_max: 32768, requests: 0, last: {}, spec: { enabled: true, k: 6 } }),
+    };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(propsCalls, 1);
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+  assert.equal(h.byId.get("attach").disabled, true);
+  assert.equal(h.api.isVisionLoaded(), false);
+
+  // Preserve composer draft text and staged images across OFFLINE.
+  h.byId.get("input").value = "draft prompt to keep";
+  const img = { id: 9, name: "keep.png", type: "image/png", bytes: 100, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
+  h.api.setStaged([img]);
+
+  // Go OFFLINE -> stale capability & diagnostics rows must clear.
+  state = "OFFLINE";
+  await h.api.refreshStats();
+  assert.equal(h.api.getServerReachability(), "offline");
+  assert.equal(h.byId.get("phase").textContent, "OFFLINE");
+  assert.equal(h.byId.get("e-phase").textContent, "—");
+  assert.equal(h.byId.get("e-vision").textContent, "—");
+  assert.equal(h.byId.get("e-spec").textContent, "—");
+  assert.equal(h.byId.get("e-quant").textContent, "—");
+  assert.equal(h.byId.get("d-q-rgu").textContent, "—");
+  assert.equal(h.byId.get("d-q-rd").textContent, "—");
+  assert.equal(h.byId.get("d-q-she").textContent, "—");
+  assert.equal(h.byId.get("d-engram-cache").textContent, "—");
+  assert.equal(h.byId.get("d-engram-src").textContent, "—");
+  assert.equal(h.byId.get("d-dense").textContent, "—");
+  assert.equal(h.byId.get("input").value, "draft prompt to keep");
+  assert.equal(h.api.getStaged().length, 1);
+
+  // Recover with Model-B -> /props re-fetches and updates UI, #attach, cURL, and payload.
+  state = "B";
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 2);
+  assert.equal(h.api.currentModel(), "model-beta-vision");
+  assert.equal(h.api.isVisionLoaded(), true);
+  assert.equal(h.byId.get("attach").disabled, false);
+  assert.equal(h.byId.get("e-vision").textContent, "ON · MAX 8 IMG");
+  assert.equal(h.byId.get("e-spec").textContent, "ON · K=6");
+  assert.equal(h.byId.get("e-quant").textContent, "Q4_K / Q4_0 · EXT");
+  assert.equal(h.byId.get("d-engram-src").textContent, "EXTERNAL GGUF (Q4_0)");
+  assert.equal(h.api.buildBody(false).model, "model-beta-vision");
+  assert.equal(h.api.buildBody(false).max_tokens, 4096);
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes('"model":"model-beta-vision"'));
+});
+
+test("stats drift, in-flight guard, visibilitychange, currentModel fallback, and max_tokens Reset Defaults work as specified", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let propsCalls = 0;
+  let resolveSlowProps = null;
+  let slowMode = false;
+  let statsPayload = { phase: "idle", model: "live-only-model", context_used: 0, context_max: 8192, requests: 0, last: {}, spec: { enabled: false, k: 0 } };
+  let propsPayload = { model: "live-only-model", n_ctx: 8192, default_max_tokens: 2048, modalities: { vision: false }, speculation: { enabled: false, spec_k: 0 } };
+
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/props")) {
+      propsCalls++;
+      if (slowMode) {
+        await new Promise((r) => { resolveSlowProps = r; });
+      }
+      return { ok: true, status: 200, json: async () => propsPayload };
+    }
+    return { ok: true, status: 200, json: async () => statsPayload };
+  });
+
+  // 1. currentModel() falls back to live /v1/stats model when serverProps is null, and "macseek" when both unavailable.
+  h.api.setServerProps(null);
+  slowMode = true;
+  await h.api.refreshStats();
+  assert.equal(h.api.currentModel(), "live-only-model");
+  assert.equal(propsCalls, 1);
+
+  // 2. In-flight guard prevents overlapping /props requests from concurrent refreshStats or visibilitychange.
+  await h.api.refreshStats();
+  h.document.visibilityState = "visible";
+  h.document.dispatchEvent({ type: "visibilitychange" });
+  const dupPromise = h.api.loadProps();
+  assert.equal(propsCalls, 1, "Concurrent poll ticks and visibilitychange must not overlap /props");
+
+  // Resolve slow /props.
+  slowMode = false;
+  resolveSlowProps();
+  await dupPromise;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.prefs.max_tokens, 2048);
+
+  // 3. visibilitychange to visible while online triggers guarded loadProps().
+  h.document.visibilityState = "visible";
+  h.document.dispatchEvent({ type: "visibilitychange" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 2);
+
+  // 4. Stats drift on context_max or spec.k triggers loadProps() without going offline.
+  statsPayload = { phase: "idle", model: "live-only-model", context_used: 0, context_max: 16384, requests: 0, last: {}, spec: { enabled: true, k: 4 } };
+  propsPayload = { model: "live-only-model", n_ctx: 16384, default_max_tokens: 3072, modalities: { vision: false }, speculation: { enabled: true, spec_k: 4 } };
+
+  // User edits max_tokens before drift -> custom value must be preserved.
+  const maxTokInput = h.byId.get("f-max_tokens");
+  if (maxTokInput) {
+    maxTokInput.value = "777";
+    maxTokInput.dispatchEvent({ type: "input", target: maxTokInput });
+  }
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 3);
+  if (maxTokInput) {
+    assert.equal(h.api.prefs.max_tokens, 777, "Custom max_tokens must survive server refresh");
+  }
+
+  // Clicking #resetdefaults restores tracking of server default_max_tokens.
+  h.byId.get("resetdefaults").click();
+  assert.equal(h.api.prefs.max_tokens, 3072);
+
+  // Next server default change now syncs automatically again.
+  statsPayload = { phase: "idle", model: "live-model-v2", context_used: 0, context_max: 16384, requests: 0, last: {}, spec: { enabled: true, k: 4 } };
+  propsPayload = { model: "live-model-v2", n_ctx: 16384, default_max_tokens: 6144, modalities: { vision: false }, speculation: { enabled: true, spec_k: 4 } };
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 4);
+  assert.equal(h.api.prefs.max_tokens, 6144);
+});
+
+test("Reset Defaults omits max_tokens from persisted prefs so server default_max_tokens still syncs after reload", async () => {
+  const h1 = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  h1.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m1", n_ctx: 8192, default_max_tokens: 2048 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m1", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h1.api.loadProps();
+  assert.equal(h1.api.prefs.max_tokens, 2048);
+
+  // User edits max_tokens -> persisted to macseek.prefs and survives reload.
+  const maxTokInput = h1.byId.get("f-max_tokens");
+  maxTokInput.value = "777";
+  maxTokInput.dispatchEvent({ type: "input", target: maxTokInput });
+  const savedAfterEdit = JSON.parse(h1.storage.get("macseek.prefs"));
+  assert.equal(savedAfterEdit.max_tokens, 777);
+
+  const hReloadCustom = createHarness([], { prefs: savedAfterEdit });
+  await new Promise((r) => setImmediate(r));
+  hReloadCustom.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m2", n_ctx: 16384, default_max_tokens: 6144 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m2", context_used: 0, context_max: 16384, requests: 0, last: {} }) };
+  });
+  await hReloadCustom.api.loadProps();
+  assert.equal(hReloadCustom.api.prefs.max_tokens, 777, "User-edited max_tokens must survive reload");
+
+  // Click Reset Defaults -> max_tokens is omitted from persisted prefs so reload syncs with server default_max_tokens.
+  hReloadCustom.byId.get("resetdefaults").click();
+  const savedAfterReset = JSON.parse(hReloadCustom.storage.get("macseek.prefs"));
+  assert.equal(Object.prototype.hasOwnProperty.call(savedAfterReset, "max_tokens"), false, "Reset Defaults must not persist max_tokens as user-edited");
+
+  const hReloadAfterReset = createHarness([], { prefs: savedAfterReset });
+  await new Promise((r) => setImmediate(r));
+  hReloadAfterReset.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m3", n_ctx: 32768, default_max_tokens: 8192 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m3", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await hReloadAfterReset.api.loadProps();
+  assert.equal(hReloadAfterReset.api.prefs.max_tokens, 8192, "After reload following Reset Defaults, server default_max_tokens must sync");
+});
+
+test("offline and 401 transitions clear stale serverProps vision capabilities and gate #attach until recovery", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let mode = "online";
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (mode === "offline") throw new Error("ECONNREFUSED");
+    if (mode === "401") return { ok: false, status: 401, json: async () => ({ error: { message: "Unauthorized" } }) };
+    if (u.endsWith("/props")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "vision-model",
+          n_ctx: 16384,
+          modalities: { vision: true },
+          vision_loaded: true,
+          vision_limits: { max_images_per_request: 4 },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "vision-model", context_used: 0, context_max: 16384, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(h.api.isVisionLoaded(), true);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Transition to OFFLINE -> stale vision capabilities must be cleared and #attach disabled.
+  mode = "offline";
+  await h.api.refreshStats();
+  assert.equal(h.api.getServerProps(), null);
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after OFFLINE");
+  assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while OFFLINE");
+
+  // Recover online -> vision re-enables.
+  mode = "online";
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isVisionLoaded(), true);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Transition to 401 -> stale vision capabilities must be cleared and #attach disabled.
+  mode = "401";
+  await h.api.refreshStats();
+  assert.equal(h.api.getServerProps(), null);
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after 401");
+  assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while AUTH REQUIRED");
 });
 
 test("stats scheduler enforces single-flight deduplication and coalesces pending refreshes on slow responses", async () => {
