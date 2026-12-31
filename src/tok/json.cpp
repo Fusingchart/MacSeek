@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace ms::json {
@@ -75,13 +76,6 @@ const std::string& Value::str() const {
   return kEmptyString;
 }
 
-std::string Value::num_text() const {
-  if (const auto* iv = std::get_if<int64_t>(&v_)) return std::to_string(*iv);
-  if (const auto* dv = std::get_if<double>(&v_)) return py_float_repr(*dv);
-  if (const auto* bi = std::get_if<BigInt>(&v_)) return bi->text;
-  return {};
-}
-
 const Value::Array& Value::arr() const {
   if (const auto* a = std::get_if<Array>(&v_)) return *a;
   return kEmptyArray;
@@ -89,9 +83,7 @@ const Value::Array& Value::arr() const {
 
 Value::Array& Value::arr() {
   if (auto* a = std::get_if<Array>(&v_)) return *a;
-  thread_local Array empty;
-  empty.clear();
-  return empty;
+  throw std::logic_error("json::Value::arr() called on non-array");
 }
 
 const Value::Object& Value::obj() const {
@@ -101,9 +93,7 @@ const Value::Object& Value::obj() const {
 
 Value::Object& Value::obj() {
   if (auto* o = std::get_if<Object>(&v_)) return *o;
-  thread_local Object empty;
-  empty.clear();
-  return empty;
+  throw std::logic_error("json::Value::obj() called on non-object");
 }
 
 const Value* Value::find(std::string_view k) const {

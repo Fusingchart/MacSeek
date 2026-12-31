@@ -125,7 +125,6 @@ class Value {
     if (const auto* s = std::get_if<std::string>(&v_)) return *s;
     return d;
   }
-  std::string num_text() const;
 
   // arrays
   const Array& arr() const;
