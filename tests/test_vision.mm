@@ -142,7 +142,7 @@ SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, 
       amax = std::max(amax, std::fabs(vals[i]));
     }
     const float d = amax > 0.0f ? amax / 127.0f : 1.0f;
-    const __fp16 h = (__fp16)d;
+    const _Float16 h = (_Float16)d;
     uint16_t d_bits;
     memcpy(&d_bits, &h, 2);
     memcpy(t.raw.data() + b * 34, &d_bits, 2);
