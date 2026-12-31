@@ -344,7 +344,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
     "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
     "text-attachments-bar", "text-attachments-list",
-    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
@@ -359,7 +359,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
-    "f-api-key", "api-base", "api-curl",
+    "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
@@ -381,6 +381,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
   byId.get("storage-warn").hidden = true;
+  byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -444,7 +445,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
-    innerHeight: 900,
+    innerHeight: opts.innerHeight ?? 900,
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -454,7 +455,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    matchMedia: opts.matchMedia || (() => ({ matches: false, addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -485,7 +486,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1849,9 +1850,10 @@ test("mobile header reflows status onto a full-width second row at <= 560px with
   );
   assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
 
-  // Preserve 860px single-row tablet rules and 44px touch targets.
+  // Preserve 860px single-row tablet rules and 44px touch targets via global --target-min token.
   assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
-  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?:root\s*\{\s*--target-min:\s*44px;\s*\}/);
 });
 
 test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
@@ -1926,7 +1928,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
   assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
-  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?--target-min:\s*44px/);
 });
 
 test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
@@ -2008,4 +2010,252 @@ test("composer uses rem container query to stack actions and wraps #text-attachm
   // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
   assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Static markup checks (Requirements 1-5)
+  assert.match(html, /id="attach-text"[^>]*aria-label="Attach local text or code files"/);
+  assert.match(html, /id="attach"[^>]*aria-label="Attach images"/);
+  assert.match(html, /class="budget-track"[^>]*role="progressbar"[^>]*aria-label="Token budget usage"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"[^>]*aria-valuetext=/);
+  assert.match(html, /id="schema-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /id="tools-err"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /id="api-key-err"[^>]*role="alert"[^>]*hidden/);
+
+  const h = createHarness();
+
+  // Requirement 1: renderBudget updates aria-valuenow and aria-valuetext on #budget-track
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 10000, default_max_tokens: 2000 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 10000, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  const trackEl = h.byId.get("budget-track");
+  assert.equal(trackEl.getAttribute("aria-valuenow"), "20");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("2,000"));
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("8,000 REMAINING"));
+
+  // Requirement 2: renderToolsStatus toggles aria-invalid and aria-describedby on #tools-json
+  const toolsEl = h.byId.get("tools-json");
+  h.api.prefs.tools = "{bad json";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), "true");
+  assert.equal(toolsEl.getAttribute("aria-describedby"), "tools-err");
+  assert.equal(h.byId.get("tools-err").hidden, false);
+
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"get_weather"}}]';
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+  assert.equal(h.byId.get("tools-err").hidden, true);
+
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 3: updateSchemaUI toggles aria-invalid and aria-describedby on #schema-body
+  const schemaEl = h.byId.get("schema-body");
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  assert.equal(schemaEl.getAttribute("aria-describedby"), "schema-status");
+
+  h.api.prefs.schema_body = '{"type":"object"}';
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  h.api.prefs.output_format = "text";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 4: HTTP 401 from /props, /v1/stats, and /v1/chat/completions links #f-api-key to #api-key-err
+  const apiKeyEl = h.byId.get("f-api-key");
+  const apiKeyErrEl = h.byId.get("api-key-err");
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+  assert.ok(apiKeyErrEl.textContent.length > 0);
+
+  // Successful /props clears auth error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/stats sets error; 200 from /v1/stats clears it
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/chat/completions sets error (and finally's refreshStats also sees 401 until key is fixed)
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 2, context_max: 4096, remaining: 4094 }) };
+  });
+  h.byId.get("input").value = "hi";
+  h.byId.get("composer").requestSubmit();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  // Subsequent 200 from /props clears error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // Requirement 6: toolCallsHtml includes fnName in textarea and button aria-labels (single & multi-pending)
+  const singleMsg = {
+    id: "m1",
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"NYC"}' } }],
+  };
+  const singleHtml = h.api.toolCallsHtml(singleMsg, 0, false, [singleMsg]);
+  assert.ok(singleHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(singleHtml.includes('aria-label="Submit tool result for get_weather and continue"'));
+  assert.ok(singleHtml.includes('aria-label="Save tool result for get_weather"'));
+
+  const multiMsg = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "lookup_time", arguments: "{}" } },
+    ],
+  };
+  const multiHtml = h.api.toolCallsHtml(multiMsg, 0, false, [multiMsg]);
+  assert.ok(multiHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
+});
+
+test("web/index.html enforces global --target-min CSS tokens for buttons across desktop and coarse-pointer viewports", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Default --target-min in :root and global button base rule
+  assert.match(css, /:root\s*\{[^}]*--target-min:\s*24px;/, "Expected --target-min: 24px in :root");
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/, "Expected base button rule using --target-min");
+
+  // .tile-rm uses --target-min instead of hardcoded 20px dimensions
+  const tileRmMatch = css.match(/\.tile-rm\s*\{[^}]*\}/);
+  assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
+  assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
+  assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
+  const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
+  const coarseBlock = coarseMatch[1];
+  assert.match(coarseBlock, /:root\s*\{\s*--target-min:\s*44px;\s*\}/, "Expected --target-min: 44px in coarse-pointer media query");
+  assert.ok(coarseBlock.includes(".msg .tools .branch-pos"));
+  assert.ok(coarseBlock.includes("details.think summary"));
+  assert.ok(coarseBlock.includes("details.diag summary"));
+  assert.ok(coarseBlock.includes(".field input"));
+  assert.ok(coarseBlock.includes("min-height: var(--target-min)"));
+  assert.ok(!coarseBlock.includes("header .acts button"), "Redundant button selectors should be removed from coarse-pointer allowlist");
+
+  // On coarse/mobile viewports, .tile-rm sits beside .tile-thumb instead of overlapping it.
+  assert.match(coarseBlock, /\.tile-box\s*\{[^}]*display:\s*flex/, "Coarse/mobile .tile-box should lay out thumbnail and remove button side-by-side");
+  assert.match(coarseBlock, /\.tile-rm\s*\{[^}]*position:\s*static/, "Coarse/mobile .tile-rm must not overlay .tile-thumb");
+});
+
+test("mobile dock caps #input autosize, condenses #budget-bar, and preserves desktop and short-viewport rules", async () => {
+  const mkMatchMedia = ({ mobile = false, short = false } = {}) => {
+    const listeners = [];
+    const mq = (q) => ({
+      get matches() {
+        if (q.includes("max-width: 860px")) return mobile;
+        if (q.includes("max-height: 450px")) return short;
+        return false;
+      },
+      addEventListener: (_ev, fn) => listeners.push(fn),
+    });
+    return {
+      matchMedia: mq,
+      setState(next) {
+        if (next.mobile !== undefined) mobile = next.mobile;
+        if (next.short !== undefined) short = next.short;
+        for (const fn of listeners) fn();
+      },
+    };
+  };
+
+  // Mobile viewport (360x640): autosize caps at min(640*0.22, 96) = 96px and budget text is condensed.
+  const mm = mkMatchMedia({ mobile: true, short: false });
+  const h = createHarness([], { innerHeight: 640, matchMedia: mm.matchMedia });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 32768, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: true, json: async () => ({ count: 2480, context_max: 32768, remaining: 26192 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  const input = h.byId.get("input");
+  input.scrollHeight = 400;
+  h.api.autosize();
+  assert.equal(input.style.height, "96px", "Mobile autosize must cap #input at 96px");
+
+  // Short-viewport fallback (max-height: 450px) caps at min(innerHeight * 0.25, 88).
+  mm.setState({ mobile: true, short: true });
+  assert.equal(input.style.height, "88px", "Short viewport autosize must cap #input at 88px");
+
+  // Desktop viewport (> 860px) caps at innerHeight * 0.4 and restores full budget text.
+  mm.setState({ mobile: false, short: false });
+  assert.equal(input.style.height, `${640 * 0.4}px`, "Desktop autosize must cap #input at 40% of innerHeight");
+  assert.ok(h.byId.get("budget-text").textContent.includes("REPLY MAX"), "Desktop budget text must show full REPLY MAX label");
+  assert.ok(h.byId.get("budget-rem").textContent.includes("REMAINING"), "Desktop budget remainder must show REMAINING");
+
+  // Switch back to mobile: budget bar condenses into single-line summary while #budget-track keeps full ARIA values.
+  mm.setState({ mobile: true, short: false });
+  assert.ok(h.byId.get("budget-text").textContent.includes("/ 32K TOK"), `Expected condensed 32K TOK label, got: ${h.byId.get("budget-text").textContent}`);
+  assert.ok(h.byId.get("budget-rem").textContent.endsWith("REM"), `Expected condensed REM label, got: ${h.byId.get("budget-rem").textContent}`);
+  const trackEl = h.byId.get("budget-track");
+  assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
+
+  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
+  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
+  assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
+  assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
+  assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
 });
