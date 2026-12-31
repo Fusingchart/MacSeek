@@ -2,9 +2,11 @@
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -13,25 +15,15 @@
 
 namespace ms::q {
 
+using detail::kname;
+using detail::moe_routed_name;
+using detail::moe_shared_name;
+
 namespace {
 
 struct QMvArgs {  // must match quant_common.h
   uint32_t rows, cols, row_bytes, rows_per_group, x_group_stride, accumulate, ksplit, n, x_stride, y_stride;
 };
-
-const char* kname(QType t) {
-  switch (t) {
-    case QType::F32: return "f32"; case QType::F16: return "f16"; case QType::BF16: return "bf16";
-    case QType::Q4_0: return "q4_0"; case QType::Q8_0: return "q8_0";
-    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
-    case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
-    case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs"; case QType::IQ3_S: return "iq3_s";
-    case QType::MXFP4: return "mxfp4"; case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
 
 // GPU block geometry (dense types use a virtual 256-element block)
 int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
@@ -86,18 +78,20 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
   return c;
 }
 
-}  // namespace
-
-bool matvec_supported(QType t) { return kname(t) != nullptr; }
-bool matvec_exact_supported(QType t) {
-  switch (t) {
-    case QType::F32: case QType::F16: case QType::BF16: case QType::Q8_0:
-    case QType::Q2_K: case QType::Q3_K: case QType::Q4_K: case QType::Q5_K: case QType::Q6_K:
-    case QType::MXFP4: return true;
-    default: return false;
-  }
+// Gate branchless ALU sign/grid paths for Q1_0, IQ2_XXS, IQ2_XS (0 = baseline constant LUT default, 1 = opt-in ALU).
+bool quant_alu_lut_enabled() {
+  static const bool v = env_int("MACSEEK_QUANT_ALU_LUT", 0) != 0;
+  return v;
 }
-bool matmul_supported(QType t) { return kname(t) != nullptr && t != QType::Q4_0; }
+bool quant_alu_lut_type(QType t) {
+  return t == QType::Q1_0 || t == QType::IQ2_XXS || t == QType::IQ2_XS;
+}
+void* quant_pipeline(QType t, const std::string& fn) {
+  if (quant_alu_lut_enabled() && quant_alu_lut_type(t)) return Device::get().pipeline(fn, {{0, 1}});
+  return Device::get().pipeline(fn);
+}
+
+}  // namespace
 
 void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& x, const Buffer& y,
                    bool accumulate, int groups, MvCfg cfg) {
@@ -122,7 +116,7 @@ void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
   void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mv[ti][ni] : nullptr;
   if (!pso) {
     std::string fn = std::string("q_mv_") + kn + "_r" + std::to_string(a.nr);
-    pso = Device::get().pipeline(fn);
+    pso = quant_pipeline(t, fn);
     if (ti >= 0 && ti < 48 && ni > 0) pso_mv[ti][ni] = pso;
   }
   e.set_pipeline(pso);
@@ -193,7 +187,7 @@ void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const
   void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mvn[ti][ni][nti] : nullptr;
   if (!pso) {
     std::string fn = std::string("q_mvn_") + kn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt);
-    pso = Device::get().pipeline(fn);
+    pso = quant_pipeline(t, fn);
     if (ti >= 0 && ti < 48 && ni > 0) pso_mvn[ti][ni][nti] = pso;
   }
   e.set_pipeline(pso);
@@ -215,6 +209,8 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   // using virtual-ks (all splits inside one simdgroup, zero barriers, tiny per-sg TG tot[], full nsg occupancy).
   MvCfg a = matvec_cfg(t, rows, cols);
   static const long env_nr = env_int("MACSEEK_MVB_NR", 0), env_nsg = env_int("MACSEEK_MVB_NSG", 0);
+  static const bool kquant_exact = env_int("MACSEEK_MVB_KQUANT_EXACT", 1) != 0;
+  const bool use_dot_fallback = !kquant_exact && (t == QType::Q2_K || t == QType::Q3_K || t == QType::Q4_K);
   const int nt = n <= 2 ? 2 : n <= 4 ? 4 : n <= 6 ? 6 : 8;
   const int def_nr = (nt <= 4 && t != QType::Q5_K && t != QType::Q4_K && rows > 1024) ? 2 : 1;
   int nr = env_nr ? std::min<int>((int)env_nr, nt <= 6 ? 2 : 1) : def_nr;
@@ -224,13 +220,14 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   if (groups > 1) while (nsg > 1 && (rows / groups) % (nr * nsg) != 0) nsg /= 2;
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)(rows / groups), (uint32_t)cols,
                accumulate ? 1u : 0u, (uint32_t)a.ks, (uint32_t)n, (uint32_t)(cols * groups), (uint32_t)rows};
-  static void* pso_mvb[48][3][4] = {};
-  const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt / 2 - 1;
-  void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mvb[ti][ni][nti] : nullptr;
+  static void* pso_mvb[48][3][4][2] = {};
+  const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt / 2 - 1, fi = use_dot_fallback ? 1 : 0;
+  void* pso = (ti >= 0 && ti < 48 && ni > 0) ? pso_mvb[ti][ni][nti][fi] : nullptr;
   if (!pso) {
-    std::string fn = std::string("q_mv_b_") + kn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt);
-    pso = Device::get().pipeline(fn);
-    if (ti >= 0 && ti < 48 && ni > 0) pso_mvb[ti][ni][nti] = pso;
+    std::string fn = std::string("q_mv_b_") + kn + (use_dot_fallback ? "_dot_r" : "_r") + std::to_string(nr) + "_n" +
+                     std::to_string(nt);
+    pso = quant_pipeline(t, fn);
+    if (ti >= 0 && ti < 48 && ni > 0) pso_mvb[ti][ni][nti][fi] = pso;
   }
   e.set_pipeline(pso);
   e.set_buffer(0, W); e.set_buffer(1, X); e.set_buffer(2, Y);
@@ -302,7 +299,7 @@ bool should_predeq(QType t, int rows, int cols, int n) {
 void encode_deq_f16(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& w16) {
   uint32_t d[4] = {(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), 0};
   std::string dn = std::string("q_deq_f16_") + kname(t);
-  e.set_pipeline(dn.c_str());
+  e.set_pipeline(quant_pipeline(t, dn));
   e.set_buffer(0, W); e.set_buffer(1, w16); e.set_bytes(2, d, 16);
   const int epl = gpu_epl(t);
   e.dispatch_threads(cols / epl, rows, 1, 64, 1);
@@ -332,7 +329,7 @@ void encode_matmul_h_direct(Enc& e, QType t, const Buffer& W, int rows, int cols
     tm = mt.tm; tn = mt.tn; nsg = mt.nsg;
     fn = std::string("q_mm_") + kn + "_" + std::to_string(tm) + "x" + std::to_string(tn) + "_b" + std::to_string(mt.nbuf) +
          (nsg == 4 || (tm == 128 && tn == 128) ? "" : "_s" + std::to_string(nsg));
-    e.set_pipeline(fn.c_str());
+    e.set_pipeline(quant_pipeline(t, fn));
     e.set_threadgroup_memory(0, sizeof(uint16_t) * tn * 128 * mt.nbuf);
   }
   e.set_buffer(0, W); e.set_buffer(1, X16); e.set_buffer(2, Y);
@@ -431,32 +428,6 @@ namespace {
 struct QMoeArgs {  // must match quant_moe.metal
   uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles, overwrite, pad;
 };
-const char* moe_routed_name(QType r) {
-  switch (r) {
-    case QType::IQ1_S: return "iq1_s";
-    case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs";
-    case QType::IQ2_XS: return "iq2_xs";
-    case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs";
-    case QType::IQ3_S: return "iq3_s";
-    case QType::Q2_K: return "q2_k";
-    case QType::Q3_K: return "q3_k";
-    case QType::Q4_K: return "q4_k";
-    case QType::MXFP4: return "mxfp4";
-    case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
-const char* moe_shared_name(QType s) {
-  switch (s) {
-    case QType::Q5_K: return "q5_k";
-    case QType::Q6_K: return "q6_k";
-    case QType::Q8_0: return "q8_0";
-    case QType::BF16: return "bf16";
-    default: return nullptr;
-  }
-}
 }  // namespace
 
 size_t moe_decode_scratch_bytes() { return sizeof(float) * (kMaxRouted + 1) * kExpertInter; }
@@ -495,7 +466,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
     args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;
     if (a.n_routed > 0) {
       std::string fn = std::string("q_moe_gu_r_") + r_gu + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(quant_pipeline(a.t_gate_up, fn));
       e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
       e.set_buffer(3, a.weights.buf ? a.weights : a.scratch);
       for (int i = 0; i < kMaxRouted; i++) { e.set_buffer(4 + i, slot_or(i, &ExpertSlot::gate)); e.set_buffer(10 + i, slot_or(i, &ExpertSlot::up)); }
@@ -504,7 +475,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
     }
     if (a.has_shared) {
       std::string fn = std::string("q_moe_gu_s_") + s_n + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(quant_pipeline(a.t_shared, fn));
       e.set_buffer(0, a.x); e.set_buffer(1, h_s); e.set_value(2, args);
       e.set_buffer(3, a.shared.gate); e.set_buffer(4, a.shared.up);
       e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * 2 * ks);
@@ -519,7 +490,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
     args.ksplit = ks;
     if (a.n_routed > 0) {
       std::string fn = std::string("q_moe_down_r_") + r_d + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(quant_pipeline(a.t_down, fn));
       e.set_buffer(0, a.scratch); e.set_buffer(1, a.y); e.set_value(2, args);
       for (int i = 0; i < kMaxRouted; i++) e.set_buffer(4 + i, slot_or(i, &ExpertSlot::down));
       e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
@@ -528,7 +499,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
     if (a.has_shared) {
       if (a.n_routed > 0) e.barrier();
       std::string fn = std::string("q_moe_down_s_") + s_n + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(quant_pipeline(a.t_shared, fn));
       e.set_buffer(0, h_s); e.set_buffer(1, a.y); e.set_value(2, args);
       e.set_buffer(3, a.shared.down);
       e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
@@ -570,7 +541,7 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   auto moe_pso = [](void* (&cache)[48][5], QType t, int nr, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 4 ? nr : 0;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni]) return cache[ti][ni];
-    void* p = Device::get().pipeline(std::string(prefix) + tn + "_r" + std::to_string(nr));
+    void* p = quant_pipeline(t, std::string(prefix) + tn + "_r" + std::to_string(nr));
     if (ti >= 0 && ti < 48 && ni > 0) cache[ti][ni] = p;
     return p;
   };
@@ -651,7 +622,7 @@ void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu,
   auto pso_sb = [](void* (&cache)[48][3][4], QType t, int nr, int nt_, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt_ / 2 - 1;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni][nti]) return cache[ti][ni][nti];
-    void* p = Device::get().pipeline(std::string(prefix) + tn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt_));
+    void* p = quant_pipeline(t, std::string(prefix) + tn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt_));
     if (ti >= 0 && ti < 48 && ni > 0) cache[ti][ni][nti] = p;
     return p;
   };
@@ -718,7 +689,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       args.tiles = (kExpertInter + rpt1 - 1) / rpt1;
       void* p1 = (ti >= 0 && ti < 48) ? pso_guru1[ti] : nullptr;
       if (!p1) {
-        p1 = Device::get().pipeline(std::string("q_moe_gu_t_r_u1_") + r_gu + "_r2");
+        p1 = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_u1_") + r_gu + "_r2");
         if (ti >= 0 && ti < 48) pso_guru1[ti] = p1;
       }
       e.set_pipeline(p1);
@@ -733,7 +704,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         args.tiles = (kExpertInter + rpt2 - 1) / rpt2;
         void* p2 = (ti >= 0 && ti < 48) ? pso_guru2[ti][nr2] : nullptr;
         if (!p2) {
-          p2 = Device::get().pipeline(std::string("q_moe_gu_t_r_u2_") + r_gu + "_r" + std::to_string(nr2));
+          p2 = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_u2_") + r_gu + "_r" + std::to_string(nr2));
           if (ti >= 0 && ti < 48) pso_guru2[ti][nr2] = p2;
         }
         e.set_pipeline(p2);
@@ -748,7 +719,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
           args.tiles = (kExpertInter + rptM - 1) / rptM;
           void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
           if (!pM) {
-            pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
+            pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
             if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
           }
           e.set_pipeline(pM);
@@ -764,7 +735,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         args.tiles = (kExpertInter + rptM - 1) / rptM;
         void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
         if (!pM) {
-          pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
+          pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
           if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
         }
         e.set_pipeline(pM);
@@ -780,7 +751,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;
       void* p = (ti >= 0 && ti < 48) ? pso_gur[ti] : nullptr;
       if (!p) {
-        p = Device::get().pipeline(std::string("q_moe_gu_t_r_2d_") + r_gu + "_r2");
+        p = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_2d_") + r_gu + "_r2");
         if (ti >= 0 && ti < 48) pso_gur[ti] = p;
       }
       e.set_pipeline(p);
@@ -801,7 +772,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
     const int ti = (int)a.t_down;
     void* p = (ti >= 0 && ti < 48) ? pso_dr[ti][nr_use] : nullptr;
     if (!p) {
-      p = Device::get().pipeline(std::string("q_moe_down_t_r_b_") + r_d + "_r" + std::to_string(nr_use));
+      p = quant_pipeline(a.t_down, std::string("q_moe_down_t_r_b_") + r_d + "_r" + std::to_string(nr_use));
       if (ti >= 0 && ti < 48) pso_dr[ti][nr_use] = p;
     }
     e.set_pipeline(p);
@@ -862,53 +833,68 @@ const Buffer& moe_tables() {
   }();
   return b;
 }
-const char* mm_moe_name(QType t) {
-  switch (t) {
-    case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
-    case QType::IQ3_XXS: return "iq3_xxs"; case QType::IQ3_S: return "iq3_s";
-    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
-    case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k"; case QType::Q8_0: return "q8_0";
-    case QType::BF16: return "bf16"; case QType::MXFP4: return "mxfp4"; case QType::Q1_0: return "q1_0";
-    default: return nullptr;
-  }
-}
 size_t moe_header_bytes(int total, int n, int n_exp) {
   const size_t tiles = (size_t)n_exp + total / 16 + n / 16 + 4;  // token tiles of >= 16
   return align256(24 * (size_t)(n_exp + 1) + 4 * (size_t)(n_exp + 2) + 8 * tiles);
 }
+std::atomic<int> g_moe_layout_mismatches{-1};
+std::mutex g_moe_layout_mu;
+
+MoeLayoutProbe encode_moe_prefill_layout_probe_impl(Enc& e, bool respect_env_path) {
+  if (g_moe_layout_mismatches.load(std::memory_order_acquire) >= 0) return {};
+  if (respect_env_path && (moe_env_path() != 1 || !moe_layout_check_enabled())) return {};
+  auto& d = Device::get();
+  MoeLayoutProbe p;
+  p.x = d.alloc(64 * 64 * 2, "quant.chk");
+  p.z = d.alloc(64 * 64 * 4, "quant.chk");
+  p.r = d.alloc(32 * 4, "quant.chk");
+  e.set_pipeline("q_moe_layout_check");
+  e.set_buffer(0, p.x);
+  e.set_buffer(1, p.z);
+  e.set_buffer(2, p.r);
+  e.dispatch_groups(1, 1, 1, 32);
+  p.active = true;
+  return p;
+}
+
 int probe_moe_prefill_layout_mismatches() {
-  static const int bad = [] {
-    auto& d = Device::get();
-    Buffer x = d.alloc(64 * 64 * 2, "quant.chk");
-    Buffer z = d.alloc(64 * 64 * 4, "quant.chk");
-    Buffer r = d.alloc(32 * 4, "quant.chk");
-    {
-      Enc e;
-      e.set_pipeline("q_moe_layout_check");
-      e.set_buffer(0, x);
-      e.set_buffer(1, z);
-      e.set_buffer(2, r);
-      e.dispatch_groups(1, 1, 1, 32);
-      e.wait();
-    }
-    int mismatches = 0;
-    for (int i = 0; i < 32; i++) mismatches += ((const int*)r.cpu())[i];
-    if (mismatches)
-      fprintf(stderr,
-              "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
-              mismatches);
-    d.release(x);
-    d.release(z);
-    d.release(r);
-    return mismatches;
-  }();
-  return bad;
+  int cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  std::lock_guard<std::mutex> g(g_moe_layout_mu);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  if (cached >= 0) return cached;
+  MoeLayoutProbe p;
+  {
+    Enc e;
+    p = encode_moe_prefill_layout_probe_impl(e, false);
+    if (p.active) e.wait();
+    else e.discard();
+  }
+  finish_moe_prefill_layout_probe(p);
+  cached = g_moe_layout_mismatches.load(std::memory_order_acquire);
+  return cached >= 0 ? cached : 0;
 }
 }  // namespace
 
-bool moe_routed_supported(QType t) { return moe_routed_name(t) != nullptr && mm_moe_name(t) != nullptr; }
-bool moe_shared_supported(QType t) { return moe_shared_name(t) != nullptr && mm_moe_name(t) != nullptr; }
+MoeLayoutProbe encode_moe_prefill_layout_probe(Enc& e) {
+  return encode_moe_prefill_layout_probe_impl(e, true);
+}
+
+void finish_moe_prefill_layout_probe(MoeLayoutProbe& p) {
+  if (!p.active) return;
+  auto& d = Device::get();
+  int mismatches = 0;
+  for (int i = 0; i < 32; i++) mismatches += ((const int*)p.r.cpu())[i];
+  if (mismatches)
+    fprintf(stderr,
+            "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
+            mismatches);
+  d.release(p.x);
+  d.release(p.z);
+  d.release(p.r);
+  p.active = false;
+  g_moe_layout_mismatches.store(mismatches, std::memory_order_release);
+}
 
 size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
   const size_t rows = (size_t)total + n;
@@ -1001,7 +987,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   const Buffer s_w16 = a.scratch.sub(off_w16, (size_t)3 * kExpertInter * kExpertDim * 2);
   auto deq16 = [&](QType t, const Buffer& W, int r, int c, size_t dst_off) {  // whole matrix -> half in s_w16
     uint32_t d[4] = {(uint32_t)r, (uint32_t)c, (uint32_t)row_bytes(t, c), 0};
-    e.set_pipeline((std::string("q_deq_f16_") + kname(t)).c_str());
+    e.set_pipeline(quant_pipeline(t, std::string("q_deq_f16_") + kname(t)));
     e.set_buffer(0, W); e.set_buffer(1, s_w16.sub(dst_off, (size_t)r * c * 2)); e.set_bytes(2, d, 16);
     e.dispatch_threads(c / gpu_epl(t), r, 1, 64, 1);
   };
@@ -1046,7 +1032,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
       const int per_tg = k.tn * k.nsg;
       e.dispatch_groups((kExpertInter + per_tg - 1) / per_tg, nt, 1, 32 * k.nsg);
     } else {
-      e.set_pipeline((std::string("q_moe_mm_gu_") + kn + "_m" + std::to_string(tm)).c_str());
+      e.set_pipeline(quant_pipeline(t, std::string("q_moe_mm_gu_") + kn + "_m" + std::to_string(tm)));
       e.set_threadgroup_memory(0, 2 * 2 * kMoeTN * 128);
       e.dispatch_groups(kExpertInter / kMoeTN, nt, 1, 128);
     }
@@ -1079,7 +1065,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
       const int per_tg = k.tn * k.nsg;
       e.dispatch_groups((kExpertDim + per_tg - 1) / per_tg, nt, 1, 32 * k.nsg);
     } else {
-      e.set_pipeline((std::string("q_moe_mm_down_") + kn + "_m" + std::to_string(tm)).c_str());
+      e.set_pipeline(quant_pipeline(t, std::string("q_moe_mm_down_") + kn + "_m" + std::to_string(tm)));
       e.set_threadgroup_memory(0, 2 * 2 * kMoeTN * 128);
       e.dispatch_groups(kExpertDim / kMoeTN, nt, 1, 128);
     }

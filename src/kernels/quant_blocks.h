@@ -9,6 +9,27 @@
 #pragma once
 #include "quant_common.h"
 
+// Runtime pipeline specialization switch (controlled by MACSEEK_QUANT_ALU_LUT; default 0 = baseline
+// constant-memory LUTs, 1 = opt-in branchless ALU for Q1_0 / IQ2_XXS / IQ2_XS).
+constant int q_quant_alu_lut [[function_constant(0)]];
+static inline bool q_use_alu_lut() {
+  if (!is_function_constant_defined(q_quant_alu_lut)) return false;
+  return q_quant_alu_lut != 0;
+}
+static inline uint4 q_iq2_signh_alu(uint s7) {
+  const uint s8 = s7 | ((popcount(s7) & 1u) << 7);
+  return uint4(((s8 & 1u) << 15) | ((s8 & 2u) << 30),
+               ((s8 & 4u) << 13) | ((s8 & 8u) << 28),
+               ((s8 & 16u) << 11) | ((s8 & 32u) << 26),
+               ((s8 & 64u) << 9) | ((s8 & 128u) << 24));
+}
+static inline uint4 q_iq2_sign_mask(uint s7) {
+  return q_use_alu_lut() ? q_iq2_signh_alu(s7) : q_tbl4(q_iq2_signh, s7);
+}
+static inline float4 q_sign_xor4(float4 v, uint nq_lo4) {
+  return as_type<float4>(as_type<uint4>(v) ^ ((uint4(nq_lo4) << uint4(31, 30, 29, 28)) & uint4(0x80000000u)));
+}
+
 // ---------------- dense: F32 / F16 / BF16 (virtual block of 256, lanes read 2 coalesced float4/half4) ----------------
 struct QB_F32 {
   static constexpr constant int QK = 256, BB = 1024, LPB = 32, EPL = 8, X4 = 2;
@@ -407,7 +428,7 @@ struct QB_Q5K {
 struct QB_Q4K {
   static constexpr constant int QK = 256, BB = 144, LPB = 16, EPL = 16, X4 = 5;
   static constexpr constant bool HAS_RAW_HDR = false;
-  static constexpr constant bool EXACT_DOT_B = false;
+  static constexpr constant bool EXACT_DOT_B = true;
   static inline ushort pos(ushort sub, ushort i) { return 64 * (sub >> 2) + 8 * (sub & 3) + (i >> 3) * 32 + (i & 7); }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) { QB_Q5K::load_x(xb, sub, xr); }
   static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) { QB_Q5K::load_x_tg(xb, sub, xr); }
@@ -452,7 +473,11 @@ struct QB_Q4K {
                      metal::dot(q_u8x4(ql1 & 0x0F0F0F0Fu), xr[1]);
     const float d1 = metal::dot(q_u8x4((ql0 >> 4) & 0x0F0F0F0Fu), xr[2]) +
                      metal::dot(q_u8x4((ql1 >> 4) & 0x0F0F0F0Fu), xr[3]);
-    return (s0 * d0 - m0 * xr[4].x) + (s1 * d1 - m1 * xr[4].y);
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      return (s0 * d0 - m0 * xr[4].x) + (s1 * d1 - m1 * xr[4].y);
+    }
   }
   static inline float4 deq4(device const uchar* b, uint j) {
     const uint c = j >> 6, hf = (j >> 5) & 1, l = j & 31;
@@ -475,7 +500,12 @@ struct QB_Q4K {
   static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
     const float d0 = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]);
     const float d1 = metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
-    return acc + ((u.s0 * d0 - u.m0 * xr[4].x) + (u.s1 * d1 - u.m1 * xr[4].y));
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float term = (u.s0 * d0 - u.m0 * xr[4].x) + (u.s1 * d1 - u.m1 * xr[4].y);
+      return acc + term;
+    }
   }
 };
 
@@ -483,7 +513,7 @@ struct QB_Q4K {
 struct QB_Q3K {
   static constexpr constant int QK = 256, BB = 110, LPB = 16, EPL = 16, X4 = 4;
   static constexpr constant bool HAS_RAW_HDR = false;
-  static constexpr constant bool EXACT_DOT_B = false;
+  static constexpr constant bool EXACT_DOT_B = true;
   static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
     device const float4* p = (device const float4*)(xb + 16 * sub);
@@ -514,11 +544,17 @@ struct QB_Q3K {
     const uint qsh = sub & 6u, hsh = sub >> 1;
     device const uchar* qp = b + 32 + 32 * (sub >> 3) + 16 * (sub & 1);
     device const uchar* hp = b + 16 * (sub & 1);
-    const float s = metal::dot(unpack4(qp,      hp,      qsh, hsh), xr[0]) +
-                    metal::dot(unpack4(qp +  4, hp +  4, qsh, hsh), xr[1]) +
-                    metal::dot(unpack4(qp +  8, hp +  8, qsh, hsh), xr[2]) +
-                    metal::dot(unpack4(qp + 12, hp + 12, qsh, hsh), xr[3]);
-    return scale(b, sub) * s;
+    const float d0 = metal::dot(unpack4(qp,      hp,      qsh, hsh), xr[0]);
+    const float d1 = metal::dot(unpack4(qp +  4, hp +  4, qsh, hsh), xr[1]);
+    const float d2 = metal::dot(unpack4(qp +  8, hp +  8, qsh, hsh), xr[2]);
+    const float d3 = metal::dot(unpack4(qp + 12, hp + 12, qsh, hsh), xr[3]);
+    const float dl = scale(b, sub);
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float s = ((d0 + d1) + d2) + d3;
+      return dl * s;
+    }
   }
   static inline float4 deq4(device const uchar* b, uint j) {
     const uint sub = j >> 4, rem = j & 15u;
@@ -537,9 +573,17 @@ struct QB_Q3K {
             scale(b, sub)};
   }
   static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float s = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]) +
-                    metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
-    return acc + u.dl * s;
+    const float d0 = metal::dot(float4(u.q[0]), xr[0]);
+    const float d1 = metal::dot(float4(u.q[1]), xr[1]);
+    const float d2 = metal::dot(float4(u.q[2]), xr[2]);
+    const float d3 = metal::dot(float4(u.q[3]), xr[3]);
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float s = ((d0 + d1) + d2) + d3;
+      const float prod = u.dl * s;
+      return acc + prod;
+    }
   }
 };
 
@@ -547,7 +591,7 @@ struct QB_Q3K {
 struct QB_Q2K {
   static constexpr constant int QK = 256, BB = 84, LPB = 16, EPL = 16, X4 = 5;
   static constexpr constant bool HAS_RAW_HDR = false;
-  static constexpr constant bool EXACT_DOT_B = false;
+  static constexpr constant bool EXACT_DOT_B = true;
   static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
     device const float4* p = (device const float4*)(xb + 16 * sub);
@@ -571,11 +615,18 @@ struct QB_Q2K {
   static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
     const uint sb = b[sub], sh = sub & 6u;
     device const uchar* qp = b + 16 + 32 * (sub >> 3) + 16 * (sub & 1);
-    const float s = metal::dot(q_u8x4((q_ld32(qp)      >> sh) & 0x03030303u), xr[0]) +
-                    metal::dot(q_u8x4((q_ld32(qp +  4) >> sh) & 0x03030303u), xr[1]) +
-                    metal::dot(q_u8x4((q_ld32(qp +  8) >> sh) & 0x03030303u), xr[2]) +
-                    metal::dot(q_u8x4((q_ld32(qp + 12) >> sh) & 0x03030303u), xr[3]);
-    return (q_ldh(b + 80) * float(sb & 0xFu)) * s - (q_ldh(b + 82) * float(sb >> 4)) * xr[4].x;
+    const float d0 = metal::dot(q_u8x4((q_ld32(qp)      >> sh) & 0x03030303u), xr[0]);
+    const float d1 = metal::dot(q_u8x4((q_ld32(qp +  4) >> sh) & 0x03030303u), xr[1]);
+    const float d2 = metal::dot(q_u8x4((q_ld32(qp +  8) >> sh) & 0x03030303u), xr[2]);
+    const float d3 = metal::dot(q_u8x4((q_ld32(qp + 12) >> sh) & 0x03030303u), xr[3]);
+    const float dl = q_ldh(b + 80) * float(sb & 0xFu);
+    const float ml = q_ldh(b + 82) * float(sb >> 4);
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float s = ((d0 + d1) + d2) + d3;
+      return dl * s - ml * xr[4].x;
+    }
   }
   static inline float4 deq4(device const uchar* b, uint j) {
     const uint sub = j >> 4, sh = sub & 6u, sb = b[sub];
@@ -594,9 +645,17 @@ struct QB_Q2K {
             q_ldh(b + 80) * float(sb & 0xFu), q_ldh(b + 82) * float(sb >> 4)};
   }
   static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float s = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]) +
-                    metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
-    return acc + (u.dl * s - u.ml * xr[4].x);
+    const float d0 = metal::dot(float4(u.q[0]), xr[0]);
+    const float d1 = metal::dot(float4(u.q[1]), xr[1]);
+    const float d2 = metal::dot(float4(u.q[2]), xr[2]);
+    const float d3 = metal::dot(float4(u.q[3]), xr[3]);
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float s = ((d0 + d1) + d2) + d3;
+      const float term = u.dl * s - u.ml * xr[4].x;
+      return acc + term;
+    }
   }
 };
 
@@ -708,7 +767,7 @@ struct QB_IQ2XXS_T {
     return G == 4 ? q_ld32(b + 2 + 8 * ib) : G == 2 ? uint(q_ld16(b + 2 + 8 * ib + l0)) : uint(b[2 + 8 * ib + l0]);
   }
   static inline uint4 sgrid(uint idx, uint a1, int l) {
-    return q_tbl4(q_iq2xxs_gridh, idx) ^ q_tbl4(q_iq2_signh, (a1 >> (7 * l)) & 127);
+    return q_tbl4(q_iq2xxs_gridh, idx) ^ q_iq2_sign_mask((a1 >> (7 * l)) & 127u);
   }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
@@ -904,8 +963,8 @@ struct QB_IQ2XS {
     const float db = q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     w[0] = db * float4(as_type<half4>(e0.xy)); w[1] = db * float4(as_type<half4>(e0.zw));
     w[2] = db * float4(as_type<half4>(e1.xy)); w[3] = db * float4(as_type<half4>(e1.zw));
   }
@@ -913,8 +972,8 @@ struct QB_IQ2XS {
     const uint ib = sub >> 1, hf = sub & 1;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     const float s = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]) + metal::dot(float4(as_type<half4>(e0.zw)), xr[1]) +
                     metal::dot(float4(as_type<half4>(e1.xy)), xr[2]) + metal::dot(float4(as_type<half4>(e1.zw)), xr[3]);
     return q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f * s;
@@ -934,8 +993,8 @@ struct QB_IQ2XS {
     const uint ib = sub >> 1, hf = sub & 1;
     const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
     const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
-    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
-    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_iq2_sign_mask(w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_iq2_sign_mask(w1 >> 9);
     return {{as_type<half4>(e0.xy), as_type<half4>(e0.zw), as_type<half4>(e1.xy), as_type<half4>(e1.zw)},
             q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f};
   }
@@ -1206,6 +1265,12 @@ struct QB_Q1_0 {
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const float d = q_ldh(b);
     const uint qs = q_ld32(b + 2 + 4 * sub);
+    if (q_use_alu_lut()) {
+      const float4 dv = float4(d);
+      const uint nq = ~qs;
+      for (int k = 0; k < 8; k++) w[k] = q_sign_xor4(dv, nq >> (4 * k));
+      return;
+    }
     const uint4 e0 = q_tbl4(q_q1_0_gridh, qs & 0xFFu);
     const uint4 e1 = q_tbl4(q_q1_0_gridh, (qs >> 8) & 0xFFu);
     const uint4 e2 = q_tbl4(q_q1_0_gridh, (qs >> 16) & 0xFFu);
@@ -1221,6 +1286,21 @@ struct QB_Q1_0 {
   }
   static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
     (void)sub;
+    if (q_use_alu_lut()) {
+      const uint nq0 = ~uint(h.q0), nq1 = ~uint(h.q1);
+      {
+        #pragma clang fp reassociate(off)
+        float4 acc = q_sign_xor4(xr[0], nq0);
+        acc += q_sign_xor4(xr[1], nq0 >> 4);
+        acc += q_sign_xor4(xr[2], nq0 >> 8);
+        acc += q_sign_xor4(xr[3], nq0 >> 12);
+        acc += q_sign_xor4(xr[4], nq1);
+        acc += q_sign_xor4(xr[5], nq1 >> 4);
+        acc += q_sign_xor4(xr[6], nq1 >> 8);
+        acc += q_sign_xor4(xr[7], nq1 >> 12);
+        return float(h.d) * ((acc.x + acc.y) + (acc.z + acc.w));
+      }
+    }
     const uint4 e0 = q_tbl4(q_q1_0_gridh, uint(h.q0) & 0xFFu);
     const uint4 e1 = q_tbl4(q_q1_0_gridh, uint(h.q0) >> 8);
     const uint4 e2 = q_tbl4(q_q1_0_gridh, uint(h.q1) & 0xFFu);
