@@ -9,7 +9,7 @@ Build and test on Apple Silicon (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcod
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
-(cd build && ctest)          # kernel, module, and Node web UI tests (when `node` is installed)
+(cd build && ctest)          # all tests: cpu (incl. Node web UI when `node` is installed) + metal_gpu
 ```
 
 To run the web UI test suites directly (no build or GPU required):
@@ -18,6 +18,16 @@ To run the web UI test suites directly (no build or GPU required):
 node tests/test_web_markdown.mjs
 node --test tests/test_web_ui.mjs
 ```
+
+Portable CPU-only build and tests (Linux or macOS without Metal — builds `macseek_core` and the `cpu`-labeled test suite):
+
+```sh
+cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cpu --parallel
+ctest --test-dir build-cpu -L cpu --output-on-failure
+```
+
+- **Test labels & CI:** CTest splits tests into `cpu` (29 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 31 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and Apple Silicon benchmarks are untested on Linux runners and require local Apple Silicon verification.
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
 - Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [README.md](README.md#correctness).
@@ -71,7 +81,7 @@ Verification:
 ```
 
 - `type`: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `bench`, `chore`.
-- `scope`: `core`, `gguf`, `model`, `store`, `kernels`, `tok`, `server`, `app`, `vision`, `build`, `docs`, `bench` (pick the closest module directory; use `docs` for documentation-only changes).
+- `scope`: `core`, `gguf`, `model`, `store`, `kernels`, `sample`, `tok`, `server`, `app`, `vision`, `build`, `docs`, `bench` (pick the closest module directory; use `docs` for documentation-only changes).
 - `summary`: imperative mood, 72 characters or fewer, no trailing period.
 - Keep one logical change per commit. Explain *why* in the body; put measured before/after numbers in `Verification`.
 
@@ -83,7 +93,7 @@ git config commit.template .github/commit_template.txt
 
 ## Code and docs guidelines
 
-- **C++20 / Objective-C++ / MSL 4.** Match the style of the module you are editing; keep host/GPU interfaces consistent with the existing `src/` layout (`src/core`, `src/gguf`, `src/model`, `src/store`, `src/kernels`, `src/tok`, `src/server`, `src/app`).
+- **C++20 / Objective-C++ / MSL 4.** Match the style of the module you are editing; keep host/GPU interfaces consistent with the existing `src/` layout (`src/core`, `src/gguf`, `src/model`, `src/store`, `src/kernels`, `src/sample`, `src/tok`, `src/server`, `src/app`).
 - **Tests.** Every kernel needs a CPU reference and a `ctest`; add or update tests in `tests/` for behavior changes. Algorithm invariants (e.g. chunked prefill equals one-shot, bit-exact snapshot round trips) must keep passing.
 - **Perf changes.** Include `tools/quick.sh` output or equivalent before/after measurements. Until a model-level gate passes, label the change untested.
 - **Scripts.** Keep shell scripts macOS bash 3.2-compatible, `set -euo pipefail`, and shellcheck-clean.

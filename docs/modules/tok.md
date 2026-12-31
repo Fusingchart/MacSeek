@@ -1,7 +1,8 @@
 # Module tok: tokenizer, chat format, detokenizer, CLI, HTTP server
 
-Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (generated), `src/server/http.{hpp,cpp}`,
-`src/core/cli.{hpp,cpp}`, `src/app/{main.cpp,model_cmds.mm,model_backend.mm}`, `tests/test_tok.cpp`, `tests/test_cli.cpp`
+Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (generated), `src/server/http.{hpp,cpp}`, `src/server/http_vision.mm`,
+`src/core/cli.{hpp,cpp}`, `src/app/{main.cpp,model_cmds.mm,model_backend.mm}`, `tests/test_tok.cpp`, `tests/test_cli.cpp`,
+`tests/test_server.cpp`, `tests/test_http_e2e.cpp`, `tests/test_http_parser.cpp`, `tests/test_http_server.cpp`
 (+ `tests/data/{tok,chat}`), `tools/{gen_unicode_table,tok_oracle_check,chat_check}.py`.
 
 ## Status (verified)
@@ -14,8 +15,8 @@ Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (g
 | chat format vs DeepSeek `encoding.py` test vectors 1-5 (HF `encoding/tests`) | **5/5 byte-exact** |
 | chat format vs `encoding.py`, 2000 random conversations | 2000/2000 identical |
 | chat format vs GGUF jinja template (jinja2 3.1.6), 2000 random conversations | 2000/2000 identical |
-| HTTP server + echo backend (ctest) | models, chat + completions, stream + non-stream, stop strings, max_tokens, keep-alive, 4xx |
-| `ctest` `test_tok` | 174 checks pass, ~0.2 s |
+| HTTP server + echo backend (`ctest -L cpu`: `test_server`, `test_http_e2e`, `test_http_parser`, `test_http_server`) | RFC 9112 framing, bounded worker pool & poll deadlines, concurrency/timings/tool-call isolation, models, chat + completions, stream + non-stream, stop strings, max_tokens, keep-alive, 4xx/503 |
+| `ctest` `test_tok` (`tests/test_tok.cpp`) | 306 `CHECK(` sites (777 passing assertions hermetically without model GGUF) |
 
 Speed (M5 Pro, single thread, Release): load from split 00001 **26 ms**; encode **81 MB/s** on the 8.4 MB stdlib file
 (22K tokens/ms: a 200K-token prompt takes ~10 ms), 29 MB/s on dense random Unicode, 100 MB/s on repeated code.
@@ -91,24 +92,71 @@ serializer matching Python `json.dumps(ensure_ascii=False)`; also used by the se
 
 ## HTTP server (`ms::server`)
 
-`Server(tokenizer, backend, ServerConfig{host, port (0 = ephemeral), model_name, default_max_tokens, ui_path, api_key, cors_origins})`,
-`start()`, `stop()`, `wait()`. Dependency-free POSIX sockets, thread per connection, HTTP/1.1 keep-alive,
-SSE via chunked transfer encoding, opt-in Bearer API-key auth, same-origin-by-default scoped CORS, one generation at a time (mutex around the backend).
-- `GET /` (web chat UI from `ui_path`, default `web/index.html`), `GET /v1/models`, `GET /health`, `GET /props`,
-  `GET /v1/stats` (live engine state).
-- `POST /v1/chat/completions`: messages -> `chat::format_request` -> `encode` (+ multimodal image attachment expansion
-  when `mmproj` is loaded) -> backend; non-stream returns `message.{content, reasoning_content (thinking mode),
-  tool_calls}` + usage + llama.cpp-style `timings`; stream sends `role` chunk, `reasoning_content` deltas until the
-  `</think>` token, then `content` deltas, a final `tool_calls` delta if the reply contains a DSML block (content is
-  held back only while its tail could still be the `\n\n<｜DSML｜ calls>` marker), `finish_reason` (`stop` | `length`
-  | `tool_calls`), optional usage (`stream_options.include_usage`), `[DONE]`.
-- `POST /v1/completions`: `prompt` string (special tokens parsed, no BOS added) or token-id array.
+`Server(tokenizer, backend, ServerConfig{...})`, `start()`, `stop()`, `wait()`. Dependency-free POSIX sockets with a
+bounded fixed worker pool (`min(worker_threads, max_connections)` joinable worker threads; default `worker_threads = 64`,
+`max_connections = 64`, rejecting excess connections with HTTP `503 Service Unavailable`), HTTP/1.1 keep-alive (disabled
+when queued connections are pending), opt-in constant-time Bearer API-key auth, same-origin-by-default exact-match CORS
+(rejecting wildcard `*`), and one generation at a time (`gen_mu_` mutex around the backend). Streamed SSE responses use
+an asynchronous bounded `SseWriter` over HTTP/1.1 chunked transfer encoding: a per-request writer thread drains queued
+frames (batched up to 64 KiB) with `sse_max_queued_chunks = 1024`, `sse_max_queued_bytes = 2 MiB`, a `200 ms`
+backpressure wait before overflow cancellation, an effective write deadline of `min(sse_write_timeout_ms,
+send_timeout_ms)` (`5000 ms` default), and periodic `: keepalive\n\n` SSE comment heartbeats every `sse_keepalive_ms`
+(`10000 ms` default, `<= 0` disables) during silent stretches.
+
+**`ServerConfig` fields (`src/server/http.hpp`):**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host` | `"127.0.0.1"` | Bind IPv4 address (`"localhost"` maps to `127.0.0.1`; non-loopback logs a warning) |
+| `port` | `8080` | TCP listen port (`0` = ephemeral; read back via `Server::port()`) |
+| `model_name` | `""` | Exposed model ID (defaults to `backend.model_id()`) |
+| `default_max_tokens` | `1024` | Default `max_tokens` when omitted from a request |
+| `ui_path` | `""` | HTML file served on `GET /` and `GET /index.html` (read per request; CLI sets `web/index.html`) |
+| `max_body_bytes` | `64 MiB` (`64u << 20`) | Max HTTP request body size (`413` if exceeded) |
+| `api_key` | `""` | Empty = no auth; non-empty = require `Authorization: Bearer <api_key>` on protected routes |
+| `cors_origins` | `{}` | Exact-match CORS origin allowlist (empty omits `Access-Control-Allow-Origin`; `*` rejected) |
+| `max_ui_bytes` | `4 MiB` (`4u << 20`) | Max UI HTML file size (`413` if exceeded) |
+| `max_prompt_bytes` | `4 MiB` (`4u << 20`) | Fallback formatted prompt byte cap when `backend.max_context() == 0` |
+| `max_header_bytes` | `64 KiB` (`64u << 10`) | Max HTTP header block size (`431` if exceeded) |
+| `max_header_count` | `128` | Max number of HTTP headers per request (`431` if exceeded) |
+| `max_request_line_bytes` | `8 KiB` (`8u << 10`) | Max HTTP request line length (`431` if exceeded) |
+| `max_connections` | `64` | Upper bound on active + queued connections (`503` when full) |
+| `worker_threads` | `64` | Fixed pool size of joinable worker threads (clamped to `[1, max_connections]`) |
+| `header_timeout_ms` | `10000` | Deadline to finish reading request headers (`408` on timeout) |
+| `body_timeout_ms` | `30000` | Deadline to finish reading request body (`408` on timeout) |
+| `keep_alive_timeout_ms` | `30000` | Idle wait between keep-alive requests before closing the socket |
+| `write_timeout_ms` | `30000` | Deadline for normal (non-SSE) response writes |
+| `sse_write_timeout_ms` | `5000` | Short deadline for SSE chunk writes |
+| `sse_keepalive_ms` | `10000` | SSE `: keepalive\n\n` comment heartbeat interval during silent stretches (`<= 0` disables) |
+| `send_timeout_ms` | `5000` | `SO_SNDTIMEO` / SSE send deadline on accepted client sockets (`<= 0` disables) |
+| `sse_max_queued_chunks` | `1024` | Per-request async `SseWriter` queue chunk limit (`0` = unbounded) |
+| `sse_max_queued_bytes` | `2 MiB` (`2u << 20`) | Per-request async `SseWriter` queue byte limit (`0` = unbounded) |
+
+**Routes** (see `docs/serve.md` for full schemas and HTTP hardening / error-code rules):
+- `OPTIONS *` (CORS preflight, `204`), `GET /` and `GET /index.html` (web UI from `ui_path`), `GET /health` (and
+  `/v1/health`), `GET /v1/models` (and `/models`).
+- `GET /props` (and `/v1/props`): returns `model`, `n_ctx`, `default_max_tokens`, `max_body_bytes`, `tokenize`,
+  `supported_params`, `modalities.vision`, `vision_loaded`, optional `vision_limits`, `speculation` (`enabled`,
+  `spec_k`), and `props_extra()` telemetry (`quant_profile`, optional `engram`, optional `dense_weights`).
+- `GET /v1/stats` (and `/stats`): returns `backend.status_json()` — live runtime fields (`model`, `phase`,
+  `prefill_done`, `prefill_total`, `generated`, `decode_tok_s`, `context_used`, `context_max`, `requests`) plus nested
+  `last`, `cache`, `arena`, `io`, `spec`, optional `engram`, and optional `memory` objects (`{}` on `EchoBackend`).
+- `POST /v1/tokenize` (and `/tokenize`): accepts mutually exclusive `messages` (formatted via `chat::format_request`) or
+  `content` (string with optional `parse_special` default `true`, `add_special` default `false`) plus optional
+  `return_tokens` (default `false`); returns `{count, context_max, remaining}` and optional `tokens`.
+- `POST /v1/chat/completions` (and `/chat/completions`): messages -> `chat::format_request` -> `encode` (+ multimodal
+  image attachment expansion when `mmproj` is loaded) -> backend; non-stream returns `message.{content,
+  reasoning_content (thinking mode), tool_calls}` + usage + llama.cpp-style `timings`; stream sends `role` chunk,
+  `reasoning_content` deltas until the `</think>` token, then `content` deltas, a final `tool_calls` delta if the reply
+  contains a DSML block (content is held back only while its tail could still be the `\n\n<｜DSML｜ calls>` marker),
+  `finish_reason` (`stop` | `length` | `tool_calls`), optional usage (`stream_options.include_usage`), `[DONE]`.
+- `POST /v1/completions` (and `/completions`): `prompt` string (special tokens parsed, no BOS added) or token-id array.
 - Params: `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` (alias `repeat_penalty`), `repeat_last_n`, `seed`, `logit_bias`,
   `ignore_eos`, `stop` (string or list; streamed text never contains a prefix of a pending stop string).
-- Backends: `ms::ModelBackend` (`src/app/model_backend.mm`) runs `ms::ds41::Model` with prefix reuse, GPU sampling,
-  and 0-ULP bit-exact speculative decoding (`MACSEEK_SPEC` / `--spec`); `ms::server::EchoBackend` (`--echo`) is the
-  lightweight test double.
+- Backends: `ms::ModelBackend` (`src/app/model_backend.mm`) runs `ms::ds41::Model` with prefix reuse (`hist_` and
+  `RollbackCheckpoint` `ckpt_` / `ckpt_toks_` / `ckpt_imgs_`), GPU sampling, and 0-ULP bit-exact speculative decoding
+  (`MACSEEK_SPEC` / `--spec`); `ms::server::EchoBackend` (`--echo`) is the lightweight test double.
 
 ## CLI (`build/macseek`)
 
