@@ -163,6 +163,11 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_GROUP_SMALL_MAX` | `0` | `src/model/ds41.mm` | Maximum prefill chunk token count for `MACSEEK_MOE_GROUP_SMALL`. |
 | `MACSEEK_MATVEC_N_MAX` | `16` | `src/model/ds41.mm` | Maximum batch size `n` using the small-`n` `matvec_n` path instead of GEMM. |
 | `MACSEEK_PF_X16` | `1` | `src/model/ds41.mm` | Convert `P.x`/`P.qrn` to F16 once per prefill layer for reuse across projections. |
+| `MACSEEK_PF_FUSE` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Master switch for prefill (`n > mvn_max`) DRAM-reduction fusions (`wo_a` strided F16, HC/RMSNorm F16, shared router F16, MoE group-0 overwrite). |
+| `MACSEEK_PF_FUSE_WOA` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Write `wo_a` directly to strided F16 `oa_use`, skipping `P.otmp`, `m_ungroup`, and `L.o_b` F32→F16 conversion. |
+| `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
+| `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
+| `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
 | `MACSEEK_PF_CANCEL` | `1` | `src/model/ds41.mm` | Cancel stale pending prefetches when moving to the next layer. |
 | `MACSEEK_PF_GPU_WAIT` | `0` (CPU waits) | `src/model/ds41.mm` | Use GPU `MTLSharedEvent` waits for prefill expert I/O (`0` = CPU waits before commit). |
