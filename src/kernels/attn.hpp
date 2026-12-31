@@ -22,7 +22,6 @@ inline bool is_kv_source(int L) { return L == 2 || L == 8 || L == 14 || L == 20;
 inline int kv_source_of(int L) { return L < 2 ? -1 : L < 8 ? 2 : L < 14 ? 8 : L < 20 ? 14 : 20; }
 inline int src_slot(int s) { return s == 2 ? 0 : s == 8 ? 1 : s == 14 ? 2 : 3; }
 inline bool is_index_source(int L) { return is_kv_source(L) || L == 24 || L == 28 || L == 32 || L == 36; }
-inline int index_source_of(int L) { if (L < 20) return kv_source_of(L); return L < 24 ? 20 : 24 + 4 * ((L - 24) / 4); }
 inline bool is_cand_source(int L) { return L == 20; }
 inline bool uses_cand(int L) { return L > 20 && is_index_source(L); }
 
@@ -35,6 +34,8 @@ struct Options {
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
+  bool dec_list_opt = false;   // opt-in 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline, 1: opt-in).
+                               // env MACSEEK_IDX_DEC_LIST_OPT
   int dec_cand_cap = 32768;    // candidate capacity of the decode compaction (overflow -> exact fallback)
   bool pf_cand_union = true;  // prefill layers 24..36 score only the per-tile union of candidate blocks (0: dense
                               // scoring of all keys + mask). env MACSEEK_ATTN_PF_UNION

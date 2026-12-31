@@ -625,10 +625,13 @@ kernel void attn_topk_finalize(device const int* Ri [[buffer(0)]], device const 
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// Decode fast path: tensor-op scoring (M = 32 heads, N = 64 keys, K = 128) + 4096-bin histogram of the top 12 key bits,
-// then a grid-wide compaction and a small final select (attn_topk_compact / attn_topk_final).
+// Decode fast path: tensor-op scoring (M = 32 heads, N = 64 keys for dec2/dec2_list or N = 32 keys for
+// dec2_list_opt, K = 128) + 4096-bin histogram of the top 12 key bits, then a grid-wide compaction and a small final
+// select (attn_topk_compact / attn_topk_final).
 struct AttnIdxDec2Args {
-  int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows;
+  int pos, len, nvirt, actq;
+  int tiles_per_tg;  // tiles per threadgroup: 64-key tiles in dec2/dec2_list, 32-key tiles in dec2_list_opt
+  int cand_src, krows;
 };
 // SIMD-ballot zero-coalesced accumulation into a 4096-bin histogram.
 inline void attn_hist_add_score(device atomic_uint* hist, float sc, bool valid, ushort t) {
@@ -1224,6 +1227,73 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
       attn_hist_add_score(hist, sc, valid, t);
     }
     if (tt + 1 < a.tiles_per_tg && k0 + 64 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Optimized decode candidate-list scorer (layers 24..36): 32-key tiles (4 blocks; grid
+// ceil(ceil(nvirt/32)/tiles_per_tg), 128 threads) with aliased Kg/T union (Qs 8192 B + max(Kg 8192 B, T 4224 B) +
+// ws 128 B = 16,512 B TG SRAM, 2x occupancy), stride-33 T (conflict-free), and cached scaled weights ws[ATTN_IH].
+kernel void attn_idx_score_dec2_list_opt(device const float* qraw [[buffer(0)]], device const float* wraw [[buffer(1)]],
+                                         device const float2* tab [[buffer(2)]], device const half* ikey [[buffer(3)]],
+                                         device float* scores [[buffer(4)]], device const int* blist [[buffer(5)]],
+                                         device atomic_uint* hist [[buffer(6)]], constant AttnIdxDec2Args& a [[buffer(8)]],
+                                         uint tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup half Qs[ATTN_IH * ATTN_ID];
+  threadgroup union {
+    half Kg[32 * ATTN_ID];
+    float T[ATTN_IH * 33];
+    uint4 _align;
+  } u;
+  threadgroup float ws[ATTN_IH];
+  {
+    float v[32];
+    attn_idx_prep_thread(qraw, tab, a.pos, a.actq, t, v);
+    threadgroup half* d = Qs + (t >> 2) * ATTN_ID + (t & 3) * 32;
+    for (int i = 0; i < 32; i++) d[i] = half(v[i]);
+    if (t < ATTN_IH) ws[t] = wraw[t] * (1.0f / 64.0f);
+  }
+  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(ATTN_ID, ATTN_IH));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(u.Kg, dextents<int32_t, 2>(ATTN_ID, 32));
+  constexpr auto desc = matmul2d_descriptor(ATTN_IH, 32, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = (int(tg) * a.tiles_per_tg + tt) * 32;
+    if (k0 >= a.nvirt) break;
+    {  // gather: thread t -> key t/4, 32 dims (four uint4 loads)
+      int kl = t >> 2, part = t & 3, v = k0 + kl;
+      int blk = v < a.nvirt ? blist[v >> 3] : -1;
+      threadgroup uint4* dst = (threadgroup uint4*)(u.Kg + kl * ATTN_ID + part * 32);
+      if (blk >= 0) {
+        device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * 32);
+        for (int j = 0; j < 4; j++) dst[j] = src[j];
+      } else {
+        for (int j = 0; j < 4; j++) dst[j] = uint4(0);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+    op.run(tA, tB, cT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+      if (cT.is_valid_element(i)) {
+        auto id = cT.get_multidimensional_index(i);
+        u.T[id[1] * 33 + id[0]] = max(cT[i], 0.0f) * ws[id[1]];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 32) {
+      float s = 0;
+      for (int h = 0; h < ATTN_IH; h++) s += u.T[h * 33 + t];
+      const int v = k0 + t;
+      int blk = v < a.nvirt ? blist[v >> 3] : -1;
+      int pos = blk * 8 + (v & 7);
+      const bool valid = blk >= 0 && pos < a.len;
+      float sc = valid ? s : -INFINITY;
+      if (v < a.nvirt) scores[v] = sc;
+      attn_hist_add_score(hist, sc, valid, t);
+    }
+    if (tt + 1 < a.tiles_per_tg && k0 + 32 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

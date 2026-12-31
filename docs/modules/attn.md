@@ -46,7 +46,7 @@ size (1..max_chunk) can be mixed with decode steps; results are the same as one-
 | `idx_q` | [n][32][128] | `indexer.attn_q_b(qr)`, pre-rope | index sources 2,8,14,20,24,28,32,36 |
 | `idx_w` | [n][32] | `indexer.proj(x)`, **unscaled** (the 128^-0.5·32^-0.5 = 1/64 is applied here) | index sources |
 
-Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `index_source_of`, `is_cand_source`, `uses_cand`).
+Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `is_cand_source`, `uses_cand`).
 The fp8 sim of the attention output before `wo_a` (model.py 787) is **not** applied here; use
 `A::encode_quant_sim(e, out, n*64*512, 0)` (bit-exact `act_quant` block 32 ue8m0) if the integration wants it.
 
@@ -68,6 +68,7 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `max_chunk` | — (engine: `MACSEEK_CHUNK`) | 2048 (engine sets 4096) | largest prefill chunk |
 | `key_chunk` | `MACSEEK_ATTN_KCHUNK` | 16384 | prefill indexer key chunk (bounds the score scratch) |
 | `dec_fast_index` | `MACSEEK_ATTN_DEC_FAST` | 1 | tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer + single-TG radix select) |
+| `dec_list_opt` | `MACSEEK_IDX_DEC_LIST_OPT` | 0 | opt-in 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, 0: 64-key `attn_idx_score_dec2_list` baseline) |
 | `pf_cand_union` | `MACSEEK_ATTN_PF_UNION` | 1 | prefill layers 24..36 score only the union of the candidate blocks of each 2-query tile (0: dense + mask) |
 | `pf_mpp` | `MACSEEK_ATTN_PF_MPP` | 1 | prefill sparse attention two-pass on tensor units (0: flash simdgroup kernel) |
 | `pf_fold_softmax` | `MACSEEK_ATTN_PF_FOLD` | 1 | two-pass with the softmax folded into both passes (`attn_sparse_pf2.metal`); 0: 3-kernel two-pass (scores f32 → softmax → P·V) |

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include "core/env.hpp"
+#include "kernels/quant.hpp"
 
 namespace ms::attn {
 
@@ -45,6 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;
@@ -96,14 +98,16 @@ void init(State& s, const Options& o) {
   make_rope_table((float*)s.rope_plain.cpu(), o.max_pos, false);
   make_rope_table((float*)s.rope_yarn.cpu(), o.max_pos, true);
   for (int L = 0; L < kLayers; L++) s.win[L] = d.alloc((size_t)kWin * kD * 2, "attn.win");
+  const bool lazy_kv_alloc = env_int("MACSEEK_LAZY_KV_ALLOC", 0) != 0;
   const int srcs[4] = {2, 8, 14, 20};
   for (int i = 0; i < 4; i++) {
     int r = ratio_of(srcs[i]);
     s.cap[i] = o.max_pos / r;
-    s.ckv[i] = d.alloc((size_t)(s.cap[i] + kRowPad) * kD * 2, "attn.ckv");
-    s.ikey[i] = d.alloc((size_t)(s.cap[i] + kRowPad) * kID * 2, "attn.ikey");
+    s.ckv[i] = d.alloc((size_t)(s.cap[i] + kRowPad) * kD * 2, "attn.ckv", !lazy_kv_alloc);
+    s.ikey[i] = d.alloc((size_t)(s.cap[i] + kRowPad) * kID * 2, "attn.ikey", !lazy_kv_alloc);
     s.cst[i] = d.alloc((size_t)2 * r * kD * 4, "attn.cstate");
   }
+  if (lazy_kv_alloc) (void)reset_tail(s, 0);
   const int nmax = o.max_chunk, nq2 = std::max(8, (nmax + 1) / 2 * 2);
   const int max_blocks = (o.max_pos + kCandBS - 1) / kCandBS;
   s.mask_words = (max_blocks + 31) / 32;
@@ -133,33 +137,88 @@ void init(State& s, const Options& o) {
   s.Bk = AS((size_t)nmax * kCandBlocks * 4, "attn.Bk");
   s.Bi = AS((size_t)nmax * kCandBlocks * 4, "attn.Bi");
   s.Bc = AS((size_t)nmax * 4, "attn.Bc");
-  if (o.pf_mpp && o.pf_fold_softmax && nmax > 1) {
-    Buffer r = d.alloc(128 * 4, "attn.chk");
-    { Enc e; e.set_pipeline("attn_pf2_layout_check"); e.set_buffer(0, r); e.dispatch_groups(1, 1, 1, 128); e.wait(); }
-    int bad = 0;
-    for (int i = 0; i < 128; i++) bad += ((const int*)r.cpu())[i];
-    s.pf_fold_ok = bad == 0;
-    if (bad) fprintf(stderr, "attn: pf2 cooperative-tensor layout differs from the assumed one (%d); using the 3-kernel path\n", bad);
-    d.release(r);
-  }
-  if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
-    // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-    const int pf2_qb = std::max(1, o.pf2_qblock);
-    const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
-    s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
-    if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
-    s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
-    if (s.pf_fold_ok) s.pfML = AS(qb * ((kWin + kTopk) / 64) * kH * 8, "attn.pfML");
-  }
-  if (o.pf_score_reg) {  // verify the cooperative-tensor layout the register epilogue assumes
-    Buffer qa = d.alloc(64 * kID * 2, "attn.chk"), kb = d.alloc(128 * kID * 2, "attn.chk"), r = d.alloc(128 * 4, "attn.chk");
-    { Enc e; e.set_pipeline("attn_idx_layout_check"); e.set_buffer(0, qa); e.set_buffer(1, kb); e.set_buffer(2, r);
-      e.dispatch_groups(1, 1, 1, 128); e.wait(); }
-    int bad = 0;
-    for (int i = 0; i < 128; i++) bad += ((const int*)r.cpu())[i];
-    s.pf_score_reg_ok = bad == 0;
-    if (bad) fprintf(stderr, "attn: cooperative-tensor layout differs from the assumed one (%d); using the TG-memory scorer\n", bad);
-    d.release(qa); d.release(kb); d.release(r);
+  const bool batch_probes = env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) != 0;
+  const bool need_pf2 = o.pf_mpp && o.pf_fold_softmax && nmax > 1;
+  const bool need_idx = o.pf_score_reg;
+  const int pf2_qb = std::max(1, o.pf2_qblock);
+  if (batch_probes) {
+    Buffer pf2_r, idx_qa, idx_kb, idx_r;
+    q::MoeLayoutProbe moe_probe;
+    if (need_pf2) pf2_r = d.alloc(128 * 4, "attn.chk");
+    if (need_idx) {
+      idx_qa = d.alloc(64 * kID * 2, "attn.chk");
+      idx_kb = d.alloc(128 * kID * 2, "attn.chk");
+      idx_r = d.alloc(128 * 4, "attn.chk");
+    }
+    {
+      Enc e;
+      if (need_pf2) {
+        e.set_pipeline("attn_pf2_layout_check");
+        e.set_buffer(0, pf2_r);
+        e.dispatch_groups(1, 1, 1, 128);
+      }
+      if (need_idx) {
+        e.set_pipeline("attn_idx_layout_check");
+        e.set_buffer(0, idx_qa);
+        e.set_buffer(1, idx_kb);
+        e.set_buffer(2, idx_r);
+        e.dispatch_groups(1, 1, 1, 128);
+      }
+      moe_probe = q::encode_moe_prefill_layout_probe(e);
+      if (need_pf2 || need_idx || moe_probe.active) e.wait();
+      else e.discard();
+    }
+    if (need_pf2) {
+      int bad = 0;
+      for (int i = 0; i < 128; i++) bad += ((const int*)pf2_r.cpu())[i];
+      s.pf_fold_ok = bad == 0;
+      if (bad) fprintf(stderr, "attn: pf2 cooperative-tensor layout differs from the assumed one (%d); using the 3-kernel path\n", bad);
+      d.release(pf2_r);
+    }
+    if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
+      // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
+      if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
+      s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
+      if (s.pf_fold_ok) s.pfML = AS(qb * ((kWin + kTopk) / 64) * kH * 8, "attn.pfML");
+    }
+    if (need_idx) {
+      int bad = 0;
+      for (int i = 0; i < 128; i++) bad += ((const int*)idx_r.cpu())[i];
+      s.pf_score_reg_ok = bad == 0;
+      if (bad) fprintf(stderr, "attn: cooperative-tensor layout differs from the assumed one (%d); using the TG-memory scorer\n", bad);
+      d.release(idx_qa); d.release(idx_kb); d.release(idx_r);
+    }
+    if (moe_probe.active) q::finish_moe_prefill_layout_probe(moe_probe);
+  } else {
+    if (need_pf2) {
+      Buffer r = d.alloc(128 * 4, "attn.chk");
+      { Enc e; e.set_pipeline("attn_pf2_layout_check"); e.set_buffer(0, r); e.dispatch_groups(1, 1, 1, 128); e.wait(); }
+      int bad = 0;
+      for (int i = 0; i < 128; i++) bad += ((const int*)r.cpu())[i];
+      s.pf_fold_ok = bad == 0;
+      if (bad) fprintf(stderr, "attn: pf2 cooperative-tensor layout differs from the assumed one (%d); using the 3-kernel path\n", bad);
+      d.release(r);
+    }
+    if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
+      // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
+      if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
+      s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
+      if (s.pf_fold_ok) s.pfML = AS(qb * ((kWin + kTopk) / 64) * kH * 8, "attn.pfML");
+    }
+    if (need_idx) {  // verify the cooperative-tensor layout the register epilogue assumes
+      Buffer qa = d.alloc(64 * kID * 2, "attn.chk"), kb = d.alloc(128 * kID * 2, "attn.chk"), r = d.alloc(128 * 4, "attn.chk");
+      { Enc e; e.set_pipeline("attn_idx_layout_check"); e.set_buffer(0, qa); e.set_buffer(1, kb); e.set_buffer(2, r);
+        e.dispatch_groups(1, 1, 1, 128); e.wait(); }
+      int bad = 0;
+      for (int i = 0; i < 128; i++) bad += ((const int*)r.cpu())[i];
+      s.pf_score_reg_ok = bad == 0;
+      if (bad) fprintf(stderr, "attn: cooperative-tensor layout differs from the assumed one (%d); using the TG-memory scorer\n", bad);
+      d.release(qa); d.release(kb); d.release(r);
+    }
   }
   s.ulist = AS(std::max<size_t>((size_t)(nq2 / 2) * kUnionCap * 4, (size_t)16384 * 5 + 256), "attn.ulist");
   s.ucount = AS(std::max<size_t>((size_t)(nq2 / 2) * 4, 64), "attn.ucount");
@@ -290,12 +349,15 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
   if (s.opt.dec_fast_index && nvirt > 0) {
     static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+    static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
     static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
     static void* p_comp = Device::get().pipeline("attn_topk_compact");
     static void* p_fin = Device::get().pipeline("attn_topk_final");
-    const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+    const bool use_list_opt = lm && s.opt.dec_list_opt;
+    const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+    const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
     IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-    e.set_pipeline(lm ? p_dec2_l : p_dec2);
+    e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
     e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
     e.set_buffer(4, s.dec_scores);
     if (lm) e.set_buffer(5, s.cand_list); else e.set_buffer(5, s.dec_bscores);
@@ -360,6 +422,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int r = ratio_of(L), sl = src_slot(kv_source_of(L));
   const bool lm = uses_cand(L), cs = is_cand_source(L);
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+  static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
   static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
@@ -481,12 +544,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.barrier();
       return;
     } else {
+      const bool use_list_opt = lm && s.opt.dec_list_opt;
       for (int t = 0; t < n; t++) {
         const int pos = start + t;
         const int len = (pos + 1) / r;
         const int nblocks = (len + kCandBS - 1) / kCandBS;
         const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
-        const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+        const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+        const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
         const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
         const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
         const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
@@ -494,7 +559,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
         const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
         const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
         IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-        e.set_pipeline(lm ? p_dec2_l : p_dec2);
+        e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
         e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
         e.set_buffer(4, sc_t);
         if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
