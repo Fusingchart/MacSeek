@@ -118,12 +118,6 @@ void EngramFetcher::cache_put(uint64_t row, const char* d) {
   memcpy(&data_[(set * kWays + victim) * row_bytes_], d, row_bytes_);
 }
 
-void EngramFetcher::clear_cache() {
-  for (int i = 0; i < kStripes; i++) stripes_[i].mu.lock();
-  std::fill(keys_.begin(), keys_.end(), 0);
-  for (int i = 0; i < kStripes; i++) stripes_[i].mu.unlock();
-}
-
 EngramFetcher::Ticket EngramFetcher::fetch(const uint64_t* rows, size_t n, void* dst) {
   auto st = std::make_shared<State>();
   st->t0 = std::chrono::steady_clock::now();

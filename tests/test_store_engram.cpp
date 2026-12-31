@@ -32,6 +32,11 @@ struct EngramFetcherTestPeer {
   static uintptr_t stripes_addr(const EngramFetcher& f) { return reinterpret_cast<uintptr_t>(f.stripes_.get()); }
   static void set_stripe_clock(EngramFetcher& f, size_t stripe, uint32_t v) { f.stripes_[stripe].clock = v; }
   static void put(EngramFetcher& f, uint64_t row, const char* data) { f.cache_put(row, data); }
+  static void clear_cache(EngramFetcher& f) {
+    for (int i = 0; i < EngramFetcher::kStripes; i++) f.stripes_[i].mu.lock();
+    std::fill(f.keys_.begin(), f.keys_.end(), 0);
+    for (int i = 0; i < EngramFetcher::kStripes; i++) f.stripes_[i].mu.unlock();
+  }
 };
 }  // namespace ms
 
@@ -216,7 +221,7 @@ int main() {
       std::vector<char> row_buf(rb, 0x5A), out_buf(rb, 0);
       ms::EngramFetcherTestPeer::put(f_tiny, 7, row_buf.data());
       CHECK(!f_tiny.cached(7, out_buf.data()), "disabled cache never hits");
-      f_tiny.clear_cache();
+      ms::EngramFetcherTestPeer::clear_cache(f_tiny);
 
       ms::EngramOptions o_one;
       o_one.threads = 1; o_one.cache_bytes = 8ull * rb; o_one.cache_opt = true;
@@ -299,7 +304,7 @@ int main() {
           } else {
             ms::EngramFetcherTestPeer::put(f, r, table[r].data());
           }
-          if (tid == 0 && it == kIters / 2) f.clear_cache();
+          if (tid == 0 && it == kIters / 2) ms::EngramFetcherTestPeer::clear_cache(f);
         }
       });
     }
