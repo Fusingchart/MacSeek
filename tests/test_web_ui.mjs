@@ -1824,3 +1824,36 @@ test("mobile header reflows status onto a full-width second row at <= 560px with
   assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
   assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
 });
+
+test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+
+  // Overflow budget bar and nested track/fill must match specificity (1,1,1) and contrast with Highlight/HighlightText.
+  assert.match(fcBlock, /#budget-bar\.overflow\s*,[\s\S]*?background:\s*Highlight;[\s\S]*?color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-track\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-fill\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*HighlightText;/,
+  );
+
+  // Invalid error banners and buttons on inverted surfaces must use Highlight/HighlightText.
+  assert.match(fcBlock, /\.tools-bar\.invalid\s*,[\s\S]*?\.schema-status\.invalid\s*\{[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+
+  // Missing focus and focus-visible selectors must be present in forced-colors mode.
+  assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
