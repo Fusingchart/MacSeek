@@ -2661,6 +2661,84 @@ struct Fnv1a64 {
       update_val(x32);
     }
   }
+  uint64_t digest() const { return h; }
+};
+
+struct WideHash64 {
+  static constexpr uint64_t kP1 = 11400714785074694791ull;
+  static constexpr uint64_t kP2 = 14029467366897019727ull;
+  static constexpr uint64_t kP3 = 1609587929392839161ull;
+  static constexpr uint64_t kP5 = 2870177450012600261ull;
+
+  uint64_t s0 = kP1 + kP2;
+  uint64_t s1 = kP2;
+  uint64_t s2 = 0;
+  uint64_t s3 = 0ull - kP1;
+  uint64_t total_len = 0;
+
+  static uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+  }
+
+  static uint64_t round64(uint64_t acc, uint64_t input) {
+    acc ^= input * kP2;
+    acc = rotl64(acc, 31);
+    acc *= kP1;
+    return acc;
+  }
+
+  void update(const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    total_len += n;
+
+    uint64_t v0 = s0, v1 = s1, v2 = s2, v3 = s3;
+    while (n >= 32) {
+      uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+      std::memcpy(&w0, p + 0, 8);
+      std::memcpy(&w1, p + 8, 8);
+      std::memcpy(&w2, p + 16, 8);
+      std::memcpy(&w3, p + 24, 8);
+      v0 = round64(v0, w0);
+      v1 = round64(v1, w1);
+      v2 = round64(v2, w2);
+      v3 = round64(v3, w3);
+      p += 32;
+      n -= 32;
+    }
+    while (n >= 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p, 8);
+      v0 = round64(v0, w);
+      p += 8;
+      n -= 8;
+    }
+    while (n > 0) {
+      v0 ^= (uint64_t)(*p++) * kP5;
+      v0 = rotl64(v0, 11) * kP1;
+      n--;
+    }
+    s0 = v0;
+    s1 = v1;
+    s2 = v2;
+    s3 = v3;
+  }
+
+  template <typename T>
+  void update_val(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&v, sizeof(T));
+  }
+
+  uint64_t digest() const {
+    uint64_t h = rotl64(s0, 1) + rotl64(s1, 7) + rotl64(s2, 12) + rotl64(s3, 18);
+    h ^= total_len;
+    h ^= h >> 33;
+    h *= kP2;
+    h ^= h >> 29;
+    h *= kP3;
+    h ^= h >> 32;
+    return h;
+  }
 };
 
 bool write_exact(std::ofstream& f, const void* src, size_t n) {
@@ -2758,7 +2836,7 @@ bool save_state_file(const std::string& path, const Config& cfg, const attn::Sta
   pack_hasher_state(hs, hs_buf);
   if (!write_exact(f, hs_buf, sizeof(hs_buf))) return false;
 
-  Fnv1a64 cksum;
+  WideHash64 cksum;
   cksum.update(hs_buf, sizeof(hs_buf));
 
   for (const auto& s : spans) {
@@ -2773,7 +2851,7 @@ bool save_state_file(const std::string& path, const Config& cfg, const attn::Sta
     }
   }
 
-  const uint64_t payload_cksum = cksum.h;
+  const uint64_t payload_cksum = cksum.digest();
   if (!write_exact(f, &payload_cksum, sizeof(payload_cksum))) return false;
   return (bool)f;
 }
@@ -2792,7 +2870,7 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 
   uint64_t hdr[5] = {};
   if (!read_exact(f, hdr, sizeof(hdr))) return false;
-  if (hdr[0] != kStateMagic || hdr[1] != kStateVersion) return false;
+  if (hdr[0] != kStateMagic || (hdr[1] != kStateVersion && hdr[1] != kStateVersionV2)) return false;
   if (hdr[2] != state_config_fingerprint(cfg)) return false;
 
   const int max_pos = ast.opt.max_pos;
@@ -2831,24 +2909,29 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 
   if (before_mutate) before_mutate();
 
-  Fnv1a64 cksum;
-  cksum.update(hs_buf, sizeof(hs_buf));
-
-  for (auto& s : spans) {
-    uint64_t b = 0;
-    if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return fail_mid_load();
-    cksum.update_val(b);
-    if (s.bytes > 0) {
-      void* ptr = s.buf.cpu();
-      if (!ptr || !read_exact(f, ptr, s.bytes)) return fail_mid_load();
-      cksum.update(ptr, s.bytes);
+  auto stream_and_verify = [&](auto& cksum) -> bool {
+    cksum.update(hs_buf, sizeof(hs_buf));
+    for (auto& s : spans) {
+      uint64_t b = 0;
+      if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return false;
+      cksum.update_val(b);
+      if (s.bytes > 0) {
+        void* ptr = s.buf.cpu();
+        if (!ptr || !read_exact(f, ptr, s.bytes)) return false;
+        cksum.update(ptr, s.bytes);
+      }
     }
-  }
+    uint64_t stored_cksum = 0;
+    if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.digest()) {
+      return false;
+    }
+    return true;
+  };
 
-  uint64_t stored_cksum = 0;
-  if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.h) {
-    return fail_mid_load();
-  }
+  const bool ok = (hdr[1] == kStateVersion)
+      ? [&]() { WideHash64 c; return stream_and_verify(c); }()
+      : [&]() { Fnv1a64 c; return stream_and_verify(c); }();
+  if (!ok) return fail_mid_load();
 
   attn::reset_tail(ast, loaded_pos);
   hs = loaded_hs;
