@@ -86,6 +86,7 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   o.wire = env_int("MACSEEK_ARENA_MLOCK", 0) != 0;
   o.class_slack_pct = env_f("MACSEEK_CLASS_SLACK_PCT", 9.0);
   o.pf_cold = env_int("MACSEEK_PF_COLD", 1) != 0;
+  o.arena_remainder = env_int("MACSEEK_ARENA_REMAINDER", 1) != 0;
   o.lfu_sample = (int)env_int("MACSEEK_LFU_SAMPLE", o.lfu_sample);
   o.lfu_decay = env_f("MACSEEK_LFU_DECAY", o.lfu_decay);
   o.lfu_period = (uint64_t)env_int("MACSEEK_LFU_PERIOD", 262144);
@@ -129,9 +130,8 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   uint64_t per_layer_bytes = 0;
   for (int l = 0; l < NL; l++) per_layer_bytes += classes_[layer_class_[l]].slot_bytes;
   if (!have_stats) {
-    // equal slots per layer
-    uint64_t spl = o_.arena_bytes / per_layer_bytes;
-    for (auto& c : classes_) c.n_slots = (int)std::min<uint64_t>(spl * c.layers.size(), (uint64_t)NE * c.layers.size());
+    // equal slots per layer (+ optional remainder distribution when MACSEEK_ARENA_REMAINDER=1)
+    partition_arena_equal_split(classes_, NE, o_.arena_bytes, o_.arena_remainder);
   } else {
     // floor of max(16 slots/layer, 160 slots/class when model has >=160 experts) so double-buffered prefill
     // (2 x moe_group=64) never starves a class, then greedy by (count / bytes) over all (layer, expert)
@@ -532,8 +532,11 @@ int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
   static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   const int cls = layer_class_[layer];
   const int qdepth_cap = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes).qdepth_cap;
-  const int queued = qdepth_cap > 0 ? (int)pool_->queued_prefetch_requests() : 0;
-  const int admit_limit = prefetch_admit_limit(qdepth_cap, queued, max_issue);
+  const int pending_pf = qdepth_cap > 0
+                             ? (int)(pf_env.count_inflight ? pool_->inflight_prefetch_requests()
+                                                           : pool_->queued_prefetch_requests())
+                             : 0;
+  const int admit_limit = prefetch_admit_limit(qdepth_cap, pending_pf, max_issue);
   if (admit_limit == 0) return 0;
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;

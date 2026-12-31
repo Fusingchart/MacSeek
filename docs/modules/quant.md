@@ -16,7 +16,7 @@ Branch `mod/quant`. Files:
 | `src/kernels/quant_moe_prefill.metal` | `q_moe_gather`, `q_moe_rgu_*` / `q_moe_rdown_*` (register-dequant grouped GEMM, default), `q_moe_dgu` (dense shared expert), `q_moe_mm_gu_*` / `q_moe_mm_down_*` (threadgroup-tile fallback path), `q_moe_layout_check` (runtime layout probe), `q_moe_reduce` |
 | `src/kernels/quant_bench.metal` | `q_bw_*` bandwidth probes |
 | `tests/ref/dequant.{hpp,cpp}` | CPU reference dequant for all GPU quant types + `IQ4_NL`, `matvec_ref`, `random_blocks` |
-| `tests/test_quant_{ref,matvec,matvec_n,matmul,moe,moe_prefill}.mm`, `tests/test_model_types.cpp`, `tests/quant_test_util.hpp` | ctests |
+| `tests/test_quant_{ref,matvec,matvec_n,matmul,moe,moe_prefill}.mm`, `tests/test_quant_ref_cpu.cpp`, `tests/test_model_types.cpp`, `tests/quant_test_util.hpp` | ctests |
 | `bench/membw.mm`, `bench/qmatvec.mm`, `bench/qmatmul.mm` | microbenchmarks |
 | `docs/dspark_tensors.txt` | tensor table of the dspark draft GGUF (same format as docs/tensors.txt; MXFP4 experts) |
 
@@ -185,6 +185,7 @@ concurrently with routed down (26-28 TF incl. the dequant).
 | test | what | result |
 |---|---|---|
 | `test_quant_ref` | CPU dequant vs Homebrew libggml `to_float` (dlopen, test-only): 1M random elements per type for all 19 types + real rows pread from the model (IQ1_S gate/down, IQ2_XXS up/down, Q6_K, Q5_K, Q8_0, BF16, F32, IQ4_NL engram table, MXFP4 from dspark) | **bit-exact, all** |
+| `test_quant_ref_cpu` | portable CPU (`cpu` label, `tests/test_quant_ref_cpu.cpp`): self-contained 0-ULP bit-exact verification of `tests/ref/dequant.cpp` for all 19 supported types (`F32`..`Q1_0`) with zero `libggml` dependency and zero skipped checks | **bit-exact, all (CPU)** |
 | `test_quant_matvec` | GPU matvec vs dequant -> double dot, 51 cases = every real shape x type (incl. head 129280 rows, wo_a block-diag, accumulate, odd rows) | max err <= 2.4e-8 x sum\|w x\| (tol 2e-5) |
 | `test_quant_matvec_n` | 31 cases, n = 2..16, all types, block-diag, accumulate | vs half-x ref <= 3e-8 (n<8); vs F32 <= 6e-5 |
 | `test_quant_matmul` | tensor-API matmul, 26 cases (all types, odd n, accumulate) | vs half-rounded ref <= 3e-7; vs F32 ref <= 7e-5 |

@@ -13,7 +13,7 @@ Branch `mod/attn`. Files:
 | `src/kernels/attn_sparse_pf2.metal` | prefill sparse attention, folded-softmax two-pass (per-tile max/sum in the score pass, no f32 score matrix / softmax dispatch), software-pipelined over 64-query blocks (default prefill path) |
 | `src/kernels/attn_probe.metal` | probes (matmul throughput, streaming bandwidth, fragment layout) — not used by the engine |
 | `tests/ref/attn_ref.{hpp,cpp}` | CPU reference of every piece (the math spec) |
-| `tests/test_attn_units.mm`, `test_attn_stack.mm`, `test_attn_200k.mm`, `test_attn_pf_paths.mm`, `tests/attn_test_util.hpp` | ctests |
+| `tests/test_attn_units.mm`, `tests/test_attn_stack.mm`, `tests/test_attn_200k.mm`, `tests/test_attn_pf_paths.mm`, `tests/test_idx_k_quant.mm`, `tests/test_state_io.mm`, `tests/test_rollback_checkpoint.mm`, `tests/attn_test_util.hpp` | ctests |
 | `bench/attn200k.mm` (`BENCH_AB=1`: interleaved base/new prefill table), `attn_pfsplit` (per-kernel prefill split, A/B of single switches, query-block sweep, candidate-drift model), `attn_coop_probe` (cooperative-tensor layouts), `attn_cache_probe` (read BW vs working set) (+ `attn_prof`, `attn_pfprof`, `attn_mmprobe`, `attn_layout_probe`, `attn_dispatch_probe`) | benchmarks |
 
 ## API
@@ -130,9 +130,10 @@ Packed fp8/fp4 storage would be equally exact and 2-4x smaller (see next ideas).
 | `test_attn_units` | quant sims bit-exact on 1M values (incl. zero blocks, exact ties, 2^-30..2^12 scales); e4m3/e2m1 spot values; top-k: n=0, <k, =k, ties, -inf holes, 262144 elements, k=2048; decode indexer at pos 40000 (full, candidate source, candidate-restricted list mode, len<512) == CPU top-k exactly; sparse decode vs CPU at pos 5/127/1000/6000 with 0/7/512 compressed rows (rel rms ≈ 1.5e-4) |
 | `test_attn_stack` | layers {0,2,3,20,21,24}, 600 tokens from 0: one-shot prefill, chunked prefill+decode (odd boundaries 1,1,131,1,1,1,122,…), pure decode — all vs CPU token-by-token reference (rel rms ≤ 2.6e-4, top-k lists identical 252/252); prefill-only chunking **bit-exact** vs one-shot; at depth (random 40K-position caches, 3 key chunks, candidate masking active): chunk of 96 vs CPU ref, chunked (33,1,62) vs one-shot |
 | `test_attn_200k` | decode at pos 200000 and 262143 (max) for layers {0,2,3,20,21,24} vs CPU ref: top-512 identical, out rel rms ≈ 1.7e-4; ACTQ=0 path 250-prefill + 50 decode vs ref |
-
 | `test_attn_pf_paths` | threshold-filtered merge == full merge == CPU top-k (5 key chunks, -inf holes, survivor overflow, threshold ties); at depth 40K (3 key chunks, candidate union): all prefill fast paths vs all off and each switch alone — top-k lists identical, outputs within 3e-4 rel rms (folded softmax; everything else bit-identical); pipelined block size 16 / 64 / 160 and index query-blocking 0 / 34 / 64 bit-identical; shallow chunk from position 0 (skipped all-invalid tiles) |
 | `test_idx_k_quant` | `ds41::normalize_idx_k_bf16` parity for `BF16`/`F32`/`F16`/`Q8_0` `indexer.attn_k.weight` tensors and Layer 20 (`N = 1536 > 512`) top-512 needle retrieval parity vs reference BF16 |
+| `test_state_io` | `attn::persistent_state` bounds, versioned state file I/O, and `MemState` snapshot/restore round-trip invariants |
+| `test_rollback_checkpoint` | zero-copy rollback checkpoints, targeted KV tail-row zeroing byte-count invariants, `kv_epoch_` branch-aliasing invalidation, and multi-turn attention-stack bit-exactness vs full snapshot/restore |
 
 Fallback paths (`MACSEEK_ATTN_PF_MPP=0`, `MACSEEK_ATTN_DEC_FAST=0`, `MACSEEK_ATTN_PF_UNION=0`) pass the same tests. The register
 epilogues assume a cooperative-tensor layout of `matmul2d` (probed with `bench_attn_coop_probe`); `init` verifies it with
