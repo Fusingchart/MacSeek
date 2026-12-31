@@ -114,6 +114,23 @@ class Backend {
     if (err) *err = "vision projector (mmproj) is not loaded on this backend";
     return false;
   }
+  // Read-only CPU helpers for /v1/tokenize: inspect compressed image headers and compute exact SigLIP2
+  // vision token counts without pixel decoding, Metal GPU execution, or acquiring execution locks.
+  virtual bool inspect_image_header(const uint8_t* /*bytes*/, size_t /*len*/, int& width, int& height,
+                                    std::string* err, int* http_status = nullptr) const {
+    width = 0;
+    height = 0;
+    if (http_status) *http_status = 400;
+    if (err) *err = "vision projector (mmproj) is not loaded on this backend";
+    return false;
+  }
+  virtual bool count_image_tokens(int /*width*/, int /*height*/, int& out_tokens,
+                                  std::string* err, int* http_status = nullptr) const {
+    out_tokens = 0;
+    if (http_status) *http_status = 400;
+    if (err) *err = "vision projector (mmproj) is not loaded on this backend";
+    return false;
+  }
   virtual GenStats last_stats() const { return {}; }
   virtual GenError last_error() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none

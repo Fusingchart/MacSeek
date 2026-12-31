@@ -29,6 +29,10 @@ class ModelBackend : public server::Backend {
                       std::vector<server::ImageAttachment>& out_atts,
                       std::string* err,
                       int* http_status = nullptr) override;
+  bool inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                            std::string* err, int* http_status = nullptr) const override;
+  bool count_image_tokens(int width, int height, int& out_tokens,
+                          std::string* err, int* http_status = nullptr) const override;
   server::GenStats last_stats() const override;
   server::GenError last_error() const override;
   std::string status_json() const override;
