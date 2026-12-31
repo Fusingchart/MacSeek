@@ -1331,17 +1331,19 @@ function setAttachError(msg, { dismissed = false, fromValidation = false } = {})
   if (msgEl) msgEl.textContent = attachErr;
   if (el) el.classList.toggle("show", !!attachErr);
 }
-function validateStagedForSend() {
-  if (!staged.length) return "";
+function validateStagedForSend({ includeStaged = true } = {}) {
+  const extra = includeStaged ? staged : [];
+  const hist = historyImageStats();
+  const totalCount = hist.count + extra.length;
+  if (!totalCount) return "";
   if (visionEnabled === false) return "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
   const lim = visionLimits;
-  const hist = historyImageStats();
-  const stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
-  if (hist.count + staged.length > lim.max_images_per_request)
-    return `IMAGE LIMIT EXCEEDED (${hist.count + staged.length} / ${lim.max_images_per_request} MAX PER REQUEST)`;
+  const stagedPx = extra.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
+  if (totalCount > lim.max_images_per_request)
+    return `IMAGE LIMIT EXCEEDED (${totalCount} / ${lim.max_images_per_request} MAX PER REQUEST)`;
   if (hist.pixels + stagedPx > lim.max_request_pixels)
     return `REQUEST PIXEL BUDGET EXCEEDED (${fmtMp(hist.pixels + stagedPx)} / ${fmtMp(lim.max_request_pixels)} MP MAX)`;
-  const estBytes = estimateRequestBodyBytes(staged);
+  const estBytes = estimateRequestBodyBytes(extra.length ? extra : null);
   if (estBytes > lim.max_body_bytes)
     return `REQUEST BODY LIMIT EXCEEDED (${fmtBytes(estBytes)} > ${fmtBytes(lim.max_body_bytes)} MAX)`;
   return "";
@@ -2819,27 +2821,32 @@ function focusInlineEditor(id) {
   ta.focus();
   ta.selectionStart = ta.selectionEnd = ta.value.length;
 }
-function commitInlineEdit(nodeId, sendAfter) {
+async function commitInlineEdit(nodeId, sendAfter) {
+  if (busy || (sendAfter && submitChecking)) return;
   const node = tree.nodes[nodeId];
   const ta = findInlineEditor(nodeId);
   if (!node || !ta) return;
   const text = ta.value;
   const hasImgs = node.role === "user" && Array.isArray(node.images) && node.images.length > 0;
   const hasAtts = node.role === "user" && Array.isArray(node.attachments) && node.attachments.length > 0;
-  if (!text.trim() && !hasImgs && !hasAtts) return;
-  if (sendAfter && node.role === "user" && (!ensureValidTools() || !validateBeforeSend())) return;
+  const hasTools = node.role === "assistant" && Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
+  if (!text.trim() && !hasImgs && !hasAtts && !hasTools) return;
   const fields = { role: node.role, content: text };
   if (hasImgs) fields.images = node.images.slice();
   if (hasAtts) fields.attachments = node.attachments.slice();
   if (node.role === "assistant" && node.reasoning) fields.reasoning = node.reasoning;
+  if (hasTools) fields.tool_calls = JSON.parse(JSON.stringify(node.tool_calls));
   addNode(node.parentId, fields);
   editingId = null;
   save();
   render();
   renderTray();
   updateCurl();
-  scheduleBudget(true);
-  if (sendAfter && node.role === "user") generate();
+  if (sendAfter && node.role === "user") {
+    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+  } else {
+    scheduleBudget(true);
+  }
 }
 
 function updateBatchState(msgKey) {
@@ -2884,7 +2891,7 @@ $("#log").addEventListener("keydown", (e) => {
       e.preventDefault();
       const id = inlineTa.dataset.editId;
       const node = tree.nodes[id];
-      if (node) commitInlineEdit(id, node.role === "user");
+      if (node) void commitInlineEdit(id, node.role === "user");
     }
     return;
   }
@@ -2957,7 +2964,9 @@ $("#log").addEventListener("click", async (e) => {
   if (!node) return;
   const i = b.dataset.i != null ? Number(b.dataset.i) : path.findIndex((n) => n.id === id);
   if (act === "copy") {
-    const txt = node.content || (node.tool_calls ? JSON.stringify(node.tool_calls, null, 2) : "");
+    const txt = node.role === "user"
+      ? serializeUserText(node.content, node.attachments)
+      : (node.content || (node.tool_calls ? JSON.stringify(node.tool_calls, null, 2) : ""));
     const ok = await copyText(txt);
     flashCopyState(b, ok, "COPY");
     return;
@@ -2979,8 +2988,8 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "cancel-edit") {
     editingId = null; render(); return;
   }
-  if (act === "save-edit") { commitInlineEdit(id, false); return; }
-  if (act === "save-send") { commitInlineEdit(id, true); return; }
+  if (act === "save-edit") { await commitInlineEdit(id, false); return; }
+  if (act === "save-send") { await commitInlineEdit(id, true); return; }
   if (act === "del") {
     const idx = path.findIndex((n) => n.id === id);
     deleteSubtree(id); save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
@@ -3027,21 +3036,25 @@ $("#log").addEventListener("click", async (e) => {
     return;
   }
   if (act === "tool-save" || act === "tool-submit") {
+    if (act === "tool-submit" && submitChecking) return;
     const callId = b.dataset.callId;
     const key = toolDraftKey(id, callId);
     const card = b.closest && b.closest(".tc-card");
     const ta = card && card.querySelector("textarea.tc-input");
     const val = ta ? ta.value : (toolDrafts[key] || "");
-    if (act === "tool-submit" && (!ensureValidTools() || !validateBeforeSend())) return;
     const tail = toolChainTailNode(node, path);
     addNode(tail.id, { role: "tool", tool_call_id: callId, content: val });
     delete toolDrafts[key];
-    save(); render(); updateCurl(); scheduleBudget(true);
-    if (act === "tool-submit") generate();
+    save(); render(); updateCurl();
+    if (act === "tool-submit") {
+      await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+    } else {
+      scheduleBudget(true);
+    }
     return;
   }
   if (act === "tool-continue-all") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
+    if (submitChecking) return;
     if (!Array.isArray(node.tool_calls)) return;
     const nodeIdx = path.findIndex((n) => n.id === id);
     const resolved = getResolvedCallIds(nodeIdx, path);
@@ -3054,12 +3067,12 @@ $("#log").addEventListener("click", async (e) => {
       parentId = added.id;
       delete toolDrafts[key];
     }
-    save(); render(); updateCurl(); scheduleBudget(true); generate();
+    save(); render(); updateCurl();
+    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
     return;
   }
   if (act === "tool-continue") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    generate();
+    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
   }
 });
 
@@ -3306,8 +3319,11 @@ function estimatePayloadTokens(messages) {
   return n;
 }
 
-function computeDraftKey() {
+function computeDraftKey(includeDraft = true) {
   const path = getActivePath();
+  if (!includeDraft) {
+    return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|no-draft`;
+  }
   const inputVal = $("#input") ? $("#input").value : "";
   const attSig = attachments.map((a) => `${a.id}:${a.size}:${a.name}`).join(",");
   return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|${inputVal.length}:${inputVal.slice(0, 32)}:${inputVal.slice(-32)}|${attSig}`;
@@ -3370,9 +3386,9 @@ function renderBudget() {
   }
 }
 
-function runBudget() {
-  const draftKey = computeDraftKey();
-  const messages = buildMessagesPayload(null, { includeDraft: true });
+function runBudget({ includeDraft = true } = {}) {
+  const draftKey = computeDraftKey(includeDraft);
+  const messages = buildMessagesPayload(null, { includeDraft });
   if (!messages.length) {
     budgetState = { count: 0, exact: tokenizeSupported, pending: false };
     budgetDirty = false;
@@ -3748,44 +3764,67 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats(); scheduleBudget(true);
   }
 }
-$("#composer").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (busy) { ctrl && ctrl.abort(); return; }
-  if (submitChecking) return;
-  if (!ensureValidTools()) return;
-  const text = $("#input").value;
-  if (!text.trim() && !staged.length && !attachments.length) return;
-  if (!validateBeforeSend()) return;
-  const blocked = validateStagedForSend();
-  if (blocked) { setAttachError(blocked, { fromValidation: true }); syncComposerState(); return; }
+function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
+  if (busy || submitChecking) return false;
+  if (!ensureValidTools() || !validateBeforeSend()) return false;
+  const blocked = validateStagedForSend({ includeStaged });
+  if (blocked) {
+    setAttachError(blocked, { fromValidation: true });
+    syncComposerState();
+    return false;
+  }
   if (contextMax > 0) {
-    const key = computeDraftKey();
+    const key = computeDraftKey(includeDraft);
     if (budgetDirty || budgetState.pending || budgetTimer !== null || key !== lastBudgetDraftKey) {
       submitChecking = true;
-      try {
-        if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
-        if (activeBudgetPromise && activeBudgetKey === key) await activeBudgetPromise;
-        else await runBudget();
-      } finally {
-        submitChecking = false;
-      }
-      if (busy) return;
+      return (async () => {
+        try {
+          if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
+          if (activeBudgetPromise && activeBudgetKey === key) await activeBudgetPromise;
+          else await runBudget({ includeDraft });
+        } finally {
+          submitChecking = false;
+        }
+        if (busy) return false;
+        if (isOverflow()) {
+          renderBudget();
+          return false;
+        }
+        return true;
+      })();
     }
   }
-  if (isOverflow()) return;
-  resetNewchatConfirm();
-  const wasEditing = Boolean(editingId);
-  editingId = null;
-  if (wasEditing) render();
-  const uFields = { role: "user", content: text };
-  if (staged.length) uFields.images = staged.slice();
-  if (attachments.length) {
-    uFields.attachments = attachments.map(({ name, size, text: t, tokens, exact }) => ({ name, size, text: t, tokens, exact }));
+  if (isOverflow()) {
+    renderBudget();
+    return false;
   }
-  const u = addNode(tree.activeLeafId, uFields);
-  appendMessage(u, getActivePath().length - 1, false, true);
-  $("#input").value = ""; staged = []; attachments = []; setAttachError(""); clearTextNotice();
-  autosize(); renderTray(); renderAttachments(); save(); updateCurl(); scheduleBudget(true); generate();
+  return true;
+}
+function withPreSendGuards(opts, fn) {
+  const res = runPreSendGuards(opts);
+  if (res === true) return fn();
+  if (res && typeof res.then === "function") return res.then((ok) => { if (ok) return fn(); });
+}
+$("#composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) { ctrl && ctrl.abort(); return; }
+  const text = $("#input").value;
+  if (!text.trim() && !staged.length && !attachments.length) return;
+  withPreSendGuards({ includeDraft: true, includeStaged: true }, () => {
+    resetNewchatConfirm();
+    const wasEditing = Boolean(editingId);
+    editingId = null;
+    if (wasEditing) render();
+    const uFields = { role: "user", content: text };
+    if (staged.length) uFields.images = staged.slice();
+    if (attachments.length) {
+      uFields.attachments = attachments.map(({ name, size, text: t, tokens, exact }) => ({ name, size, text: t, tokens, exact }));
+    }
+    const u = addNode(tree.activeLeafId, uFields);
+    appendMessage(u, getActivePath().length - 1, false, true);
+    $("#input").value = ""; staged = []; attachments = []; setAttachError(""); clearTextNotice();
+    autosize(); renderTray(); renderAttachments(); save(); updateCurl(); scheduleBudget(true); generate();
+  });
 });
 const input = $("#input");
 const newchat = $("#newchat");
