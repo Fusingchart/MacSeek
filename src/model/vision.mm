@@ -9,12 +9,16 @@
 #include "model/vision.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <string_view>
 
 #include "core/env.hpp"
@@ -29,9 +33,7 @@ namespace {
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
 inline float f16_to_f32(uint16_t h) {
-  __fp16 fp;
-  memcpy(&fp, &h, 2);
-  return (float)fp;
+  return static_cast<float>(std::bit_cast<_Float16>(h));
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
@@ -52,18 +54,6 @@ void bf16_to_f32_array(const uint16_t* src, float* dst, size_t n) {
     uint32_t u = (uint32_t)src[i] << 16;
     memcpy(&dst[i], &u, 4);
   }
-}
-
-void hash128_bytes(const uint8_t* data, size_t len, uint64_t& out_lo, uint64_t& out_hi) {
-  uint64_t h1 = 14695981039346656037ull ^ (uint64_t)len;
-  uint64_t h2 = 0x9E3779B97F4A7C15ull ^ ((uint64_t)len * 0xBF58476D1CE4E5B9ull);
-  for (size_t i = 0; i < len; i++) {
-    h1 = (h1 ^ data[i]) * 1099511628211ull;
-    h2 = (h2 ^ ((uint64_t)data[i] + (i & 255u))) * 0x94D049BB133111EBull;
-    h2 ^= (h2 >> 29);
-  }
-  out_lo = h1;
-  out_hi = h2;
 }
 
 bool is_allowed_image_uti(CFStringRef uti) {
@@ -92,6 +82,91 @@ bool check_allowed_image_source_uti(CGImageSourceRef src, std::string* err) {
     *err = "unsupported image format (" + name + "); allowed: PNG, JPEG, WebP, GIF, HEIC, BMP";
   }
   return false;
+}
+
+// Apple ImageIO returns kCGImageStatusComplete and silently renders partial pixels for truncated PNG/JPEG streams.
+// Verify both ImageIO status and container framing (PNG chunks through IEND, JPEG markers through EOI).
+bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, size_t len, std::string* err) {
+  if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
+      CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  CFStringRef uti = CGImageSourceGetType(src);
+  if (!uti || !bytes) return true;
+  if (CFStringCompare(uti, CFSTR("public.png"), 0) == kCFCompareEqualTo) {
+    if (len < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) != 0) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_idat = false;
+    size_t pos = 8;
+    while (pos + 12 <= len) {
+      const uint32_t clen = ((uint32_t)bytes[pos] << 24) | ((uint32_t)bytes[pos + 1] << 16) |
+                            ((uint32_t)bytes[pos + 2] << 8) | (uint32_t)bytes[pos + 3];
+      if ((size_t)clen > len - pos - 12) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (memcmp(bytes + pos + 4, "IDAT", 4) == 0) {
+        saw_idat = true;
+      } else if (memcmp(bytes + pos + 4, "IEND", 4) == 0) {
+        if (clen == 0 && saw_idat) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      pos += 12 + (size_t)clen;
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  if (CFStringCompare(uti, CFSTR("public.jpeg"), 0) == kCFCompareEqualTo) {
+    if (len < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_sos = false;
+    size_t pos = 2;
+    while (pos < len) {
+      if (bytes[pos] != 0xFF) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      while (pos < len && bytes[pos] == 0xFF) pos++;
+      if (pos >= len) break;
+      const uint8_t marker = bytes[pos++];
+      if (marker == 0xD9) {
+        if (saw_sos) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (pos + 2 > len) break;
+      const size_t seg_len = ((size_t)bytes[pos] << 8) | (size_t)bytes[pos + 1];
+      if (seg_len < 2 || seg_len > len - pos) break;
+      pos += seg_len;
+      if (marker == 0xDA) {
+        saw_sos = true;
+        // Scan entropy-coded data until a non-stuffed, non-restart 0xFF marker.
+        while (pos < len) {
+          if (bytes[pos] != 0xFF) { pos++; continue; }
+          size_t m = pos;
+          while (m < len && bytes[m] == 0xFF) m++;
+          if (m >= len) { pos = len; break; }
+          const uint8_t next = bytes[m];
+          if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) {
+            pos = m + 1;
+            continue;
+          }
+          // Found the next marker at `pos`; let the outer loop parse it.
+          break;
+        }
+      }
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  return true;
 }
 
 bool base64_decode(std::string_view in, std::vector<uint8_t>& out, size_t max_out_bytes,
@@ -521,8 +596,15 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
     return nullptr;
   }
   Timer t;
-  Gguf g(mmproj_path);
-  auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
+  std::unique_ptr<Gguf> gp;
+  try {
+    gp = std::make_unique<Gguf>(mmproj_path);
+  } catch (const std::exception& e) {
+    if (err) *err = std::string("failed to parse mmproj GGUF: ") + e.what();
+    return nullptr;
+  }
+  const Gguf& g = *gp;
+  auto ve = std::make_unique<VisionEncoder>();
   ve->path_ = mmproj_path;
   const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
   const int64_t dim = g.get_i64("clip.vision.embedding_length", 1024);
@@ -568,34 +650,63 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   const size_t PC = (size_t)ve->patch_cols_pad_;
 
   // Single 256-byte-aligned resident Metal weight buffer for all ViT + projector tensors
+  constexpr size_t kMaxVisionWeightBytes = 8ull << 30;  // 8 GiB (~7x headroom over ~1.1 GiB 32-layer projector)
+  auto mul_bytes = [](std::initializer_list<size_t> factors, size_t& out) -> bool {
+    size_t prod = 1;
+    for (size_t f : factors) {
+      if (f != 0 && prod > std::numeric_limits<size_t>::max() / f) return false;
+      prod *= f;
+    }
+    out = prod;
+    return true;
+  };
   size_t total_bytes = 0;
-  auto reserve = [&](size_t bytes) -> size_t {
-    size_t off = total_bytes;
-    total_bytes += align256(bytes);
+  bool size_ok = true;
+  auto reserve = [&](std::initializer_list<size_t> factors) -> size_t {
+    if (!size_ok) return 0;
+    size_t bytes = 0;
+    if (!mul_bytes(factors, bytes) || bytes > std::numeric_limits<size_t>::max() - 255) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t aligned = align256(bytes);
+    if (aligned > kMaxVisionWeightBytes || total_bytes > kMaxVisionWeightBytes - aligned) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t off = total_bytes;
+    total_bytes += aligned;
     return off;
   };
-  const size_t off_patch_w = reserve(D * PC * 4);
-  const size_t off_patch_b = reserve(D * 4);
-  const size_t off_post_ln = reserve(D * 4);
-  const size_t off_mm1_w   = reserve(PD * (D * R * R) * 2);
-  const size_t off_mm1_b   = reserve(PD * 4);
-  const size_t off_mm2_w   = reserve(PD * PD * 2);
-  const size_t off_mm2_b   = reserve(PD * 4);
-  const size_t off_start   = reserve(PD * 4);
-  const size_t off_end     = reserve(PD * 4);
-  const size_t off_nl      = reserve(PD * 4);
+  const size_t off_patch_w = reserve({D, PC, 4});
+  const size_t off_patch_b = reserve({D, 4});
+  const size_t off_post_ln = reserve({D, 4});
+  const size_t off_mm1_w   = reserve({PD, D, R, R, 2});
+  const size_t off_mm1_b   = reserve({PD, 4});
+  const size_t off_mm2_w   = reserve({PD, PD, 2});
+  const size_t off_mm2_b   = reserve({PD, 4});
+  const size_t off_start   = reserve({PD, 4});
+  const size_t off_end     = reserve({PD, 4});
+  const size_t off_nl      = reserve({PD, 4});
 
   struct BlkOff { size_t ln1, qkv_w, qkv_b, out_w, out_b, ln2, gu_w, down_w; };
   std::vector<BlkOff> bo((size_t)ve->n_layers_);
   for (int l = 0; l < ve->n_layers_; l++) {
-    bo[(size_t)l].ln1   = reserve(D * 4);
-    bo[(size_t)l].qkv_w = reserve(3 * D * D * 2);
-    bo[(size_t)l].qkv_b = reserve(3 * D * 4);
-    bo[(size_t)l].out_w = reserve(D * D * 2);
-    bo[(size_t)l].out_b = reserve(D * 4);
-    bo[(size_t)l].ln2   = reserve(D * 4);
-    bo[(size_t)l].gu_w  = reserve(2 * I * D * 2);
-    bo[(size_t)l].down_w = reserve(D * I * 2);
+    bo[(size_t)l].ln1    = reserve({D, 4});
+    bo[(size_t)l].qkv_w  = reserve({3, D, D, 2});
+    bo[(size_t)l].qkv_b  = reserve({3, D, 4});
+    bo[(size_t)l].out_w  = reserve({D, D, 2});
+    bo[(size_t)l].out_b  = reserve({D, 4});
+    bo[(size_t)l].ln2    = reserve({D, 4});
+    bo[(size_t)l].gu_w   = reserve({2, I, D, 2});
+    bo[(size_t)l].down_w = reserve({D, I, 2});
+  }
+  if (!size_ok) {
+    if (err) {
+      *err = "mmproj weight buffer exceeds maximum supported size (" +
+             std::to_string(kMaxVisionWeightBytes >> 30) + " GiB)";
+    }
+    return nullptr;
   }
 
   auto& dev = Device::get();
@@ -696,11 +807,56 @@ bool attach_vision_projector(std::unique_ptr<VisionEncoder>& dst, std::unique_pt
   return true;
 }
 
-bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
-                                         std::string* err, bool* over_budget) const {
+struct VisionEncoder::InspectedImageSource {
+  CGImageSourceRef src = nullptr;
+  const uint8_t* bytes = nullptr;
+  size_t len = 0;
+  int width = 0;
+  int height = 0;
+
+  InspectedImageSource() = default;
+  ~InspectedImageSource() {
+    if (src) CFRelease(src);
+  }
+  InspectedImageSource(const InspectedImageSource&) = delete;
+  InspectedImageSource& operator=(const InspectedImageSource&) = delete;
+  InspectedImageSource(InspectedImageSource&& o) noexcept
+      : src(o.src), bytes(o.bytes), len(o.len), width(o.width), height(o.height) {
+    o.src = nullptr;
+    o.bytes = nullptr;
+    o.len = 0;
+    o.width = 0;
+    o.height = 0;
+  }
+  InspectedImageSource& operator=(InspectedImageSource&& o) noexcept {
+    if (this != &o) {
+      if (src) CFRelease(src);
+      src = o.src;
+      bytes = o.bytes;
+      len = o.len;
+      width = o.width;
+      height = o.height;
+      o.src = nullptr;
+      o.bytes = nullptr;
+      o.len = 0;
+      o.width = 0;
+      o.height = 0;
+    }
+    return *this;
+  }
+};
+
+bool VisionEncoder::inspect_image_header_and_open(const uint8_t* bytes, size_t len, InspectedImageSource& out,
+                                                  std::string* err, bool* over_budget) const {
   if (over_budget) *over_budget = false;
-  width = 0;
-  height = 0;
+  if (out.src) {
+    CFRelease(out.src);
+    out.src = nullptr;
+  }
+  out.bytes = nullptr;
+  out.len = 0;
+  out.width = 0;
+  out.height = 0;
   if (!bytes || len == 0) {
     if (err) *err = "empty image buffer";
     return false;
@@ -742,14 +898,18 @@ bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& 
     if (!check_dims(gw, gh)) return false;
   }
   int64_t w64 = 0, h64 = 0;
+  CGImageSourceRef src = nullptr;
   @autoreleasepool {
-    NSDictionary* src_opts = @{(id)kCGImageSourceShouldCache : @NO};
+    NSDictionary* src_opts = @{
+      (id)kCGImageSourceShouldCache : @NO,
+      (id)kCGImageSourceShouldCacheImmediately : @NO,
+    };
     CFDataRef cf_data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
     if (!cf_data) {
       if (err) *err = "CFDataCreate failed";
       return false;
     }
-    CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, (__bridge CFDictionaryRef)src_opts);
+    src = CGImageSourceCreateWithData(cf_data, (__bridge CFDictionaryRef)src_opts);
     CFRelease(cf_data);
     if (!src) {
       if (err) *err = "unsupported or corrupted image data";
@@ -765,8 +925,8 @@ bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& 
       return false;
     }
     CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, (__bridge CFDictionaryRef)src_opts);
-    CFRelease(src);
     if (!props) {
+      CFRelease(src);
       if (err) *err = "failed to inspect image header dimensions";
       return false;
     }
@@ -777,9 +937,26 @@ bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& 
     if ([nh isKindOfClass:[NSNumber class]]) h64 = [nh longLongValue];
     CFRelease(props);
   }
-  if (!check_dims(w64, h64)) return false;
-  width = (int)w64;
-  height = (int)h64;
+  if (!check_dims(w64, h64)) {
+    CFRelease(src);
+    return false;
+  }
+  out.src = src;
+  out.bytes = bytes;
+  out.len = len;
+  out.width = (int)w64;
+  out.height = (int)h64;
+  return true;
+}
+
+bool VisionEncoder::inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                                         std::string* err, bool* over_budget) const {
+  width = 0;
+  height = 0;
+  InspectedImageSource inspected;
+  if (!inspect_image_header_and_open(bytes, len, inspected, err, over_budget)) return false;
+  width = inspected.width;
+  height = inspected.height;
   return true;
 }
 
@@ -813,25 +990,28 @@ void VisionEncoder::plan_grid(int width, int height, int& n_llm_h, int& n_llm_w,
       best_w = (max_n_token_ - 3) * cell;
     } else {
       const double beta = std::min(std::floor(max_w_f) * cell / (double)w, std::floor(max_h_f) * cell / (double)h);
-      best_h = (int)std::floor((double)h * beta / p) * p;
-      best_w = (int)std::floor((double)w * beta / p) * p;
+      best_h = std::max(p, (int)std::floor((double)h * beta / p) * p);
+      best_w = std::max(p, (int)std::floor((double)w * beta / p) * p);
     }
     llm_grid(best_h, best_w, n_llm_h, n_llm_w);
   }
 }
 
-bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vector<float>& patches, int& n_vit_h,
-                                      int& n_vit_w, int& n_llm_h, int& n_llm_w, std::string* err,
-                                      bool* over_budget, int* out_orig_w, int* out_orig_h,
-                                      uint64_t max_pixels_cap) const {
-  int hdr_w = 0, hdr_h = 0;
-  if (!inspect_image_header(bytes, len, hdr_w, hdr_h, err, over_budget)) return false;
+bool VisionEncoder::decode_inspected_to_patches(const InspectedImageSource& inspected, std::vector<float>& patches,
+                                                int& n_vit_h, int& n_vit_w, int& n_llm_h, int& n_llm_w,
+                                                std::string* err, bool* over_budget, int* out_orig_w,
+                                                int* out_orig_h, uint64_t max_pixels_cap) const {
+  if (over_budget) *over_budget = false;
+  if (!inspected.src || inspected.width <= 0 || inspected.height <= 0) {
+    if (err) *err = "unsupported or corrupted image data";
+    return false;
+  }
   const uint64_t eff_max_pixels =
       max_pixels_cap > 0 ? std::min(limits_.max_image_pixels, max_pixels_cap) : limits_.max_image_pixels;
-  if ((uint64_t)hdr_w > eff_max_pixels / (uint64_t)hdr_h) {
+  if ((uint64_t)inspected.width > eff_max_pixels / (uint64_t)inspected.height) {
     if (over_budget) *over_budget = true;
     if (err) {
-      *err = "image dimensions (" + std::to_string(hdr_w) + "x" + std::to_string(hdr_h) +
+      *err = "image dimensions (" + std::to_string(inspected.width) + "x" + std::to_string(inspected.height) +
              ") exceed remaining request pixel budget";
     }
     return false;
@@ -844,23 +1024,10 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
       (id)kCGImageSourceShouldCache : @NO,
       (id)kCGImageSourceShouldCacheImmediately : @NO,
     };
-    CFDataRef cf_data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
-    if (!cf_data) {
-      if (err) *err = "CFDataCreate failed";
+    if (!check_image_source_complete(inspected.src, inspected.bytes, inspected.len, err)) {
       return false;
     }
-    CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, (__bridge CFDictionaryRef)dec_opts);
-    CFRelease(cf_data);
-    if (!src) {
-      if (err) *err = "unsupported or corrupted image data";
-      return false;
-    }
-    if (!check_allowed_image_source_uti(src, err)) {
-      CFRelease(src);
-      return false;
-    }
-    CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)dec_opts);
-    CFRelease(src);
+    CGImageRef cg = CGImageSourceCreateImageAtIndex(inspected.src, 0, (__bridge CFDictionaryRef)dec_opts);
     if (!cg) {
       if (err) *err = "failed to decode image frame";
       return false;
@@ -965,6 +1132,16 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
     }
   }
   return true;
+}
+
+bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vector<float>& patches, int& n_vit_h,
+                                      int& n_vit_w, int& n_llm_h, int& n_llm_w, std::string* err,
+                                      bool* over_budget, int* out_orig_w, int* out_orig_h,
+                                      uint64_t max_pixels_cap) const {
+  InspectedImageSource inspected;
+  if (!inspect_image_header_and_open(bytes, len, inspected, err, over_budget)) return false;
+  return decode_inspected_to_patches(inspected, patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w, err, over_budget,
+                                     out_orig_w, out_orig_h, max_pixels_cap);
 }
 
 void VisionEncoder::encode_patches(const float* patches, int n_vit_h, int n_vit_w, int n_llm_h, int n_llm_w,
@@ -1222,115 +1399,237 @@ void VisionEncoder::encode_patches(const float* patches, int n_vit_h, int n_vit_
   memcpy(span_out.embeds.data(), b_span.cpu(), (size_t)n_tokens * PD * sizeof(float));
 }
 
+bool VisionEncoder::validate_cached_span_limits(const EncodedImageSpan& span, size_t byte_len,
+                                                uint64_t max_pixels_cap,
+                                                const uint64_t* remaining_request_pixels,
+                                                std::string* err, bool* over_budget) const {
+  if (byte_len > limits_.max_image_bytes) {
+    if (over_budget) *over_budget = true;
+    if (err) {
+      *err = "compressed image size (" + std::to_string(byte_len) +
+             " B) exceeds vision limit (" + std::to_string(limits_.max_image_bytes) + " B)";
+    }
+    return false;
+  }
+  if (span.orig_w <= 0 || span.orig_h <= 0 || span.orig_w > limits_.max_image_edge ||
+      span.orig_h > limits_.max_image_edge || span.source_pixels > limits_.max_image_pixels) {
+    if (over_budget) *over_budget = true;
+    if (err) {
+      *err = "image dimensions (" + std::to_string(span.orig_w) + "x" + std::to_string(span.orig_h) +
+             ") exceed vision budget (" + std::to_string(limits_.max_image_edge) + " max edge, " +
+             std::to_string(limits_.max_image_pixels) + " max pixels)";
+    }
+    return false;
+  }
+  if (remaining_request_pixels) {
+    if (span.source_pixels > *remaining_request_pixels) {
+      if (over_budget) *over_budget = true;
+      if (err) {
+        *err = "total decoded image pixels in request exceed vision budget (" +
+               std::to_string(limits_.max_request_pixels) + " max pixels)";
+      }
+      return false;
+    }
+  } else if (max_pixels_cap > 0) {
+    const uint64_t eff_max_pixels = std::min(limits_.max_image_pixels, max_pixels_cap);
+    if (span.source_pixels > eff_max_pixels) {
+      if (over_budget) *over_budget = true;
+      if (err) *err = "cached image pixels exceed remaining request pixel budget";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool VisionEncoder::prepare_image_bytes_impl(const uint8_t* bytes, size_t len, PreparedImagePatches& out,
+                                             std::string* err, bool* over_budget, uint64_t max_pixels_cap,
+                                             uint64_t* remaining_request_pixels,
+                                             const VisionHashKey* payload_key) const {
+  out = PreparedImagePatches{};
+  if (over_budget) *over_budget = false;
+  if (!bytes || len == 0) {
+    if (err) *err = "empty image buffer";
+    return false;
+  }
+  if (len > limits_.max_image_bytes) {
+    if (over_budget) *over_budget = true;
+    if (err) {
+      *err = "compressed image size (" + std::to_string(len) +
+             " B) exceeds vision limit (" + std::to_string(limits_.max_image_bytes) + " B)";
+    }
+    return false;
+  }
+
+  const VisionHashKey bytes_key = make_vision_hash_key(bytes, len);
+  if (auto hit = cache_.find_by_bytes(bytes_key)) {
+    if (!validate_cached_span_limits(*hit.span, hit.byte_len, max_pixels_cap, remaining_request_pixels, err,
+                                     over_budget)) {
+      return false;
+    }
+    if (remaining_request_pixels) {
+      const uint64_t used = hit.span->source_pixels;
+      *remaining_request_pixels = used >= *remaining_request_pixels ? 0 : (*remaining_request_pixels - used);
+    }
+    if (payload_key && payload_key->valid()) {
+      cache_.add_payload_alias(*payload_key, bytes_key);
+    }
+    out.bytes_key = bytes_key;
+    if (payload_key && payload_key->valid()) out.payload_key = *payload_key;
+    out.orig_w = hit.span->orig_w;
+    out.orig_h = hit.span->orig_h;
+    out.source_pixels = hit.span->source_pixels;
+    out.cached = std::move(hit.span);
+    return true;
+  }
+
+  InspectedImageSource inspected;
+  if (!inspect_image_header_and_open(bytes, len, inspected, err, over_budget)) return false;
+  const uint64_t hdr_px = (uint64_t)inspected.width * (uint64_t)inspected.height;
+  uint64_t px_cap = max_pixels_cap;
+  if (remaining_request_pixels) {
+    if (hdr_px > *remaining_request_pixels) {
+      if (over_budget) *over_budget = true;
+      if (err) {
+        *err = "total decoded image pixels in request exceed vision budget (" +
+               std::to_string(limits_.max_request_pixels) + " max pixels)";
+      }
+      return false;
+    }
+    px_cap = *remaining_request_pixels;
+  }
+
+  int n_vit_h = 0, n_vit_w = 0, n_llm_h = 0, n_llm_w = 0, orig_w = 0, orig_h = 0;
+  if (!decode_inspected_to_patches(inspected, out.patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w, err, over_budget,
+                                   &orig_w, &orig_h, px_cap)) {
+    return false;
+  }
+  const uint64_t decoded_px = (uint64_t)orig_w * (uint64_t)orig_h;
+  const uint64_t budget_px = std::max(hdr_px, decoded_px);
+  if (remaining_request_pixels) {
+    if (budget_px > *remaining_request_pixels) {
+      if (over_budget) *over_budget = true;
+      if (err) {
+        *err = "total decoded image pixels in request exceed vision budget (" +
+               std::to_string(limits_.max_request_pixels) + " max pixels)";
+      }
+      return false;
+    }
+    *remaining_request_pixels -= budget_px;
+  }
+
+  out.bytes_key = bytes_key;
+  if (payload_key && payload_key->valid()) out.payload_key = *payload_key;
+  out.orig_w = orig_w;
+  out.orig_h = orig_h;
+  out.source_pixels = budget_px;
+  out.n_vit_h = n_vit_h;
+  out.n_vit_w = n_vit_w;
+  out.n_llm_h = n_llm_h;
+  out.n_llm_w = n_llm_w;
+  return true;
+}
+
+bool VisionEncoder::prepare_image_bytes(const uint8_t* bytes, size_t len, PreparedImagePatches& out,
+                                        std::string* err, bool* over_budget, uint64_t max_pixels_cap,
+                                        const VisionHashKey* payload_key) const {
+  return prepare_image_bytes_impl(bytes, len, out, err, over_budget, max_pixels_cap, nullptr, payload_key);
+}
+
+std::shared_ptr<const EncodedImageSpan> VisionEncoder::finish_prepared_image(const PreparedImagePatches& prep) const {
+  if (prep.cached) return prep.cached;
+  if (auto hit = cache_.find_by_bytes(prep.bytes_key)) {
+    if (prep.payload_key.valid()) cache_.add_payload_alias(prep.payload_key, prep.bytes_key);
+    return hit.span;
+  }
+  Timer t;
+  auto sp = std::make_shared<EncodedImageSpan>();
+  sp->hash_lo = prep.bytes_key.lo;
+  sp->hash_hi = prep.bytes_key.hi;
+  sp->orig_w = prep.orig_w;
+  sp->orig_h = prep.orig_h;
+  sp->source_pixels = prep.source_pixels;
+  encode_patches(prep.patches.data(), prep.n_vit_h, prep.n_vit_w, prep.n_llm_h, prep.n_llm_w, *sp);
+  fprintf(stderr, "serve: vision encoded %dx%d patches -> %d image tokens (%dx%d grid) in %.1f ms\n",
+          prep.n_vit_w, prep.n_vit_h, sp->n_tokens, prep.n_llm_w, prep.n_llm_h, t.ms());
+  cache_.insert(prep.bytes_key, sp, prep.payload_key.valid() ? &prep.payload_key : nullptr);
+  return sp;
+}
+
 std::shared_ptr<const EncodedImageSpan> VisionEncoder::encode_image_bytes(const uint8_t* bytes, size_t len,
                                                                           std::string* err,
                                                                           bool* over_budget,
                                                                           uint64_t max_pixels_cap) const {
-  int hdr_w = 0, hdr_h = 0;
-  if (!inspect_image_header(bytes, len, hdr_w, hdr_h, err, over_budget)) return nullptr;
-  const uint64_t eff_max_pixels =
-      max_pixels_cap > 0 ? std::min(limits_.max_image_pixels, max_pixels_cap) : limits_.max_image_pixels;
-  if ((uint64_t)hdr_w > eff_max_pixels / (uint64_t)hdr_h) {
-    if (over_budget) *over_budget = true;
-    if (err) {
-      *err = "image dimensions (" + std::to_string(hdr_w) + "x" + std::to_string(hdr_h) +
-             ") exceed remaining request pixel budget";
-    }
-    return nullptr;
-  }
-
-  uint64_t lo = 0, hi = 0;
-  hash128_bytes(bytes, len, lo, hi);
-  {
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    for (size_t i = 0; i < cache_.size(); i++) {
-      if (cache_[i].lo == lo && cache_[i].hi == hi && cache_[i].byte_len == len) {
-        if (cache_[i].span->source_pixels > eff_max_pixels) {
-          if (over_budget) *over_budget = true;
-          if (err) *err = "cached image pixels exceed remaining request pixel budget";
-          return nullptr;
-        }
-        auto hit = cache_[i];
-        cache_.erase(cache_.begin() + (ptrdiff_t)i);
-        cache_.push_back(hit);
-        return hit.span;
-      }
-    }
-  }
-  Timer t;
-  std::vector<float> patches;
-  int n_vit_h = 0, n_vit_w = 0, n_llm_h = 0, n_llm_w = 0, orig_w = 0, orig_h = 0;
-  if (!decode_to_patches(bytes, len, patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w, err, over_budget, &orig_w, &orig_h,
-                         max_pixels_cap))
-    return nullptr;
-  auto sp = std::make_shared<EncodedImageSpan>();
-  sp->hash_lo = lo;
-  sp->hash_hi = hi;
-  sp->orig_w = orig_w;
-  sp->orig_h = orig_h;
-  sp->source_pixels = (uint64_t)orig_w * (uint64_t)orig_h;
-  encode_patches(patches.data(), n_vit_h, n_vit_w, n_llm_h, n_llm_w, *sp);
-  fprintf(stderr, "serve: vision encoded %dx%d patches -> %d image tokens (%dx%d grid) in %.1f ms\n",
-          n_vit_w, n_vit_h, sp->n_tokens, n_llm_w, n_llm_h, t.ms());
-  {
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    if (cache_.size() >= 128) cache_.erase(cache_.begin());
-    cache_.push_back(CacheEntry{lo, hi, len, sp});
-  }
-  return sp;
+  PreparedImagePatches prep;
+  if (!prepare_image_bytes(bytes, len, prep, err, over_budget, max_pixels_cap)) return nullptr;
+  return finish_prepared_image(prep);
 }
 
-std::shared_ptr<const EncodedImageSpan> VisionEncoder::encode_json_block(const json::Value& block,
-                                                                         bool allow_local_file,
-                                                                         std::string* err,
-                                                                         bool* over_budget,
-                                                                         uint64_t* remaining_request_pixels) const {
+bool VisionEncoder::prepare_json_block(const json::Value& block, bool allow_local_file, PreparedImagePatches& out,
+                                       std::string* err, bool* over_budget,
+                                       uint64_t* remaining_request_pixels) const {
+  out = PreparedImagePatches{};
   if (over_budget) *over_budget = false;
   const size_t max_b64_chars = (limits_.max_image_bytes / 3 + 2) * 4 + 4096;
-  auto extract_url_or_b64 = [&](const std::string& url, bool is_raw_b64, std::vector<uint8_t>& out) -> bool {
-    if (is_raw_b64) {
-      if (url.size() > max_b64_chars) {
-        if (over_budget) *over_budget = true;
-        if (err) *err = "base64 image payload exceeds compressed size limit";
-        return false;
-      }
-      bool b64_over = false;
-      if (!base64_decode(url, out, limits_.max_image_bytes, &b64_over)) {
-        if (b64_over) {
-          if (over_budget) *over_budget = true;
-          if (err) *err = "base64 image payload exceeds compressed size limit";
-        } else if (err) {
-          *err = "invalid base64 image data";
+
+  auto prepare_url_or_b64 = [&](const std::string& url, bool is_raw_b64) -> bool {
+    if (is_raw_b64 || url.rfind("data:", 0) == 0) {
+      std::string_view payload(url);
+      if (!is_raw_b64) {
+        const size_t comma = payload.find(',');
+        if (comma == std::string_view::npos || payload.substr(0, comma).find(";base64") == std::string_view::npos) {
+          if (err) *err = "unsupported data: image URL (expected ;base64,)";
+          return false;
         }
-        return false;
+        payload = payload.substr(comma + 1);
       }
-      return true;
-    }
-    if (url.rfind("data:", 0) == 0) {
-      const std::string_view url_sv(url);
-      const size_t comma = url_sv.find(',');
-      if (comma == std::string_view::npos || url_sv.substr(0, comma).find(";base64") == std::string_view::npos) {
-        if (err) *err = "unsupported data: image URL (expected ;base64,)";
-        return false;
-      }
-      const std::string_view payload = url_sv.substr(comma + 1);
       if (payload.size() > max_b64_chars) {
         if (over_budget) *over_budget = true;
-        if (err) *err = "data: image URL exceeds compressed size limit";
-        return false;
-      }
-      bool b64_over = false;
-      if (!base64_decode(payload, out, limits_.max_image_bytes, &b64_over)) {
-        if (b64_over) {
-          if (over_budget) *over_budget = true;
-          if (err) *err = "data: image URL exceeds compressed size limit";
-        } else if (err) {
-          *err = "invalid base64 payload in data: image URL";
+        if (err) {
+          *err = is_raw_b64 ? "base64 image payload exceeds compressed size limit"
+                            : "data: image URL exceeds compressed size limit";
         }
         return false;
       }
-      return true;
+
+      VisionHashKey payload_key;
+      if (!payload.empty()) {
+        payload_key = make_vision_hash_key(payload);
+        if (auto hit = cache_.find_by_payload(payload_key)) {
+          if (!validate_cached_span_limits(*hit.span, hit.byte_len, 0, remaining_request_pixels, err, over_budget)) {
+            return false;
+          }
+          if (remaining_request_pixels) {
+            const uint64_t used = hit.span->source_pixels;
+            *remaining_request_pixels = used >= *remaining_request_pixels ? 0 : (*remaining_request_pixels - used);
+          }
+          out.bytes_key = VisionHashKey{hit.span->hash_lo, hit.span->hash_hi, hit.byte_len};
+          out.payload_key = payload_key;
+          out.orig_w = hit.span->orig_w;
+          out.orig_h = hit.span->orig_h;
+          out.source_pixels = hit.span->source_pixels;
+          out.cached = std::move(hit.span);
+          return true;
+        }
+      }
+
+      std::vector<uint8_t> raw;
+      bool b64_over = false;
+      if (!base64_decode(payload, raw, limits_.max_image_bytes, &b64_over)) {
+        if (b64_over) {
+          if (over_budget) *over_budget = true;
+          if (err) {
+            *err = is_raw_b64 ? "base64 image payload exceeds compressed size limit"
+                              : "data: image URL exceeds compressed size limit";
+          }
+        } else if (err) {
+          *err = is_raw_b64 ? "invalid base64 image data" : "invalid base64 payload in data: image URL";
+        }
+        return false;
+      }
+      return prepare_image_bytes_impl(raw.data(), raw.size(), out, err, over_budget, 0, remaining_request_pixels,
+                                      payload_key.valid() ? &payload_key : nullptr);
     }
+
     if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
       if (err) *err = "remote http(s) image URLs are disabled in local mode; send base64 data: URLs";
       return false;
@@ -1356,60 +1655,50 @@ std::shared_ptr<const EncodedImageSpan> VisionEncoder::encode_json_block(const j
       return false;
     }
     in.seekg(0);
-    out.resize((size_t)sz);
-    if (!in.read((char*)out.data(), sz)) {
+    std::vector<uint8_t> raw((size_t)sz);
+    if (!in.read((char*)raw.data(), sz)) {
       if (err) *err = "failed reading image file: " + path;
       return false;
     }
-    return true;
+    return prepare_image_bytes_impl(raw.data(), raw.size(), out, err, over_budget, 0, remaining_request_pixels,
+                                    nullptr);
   };
 
-  std::vector<uint8_t> raw;
   if (block["data"].is_string() && !block["data"].str().empty()) {
-    if (!extract_url_or_b64(block["data"].str(), true, raw)) return nullptr;
-  } else if (block["source"].is_object()) {
+    return prepare_url_or_b64(block["data"].str(), true);
+  }
+  if (block["source"].is_object()) {
     const auto& src = block["source"];
     if (src["data"].is_string() && !src["data"].str().empty()) {
-      if (!extract_url_or_b64(src["data"].str(), true, raw)) return nullptr;
-    } else if (src["url"].is_string() && !src["url"].str().empty()) {
-      if (!extract_url_or_b64(src["url"].str(), false, raw)) return nullptr;
-    } else {
-      if (err) *err = "image.source missing data or url";
-      return nullptr;
+      return prepare_url_or_b64(src["data"].str(), true);
     }
-  } else if (block["image_url"].is_object() && block["image_url"]["url"].is_string()) {
-    if (!extract_url_or_b64(block["image_url"]["url"].str(), false, raw)) return nullptr;
-  } else if (block["image_url"].is_string()) {
-    if (!extract_url_or_b64(block["image_url"].str(), false, raw)) return nullptr;
-  } else if (block["url"].is_string() && !block["url"].str().empty()) {
-    if (!extract_url_or_b64(block["url"].str(), false, raw)) return nullptr;
-  } else {
-    if (err) *err = "unrecognized image block format";
-    return nullptr;
+    if (src["url"].is_string() && !src["url"].str().empty()) {
+      return prepare_url_or_b64(src["url"].str(), false);
+    }
+    if (err) *err = "image.source missing data or url";
+    return false;
   }
+  if (block["image_url"].is_object() && block["image_url"]["url"].is_string()) {
+    return prepare_url_or_b64(block["image_url"]["url"].str(), false);
+  }
+  if (block["image_url"].is_string()) {
+    return prepare_url_or_b64(block["image_url"].str(), false);
+  }
+  if (block["url"].is_string() && !block["url"].str().empty()) {
+    return prepare_url_or_b64(block["url"].str(), false);
+  }
+  if (err) *err = "unrecognized image block format";
+  return false;
+}
 
-  int hdr_w = 0, hdr_h = 0;
-  if (!inspect_image_header(raw.data(), raw.size(), hdr_w, hdr_h, err, over_budget)) return nullptr;
-  const uint64_t hdr_px = (uint64_t)hdr_w * (uint64_t)hdr_h;
-  uint64_t px_cap = 0;
-  if (remaining_request_pixels) {
-    if (hdr_px > *remaining_request_pixels) {
-      if (over_budget) *over_budget = true;
-      if (err) {
-        *err = "total decoded image pixels in request exceed vision budget (" +
-               std::to_string(limits_.max_request_pixels) + " max pixels)";
-      }
-      return nullptr;
-    }
-    px_cap = *remaining_request_pixels;
-  }
-  auto sp = encode_image_bytes(raw.data(), raw.size(), err, over_budget, px_cap);
-  if (!sp) return nullptr;
-  if (remaining_request_pixels) {
-    const uint64_t used = std::max(hdr_px, sp->source_pixels);
-    *remaining_request_pixels = used >= *remaining_request_pixels ? 0 : (*remaining_request_pixels - used);
-  }
-  return sp;
+std::shared_ptr<const EncodedImageSpan> VisionEncoder::encode_json_block(const json::Value& block,
+                                                                         bool allow_local_file,
+                                                                         std::string* err,
+                                                                         bool* over_budget,
+                                                                         uint64_t* remaining_request_pixels) const {
+  PreparedImagePatches prep;
+  if (!prepare_json_block(block, allow_local_file, prep, err, over_budget, remaining_request_pixels)) return nullptr;
+  return finish_prepared_image(prep);
 }
 
 }  // namespace ms::ds41

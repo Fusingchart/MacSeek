@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #include "core/env.hpp"
@@ -218,6 +220,7 @@ void test_novel_prose_k1_fallback_parity() {
 
 void test_per_length_ema_preserved() {
   ScopedEnv env("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_w("MACSEEK_SPEC_WARMUP_STEPS", nullptr);
   SpecDrafter d;
   warmup_k1(d, 21.9, 20);
   const float before_k4_hit = d.cost_ms(4);
@@ -232,16 +235,284 @@ void test_per_length_ema_preserved() {
   CHECK(measured_k4_hit != before_k4_hit);
   CHECK(measured_k4_miss != before_k4_miss);
 
-  // Subsequent K=1 steps at a different latency must NOT overwrite measured K=4,
+  // Sub-25% K=1 drift (21.9 -> 19.0 ms, ~13%) must preserve measured K=4 bit-for-bit,
   // while unmeasured K=2,3,5..8 continue to rescale from live K=1.
-  warmup_k1(d, 15.0, 20);
+  warmup_k1(d, 19.0, 20);
   CHECK(d.cost_ms(4) == measured_k4_hit);
   CHECK(d.cost_miss_ms(4) == measured_k4_miss);
-  const float c1 = d.cost_ms(1);
+  float c1 = d.cost_ms(1);
   for (int k : {2, 3, 5, 6, 7, 8}) {
     CHECK(std::fabs(d.cost_ms(k) - c1 * (kLegacyHits[k] / 39.0f)) < 1e-4f);
     CHECK(std::fabs(d.cost_miss_ms(k) - c1 * (kLegacyMiss[k] / 39.0f)) < 1e-4f);
   }
+
+  // A >25% K=1 baseline shift (21.9 -> 15.0 ms, ~31%) must proportionally rescale locked K=4
+  // rather than leaving it frozen at the old baseline or resetting it to kLegacyHits[4].
+  warmup_k1(d, 15.0, 20);
+  CHECK(d.cost_ms(4) < measured_k4_hit);
+  CHECK(d.cost_miss_ms(4) < measured_k4_miss);
+  const float orig_ratio = measured_k4_hit / measured_k4_miss;
+  const float rescaled_ratio = d.cost_ms(4) / d.cost_miss_ms(4);
+  CHECK(std::fabs(rescaled_ratio - orig_ratio) < 1e-4f);
+  c1 = d.cost_ms(1);
+  for (int k : {2, 3, 5, 6, 7, 8}) {
+    CHECK(std::fabs(d.cost_ms(k) - c1 * (kLegacyHits[k] / 39.0f)) < 1e-4f);
+    CHECK(std::fabs(d.cost_miss_ms(k) - c1 * (kLegacyMiss[k] / 39.0f)) < 1e-4f);
+  }
+}
+
+std::string repo_root() {
+  std::string f = __FILE__;
+  auto pos = f.rfind("/tests/");
+  return pos != std::string::npos ? f.substr(0, pos) : ".";
+}
+
+std::vector<int32_t> load_ids(const std::string& rel_path) {
+  std::string path = repo_root() + "/" + rel_path;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return {};
+  std::streamsize sz = in.tellg();
+  in.seekg(0, std::ios::beg);
+  std::vector<int32_t> ids((size_t)(sz / (std::streamsize)sizeof(int32_t)));
+  if (sz > 0) in.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+  return ids;
+}
+
+struct ReplayMetrics {
+  int total_steps = 0;
+  int total_tokens = 0;
+  int second_half_spec_steps = 0;
+  int total_spec_steps = 0;
+  double tok_per_step() const { return total_steps > 0 ? (double)total_tokens / (double)total_steps : 0.0; }
+};
+
+// Replay token stream with configurable per-step K=1 latency schedule (ms).
+template <typename LatencyFn>
+ReplayMetrics replay_with_latency(const std::vector<int32_t>& ids, int prompt_len, LatencyFn k1_ms_at_step,
+                                  SpecDrafter::Options opt = {}) {
+  SpecDrafter d(opt, nullptr);
+  ReplayMetrics m;
+  const int N = (int)ids.size();
+  if (N < prompt_len + 2) return m;
+  if (prompt_len > 0) {
+    d.observe(ids.data(), prompt_len, false);
+    d.mark_prompt_end();
+  }
+  const int gen_start = prompt_len;
+  const int half_pos = gen_start + (N - gen_start) / 2;
+  int pos = gen_start;
+  while (pos + 1 < N) {
+    int32_t cur = ids[pos];
+    d.observe_one(cur, true, -1.0f);
+    int32_t in_buf[8] = {};
+    float pred_p[8] = {};
+    int tier = 0;
+    int k = d.propose(cur, in_buf, tier, pred_p);
+    int rem = N - pos;
+    if (k > rem) k = rem;
+
+    int keep = 1;
+    if (k > 1) {
+      m.total_spec_steps++;
+      if (pos >= half_pos) m.second_half_spec_steps++;
+      for (int j = 1; j < k; j++) {
+        if (pos + j < N && in_buf[j] == ids[pos + j]) keep++;
+        else break;
+      }
+    }
+    const double base_k1 = k1_ms_at_step(m.total_steps);
+    const double ratio = (k == 1) ? 1.0 : ((keep == k) ? (kLegacyHits[k] / 39.0) : (kLegacyMiss[k] / 39.0));
+    d.record_step(k, keep, base_k1 * ratio, tier, pred_p);
+    for (int j = 1; j < keep && pos + j < N; j++) {
+      d.observe_one(ids[pos + j], true, -1.0f);
+    }
+    pos += keep;
+    m.total_tokens += keep;
+    m.total_steps++;
+  }
+  return m;
+}
+
+void test_cold_to_warm_recovery() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", nullptr);
+
+  // 1) Synthetic cold 90 ms -> warm 39 ms with zero initial K=1 warmup, plus post-warmup lock at 90 ms.
+  {
+    SpecDrafter d;
+    CHECK(d.warmup_steps() == 4);
+    int32_t cur = seed_repeating_suffix(d);
+    int32_t out[8] = {};
+    int tier = 0;
+    // Step 0 speculates with zero K=1 warmup at cold 90 ms scale -> must not lock.
+    int k0 = d.propose(cur, out, tier);
+    CHECK(k0 >= 2);
+    d.record_step(k0, k0, 90.0 * (kLegacyHits[k0] / 39.0), tier);
+
+    // Run 6 cold K=1 steps at 90 ms (exceeds warmup_steps=4), then lock k0 at cold 90 ms latency.
+    warmup_k1(d, 90.0, 6);
+    int k_cold = d.propose(cur, out, tier);
+    CHECK(k_cold >= 2);
+    d.record_step(k_cold, k_cold, 90.0 * (kLegacyHits[k_cold] / 39.0), tier);
+    const float cold_cost = d.cost_ms(k_cold);
+    CHECK(cold_cost > kLegacyHits[k_cold] * 1.3f);
+
+    // Transition to warm 39 ms: >25% baseline drop must rescale locked cost and recover proposals.
+    warmup_k1(d, 39.0, 25);
+    CHECK(d.cost_ms(k_cold) < cold_cost * 0.80f);
+    int k_warm = d.propose(cur, out, tier);
+    CHECK(k_warm >= 2 && tier == 1);
+  }
+
+  // 2) Prompt replays on long_needle_d50 and code_python: cold 90 ms (first 16 steps) -> warm 39 ms.
+  auto cold_to_warm = [](int step) -> double { return step < 16 ? 90.0 : 39.0; };
+  {
+    auto ids = load_ids("tools/prompts/long_needle_d50.ids");
+    CHECK(!ids.empty());
+    int plen = ids.size() > 4096 ? (int)ids.size() - 4096 : 64;
+    SpecDrafter::Options opt_new;
+    SpecDrafter::Options opt_leg;
+    opt_leg.warmup_steps = 0;
+    ReplayMetrics m_new = replay_with_latency(ids, plen, cold_to_warm, opt_new);
+    ReplayMetrics m_leg = replay_with_latency(ids, plen, cold_to_warm, opt_leg);
+    CHECK(m_new.second_half_spec_steps > 0);
+    CHECK(m_new.tok_per_step() >= m_leg.tok_per_step());
+  }
+  {
+    auto ids = load_ids("tools/prompts/code_python.ids");
+    CHECK(!ids.empty());
+    SpecDrafter::Options opt_new;
+    SpecDrafter::Options opt_leg;
+    opt_leg.warmup_steps = 0;
+    ReplayMetrics m_new = replay_with_latency(ids, 64, cold_to_warm, opt_new);
+    ReplayMetrics m_leg = replay_with_latency(ids, 64, cold_to_warm, opt_leg);
+    CHECK(m_new.second_half_spec_steps > 0);
+    CHECK(m_new.tok_per_step() >= m_leg.tok_per_step());
+  }
+}
+
+void test_zero_warmup_ultra_15ms_recovery() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", nullptr);
+
+  // Step 0 speculates with zero K=1 warmup on a 15 ms Ultra chip.
+  SpecDrafter::Options opt;
+  opt.max_k = 4;
+  SpecDrafter d(opt);
+  int32_t cur = seed_repeating_suffix(d);
+  int32_t out[8] = {};
+  int tier = 0;
+  int k0 = d.propose(cur, out, tier);
+  CHECK(k0 == 4);
+  // Record K=2,3,4 before any K=1 warmup at 15 ms Ultra latency.
+  for (int k = 2; k <= 4; k++) {
+    d.record_step(k, k, 15.0 * (kLegacyHits[k] / 39.0), 1);
+  }
+  // Because k_seen_[1] == 0 < 4, none of K=2..4 are locked; K=1 warmup at 15 ms rescales all of them.
+  warmup_k1(d, 15.0, 20);
+  const float c1 = d.cost_ms(1);
+  CHECK(c1 < 17.0f);
+  for (int k = 2; k <= 4; k++) {
+    CHECK(std::fabs(d.cost_ms(k) - c1 * (kLegacyHits[k] / 39.0f)) < 1e-4f);
+    CHECK(std::fabs(d.cost_miss_ms(k) - c1 * (kLegacyMiss[k] / 39.0f)) < 1e-4f);
+  }
+  int k_after = d.propose(cur, out, tier);
+  CHECK(k_after == 4 && tier == 1);
+
+  // Zero-warmup 15 ms Ultra prompt replay on code_python must recover proposals vs legacy rollback.
+  auto ultra_15ms = [](int) -> double { return 15.0; };
+  auto ids = load_ids("tools/prompts/code_python.ids");
+  CHECK(!ids.empty());
+  SpecDrafter::Options opt_new;
+  SpecDrafter::Options opt_leg;
+  opt_leg.warmup_steps = 0;
+  ReplayMetrics m_new = replay_with_latency(ids, 64, ultra_15ms, opt_new);
+  ReplayMetrics m_leg = replay_with_latency(ids, 64, ultra_15ms, opt_leg);
+  CHECK(m_new.second_half_spec_steps > 0);
+  CHECK(m_new.tok_per_step() >= m_leg.tok_per_step());
+}
+
+void test_warmup_steps_env_rollback() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+
+  // Default env -> warmup_steps == 4; explicit 0 -> 0; negative -> clamped to 0.
+  {
+    ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", nullptr);
+    SpecDrafter d;
+    CHECK(d.warmup_steps() == 4);
+  }
+  {
+    ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", "-5");
+    SpecDrafter d;
+    CHECK(d.warmup_steps() == 0);
+  }
+  {
+    ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", "0");
+    SpecDrafter::Options opt;
+    opt.max_k = 4;
+    SpecDrafter d(opt);
+    CHECK(d.warmup_steps() == 0);
+
+    // Legacy rollback: step-0 K=2,3,4 immediately lock k_seen_[k] > 0, so 15 ms K=1 leaves them stuck near 39 ms priors.
+    for (int k = 2; k <= 4; k++) {
+      d.record_step(k, k, 15.0 * (kLegacyHits[k] / 39.0), 1);
+    }
+    warmup_k1(d, 15.0, 40);
+    CHECK(d.cost_ms(1) < 16.0f);
+    CHECK(d.cost_ms(4) > 60.0f);
+    int32_t cur = seed_repeating_suffix(d);
+    int32_t out[8] = {};
+    int tier = -1;
+    int k_legacy = d.propose(cur, out, tier);
+    CHECK(k_legacy == 1);
+
+    // Legacy rollback also disables >25% shift rescaling on locked K=4 (21.9 -> 15.0 ms leaves K=4 untouched).
+    d.reset();
+    warmup_k1(d, 21.9, 20);
+    d.record_step(4, 4, 36.0, 1);
+    d.record_step(4, 2, 42.0, 1);
+    const float locked_hit = d.cost_ms(4);
+    const float locked_miss = d.cost_miss_ms(4);
+    warmup_k1(d, 15.0, 20);
+    CHECK(d.cost_ms(4) == locked_hit);
+    CHECK(d.cost_miss_ms(4) == locked_miss);
+  }
+}
+
+void test_en_prose_novel_parity() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ws("MACSEEK_SPEC_WARMUP_STEPS", nullptr);
+
+  // 1) Strictly novel prose stream across cold-to-warm and 15 ms Ultra must stay at exact 1.000 tok/step.
+  std::vector<int32_t> novel(128);
+  for (int i = 0; i < 128; i++) novel[i] = 30000 + i;
+  auto cold_to_warm = [](int step) -> double { return step < 16 ? 90.0 : 39.0; };
+  auto ultra_15ms = [](int) -> double { return 15.0; };
+  ReplayMetrics m_novel_c2w = replay_with_latency(novel, 16, cold_to_warm);
+  CHECK(m_novel_c2w.total_spec_steps == 0);
+  CHECK(std::fabs(m_novel_c2w.tok_per_step() - 1.0) < 1e-9);
+  ReplayMetrics m_novel_ultra = replay_with_latency(novel, 16, ultra_15ms);
+  CHECK(m_novel_ultra.total_spec_steps == 0);
+  CHECK(std::fabs(m_novel_ultra.tok_per_step() - 1.0) < 1e-9);
+
+  // 2) Replay tools/prompts/en_prose.ids under warm 39 ms, cold-to-warm 90->39 ms, and 15 ms Ultra:
+  // warm 39 ms and 15 ms Ultra must match exact 1.000 tok/step parity with legacy rollback,
+  // and cold-to-warm must never drop below 1.000 tok/step.
+  auto ids = load_ids("tools/prompts/en_prose.ids");
+  CHECK(!ids.empty());
+  auto warm_39ms = [](int) -> double { return 39.0; };
+  SpecDrafter::Options opt_leg;
+  opt_leg.warmup_steps = 0;
+  ReplayMetrics m_warm = replay_with_latency(ids, 32, warm_39ms);
+  ReplayMetrics m_warm_leg = replay_with_latency(ids, 32, warm_39ms, opt_leg);
+  ReplayMetrics m_ultra = replay_with_latency(ids, 32, ultra_15ms);
+  ReplayMetrics m_ultra_leg = replay_with_latency(ids, 32, ultra_15ms, opt_leg);
+  ReplayMetrics m_c2w = replay_with_latency(ids, 32, cold_to_warm);
+  CHECK(std::fabs(m_warm.tok_per_step() - 1.0) < 1e-6);
+  CHECK(m_warm.total_steps == m_warm_leg.total_steps);
+  CHECK(std::fabs(m_ultra.tok_per_step() - 1.0) < 1e-6);
+  CHECK(m_ultra.total_steps == m_ultra_leg.total_steps);
+  CHECK(m_c2w.tok_per_step() >= 1.0);
 }
 
 void test_moe_layout_fallback_selection() {
@@ -319,6 +590,10 @@ int main() {
   test_low_bandwidth_no_overproposal();
   test_novel_prose_k1_fallback_parity();
   test_per_length_ema_preserved();
+  test_cold_to_warm_recovery();
+  test_zero_warmup_ultra_15ms_recovery();
+  test_warmup_steps_env_rollback();
+  test_en_prose_novel_parity();
   test_moe_layout_fallback_selection();
   printf("test_spec_drafter_portability: all checks passed\n");
   return 0;
