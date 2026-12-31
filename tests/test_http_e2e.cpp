@@ -840,6 +840,69 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("alpha beta STOP1 gamma STOP2 delta"));
   }
 
+  // 6. n parameter validation: omitted, null, and 1 succeed; other values return HTTP 400 invalid_request_error
+  {
+    auto make_comp_req = [](const std::string& prompt) {
+      json::Value rq = json::Value::object();
+      rq.set("prompt", json::Value(prompt));
+      return rq;
+    };
+
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      auto base_req = [&]() {
+        return std::string(path) == "/v1/chat/completions" ? make_chat_req("hi") : make_comp_req("hi");
+      };
+
+      // Omitted n -> 200
+      {
+        Resp r = http_req(port, "POST", path, base_req().dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+      // n: null -> 200
+      {
+        json::Value rq = base_req();
+        rq.set("n", json::Value());
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+      // n: 1 -> 200
+      {
+        json::Value rq = base_req();
+        rq.set("n", json::Value(1));
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+
+      // Invalid n values -> 400 invalid_request_error
+      std::vector<json::Value> bad_ns;
+      bad_ns.push_back(json::Value(0));
+      bad_ns.push_back(json::Value(-1));
+      bad_ns.push_back(json::Value(2));
+      bad_ns.push_back(json::Value(1.5));
+      bad_ns.push_back(json::Value("two"));
+      bad_ns.push_back(json::Value(true));
+      bad_ns.push_back(json::Value::array());
+      bad_ns.push_back(json::Value::object());
+      for (const json::Value& bn : bad_ns) {
+        json::Value rq = base_req();
+        rq.set("n", bn);
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 400);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+        if (bn.is_int() && bn.as_int() == 2) {
+          CHECK(j["error"]["message"].str().find("n=1") != std::string::npos);
+        }
+      }
+    }
+  }
+
   srv.stop();
 }
 
