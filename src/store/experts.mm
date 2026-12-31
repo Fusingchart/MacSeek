@@ -111,7 +111,7 @@ struct ExpertCache::Impl {
   std::thread feeder;
 };
 
-ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(new Impl) {
+ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(std::make_unique<Impl>()) {
   if (o_.align == 0) o_.align = 1;
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
@@ -208,11 +208,11 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   p_->io_ev.signaledValue = 0;
   // ---- policy ----
   if (o_.custom_policy) p_->policy = o_.custom_policy;
-  else p_->policy = std::shared_ptr<EvictionPolicy>(make_policy(o_.policy, o_.lfu_decay, o_.lfu_period, o_.lfu_sample).release());
+  else p_->policy = make_policy(o_.policy, o_.lfu_decay, o_.lfu_period, o_.lfu_sample);
   std::vector<int> sc(slots_.size());
   for (size_t s = 0; s < slots_.size(); s++) sc[s] = slots_[s].cls;
-  slot_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
-  slot_gu_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
+  slot_ready_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
+  slot_gu_ready_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
   for (size_t s = 0; s < slots_.size(); s++) {
     slot_ready_[s].store(0, std::memory_order_relaxed);
     slot_gu_ready_[s].store(0, std::memory_order_relaxed);
@@ -814,7 +814,7 @@ void ExpertLease::encode_wait(void* cmdbuf) const {
 // ---------------- bulk stream ----------------
 std::unique_ptr<ExpertStream> ExpertCache::stream(int layer, const int* ids, int n) {
   if (!p_->K) { fprintf(stderr, "experts: stream() needs ring_slots > 0\n"); abort(); }
-  auto st = std::unique_ptr<ExpertStream>(new ExpertStream);
+  auto st = std::make_unique<ExpertStream>();
   st->cache_ = this; st->layer_ = layer;
   std::vector<int> cached, miss;
   {

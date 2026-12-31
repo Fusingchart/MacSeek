@@ -207,11 +207,12 @@ class Server {
   void worker_loop();
   void serve_conn(int fd);
   void close_client_fd(int fd);
-  bool handle(int fd, const HttpRequest& rq, bool keep_alive);
+  bool handle(int fd, const HttpRequest& rq, bool& keep_alive);
   bool handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
+  bool handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
+  bool handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
   size_t prompt_byte_limit() const;
+  std::string next_request_suffix();
 
   const tok::Tokenizer& tok_;
   Backend& be_;
@@ -230,12 +231,26 @@ class Server {
   std::condition_variable pool_cv_;
   std::atomic<bool> stopping_{false};
   std::atomic<int> active_{0};
+  std::string id_nonce_;
   std::atomic<uint64_t> req_counter_{0};
   std::mutex gen_mu_;
   std::mutex stop_mu_;
 };
 
 // Low-level helpers (exposed for tests and CLI).
+inline constexpr size_t kMaxRetainedBuf = 64u << 10;
+
+bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
+                  int* http_status = nullptr,
+                  size_t max_header_bytes = 64u << 10,
+                  size_t max_header_count = 128,
+                  size_t max_request_line_bytes = 8u << 10,
+                  ReadTimeouts timeouts = {},
+                  ReadError* err_kind = nullptr);
+bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length, size_t max_body,
+               std::string* err, int* http_status = nullptr,
+               ReadTimeouts timeouts = {},
+               ReadError* err_kind = nullptr);
 bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
                   int* http_status = nullptr,
                   size_t max_header_bytes = 64u << 10,
