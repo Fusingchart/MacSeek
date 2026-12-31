@@ -103,7 +103,7 @@ model can run on a 64 GB machine because mmap doesn't load the file into RAM up 
 
 Noise floor: identical config -> bit-exact. (A different kernel/batch layout gives a nonzero floor — see §6.)
 
-## 5. Speed baseline (stock llama.cpp, working config, M5 Pro 64 GB)
+## 5. Speed baseline (stock llama.cpp, working config, 64GB+ Mac)
 
 Depth-0 runs: swap stayed at ~346-351 MB (pre-existing, no growth), memory pressure normal (200K: see 5.2). The page cache never holds
 the 107 GiB of experts, so every run is effectively "SSD-streaming warm": attention/dense weights cached, experts

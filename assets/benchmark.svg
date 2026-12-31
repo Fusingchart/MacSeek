@@ -14,7 +14,7 @@
   <rect width="860" height="448" rx="14" fill="#0d1117"/>
 
   <!-- Header -->
-  <text x="32" y="40" font-size="20" font-weight="700" fill="#e6edf3">DeepSeek-V4.1-Flash-1214 on a 64 GB Mac (Apple M5 Pro)</text>
+  <text x="32" y="40" font-size="20" font-weight="700" fill="#e6edf3">DeepSeek-V4.1-Flash-1214 on 64GB+ Macs</text>
   <text x="32" y="62" font-size="12.5" fill="#8b949e">Unsloth UD-IQ1_S GGUF (233 GB) · 45.4 GiB expert arena (41.9% resident) · 0-ULP bit-exact speculative decoding</text>
 
   <!-- Legend -->

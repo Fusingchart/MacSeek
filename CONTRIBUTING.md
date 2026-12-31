@@ -1,10 +1,10 @@
 # Contributing to MacSeek
 
-MacSeek is a from-scratch C++20 / Objective-C++ / Metal 4 inference engine for DeepSeek-V4.1-Flash on a 64 GB Apple Silicon Mac. Contributions are welcome — bug fixes, kernel work, benchmarks from other Macs, tests, and docs.
+MacSeek is a from-scratch C++20 / Objective-C++ / Metal 4 inference engine for DeepSeek-V4.1-Flash on 64GB+ Macs. Contributions are welcome — bug fixes, kernel work, benchmarks from other Macs, tests, and docs.
 
 ## Before you start
 
-Build and test on Apple Silicon (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcode CLT):
+Build and test on 64GB+ Macs (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcode CLT):
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -27,7 +27,7 @@ cmake --build build-cpu --parallel
 ctest --test-dir build-cpu -L cpu --output-on-failure
 ```
 
-- **Test labels & CI:** CTest splits tests into `cpu` (29 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 31 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and Apple Silicon benchmarks are untested on Linux runners and require local Apple Silicon verification.
+- **Test labels & CI:** CTest splits tests into `cpu` (34 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 36 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and macOS benchmarks require local verification on a 64GB+ Mac.
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
 - Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [README.md](README.md#correctness).

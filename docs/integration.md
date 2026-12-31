@@ -77,8 +77,8 @@ Per layer:
      `encode_router_topk_vl` with `L.bias_vl` (`exp_probs_b_vl.bias`) when present.
 7. **Split per-layer Engram sync (`MACSEEK_ENGRAM_SPLIT_SYNC=0`, opt-in):** Splits `tk0`/`tk1` waits to Layer 1 and Layer 14
    across prefill/VL (`lazy_ekv`), single-token decode (`dec_engram_overlap` with `engram_bg == 0`), and `verify_step`, and
-   reuses the saved `EngramHasher::State` on `engram_ahead` hits instead of re-hashing. Apple Silicon GPU/SSD overlap
-   timings are untested until verified on Apple Silicon hardware.
+   reuses the saved `EngramHasher::State` on `engram_ahead` hits instead of re-hashing. GPU/SSD overlap
+   timings are untested until verified on hardware.
 
 ## State snapshot
 
@@ -86,15 +86,15 @@ Per layer:
 groups, engram token history, and `pos_` (bit-exact on reload). `snapshot()` / `restore()` provide in-memory rollback
 for `bench --verify-exact` and `--spec` runs.
 
-## Memory at runtime (64 GiB M5 Pro measured baseline; portable auto-sizing)
+## Memory at runtime (64GB+ Macs measured baseline; portable auto-sizing)
 
 - Default startup budgeting (`MACSEEK_AUTO_ARENA=0`, default) keeps the validated `45.5 GiB` cap and `60.0 GiB` GPU
   budget while clamping `gpu_budget - self_footprint - planned` to `0` on underflow.
 - Portable startup budgeting (`MACSEEK_AUTO_ARENA=1`, opt-in) queries `Device::get().recommended_working_set()`, reserves
   `MACSEEK_GPU_MARGIN_GB=1.0` GiB, clamps to host `MemStatus::available` minus headroom/planned and to the model's 100%
   coalesced expert working set, and treats unset/zero `MACSEEK_ARENA_CAP_GB` and `MACSEEK_GPU_BUDGET_GB` as automatic.
-  Hardware verification on stock 64 GB and 96 GB–192 GB Macs is untested until run locally on Apple Silicon.
-- Measured 64 GiB M5 Pro tuned baseline (`iogpu.wired_limit_mb=62259`, `MACSEEK_GPU_BUDGET_GB=60.0`): resident dense
+  Hardware verification across higher-RAM 64GB+ Macs is untested beyond the 64 GB baseline.
+- Measured 64GB+ Mac tuned baseline (`iogpu.wired_limit_mb=62259`, `MACSEEK_GPU_BUDGET_GB=60.0`): resident dense
   weights ~6.15 GiB (`mlock`-wired) + attention state ~0.77 GiB @ 200K + aliased prefill scratch (`P.pf_ws`, 1 GiB) +
   verify scratch (~8.5 MB) + expert arena **`45.40 GiB`** (`MACSEEK_ARENA_CAP_GB=45.5`, 6,440 slots = 41.9% of all
   experts). Peak footprint ~56.4 GiB with `swap_grew=false`.

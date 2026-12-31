@@ -6,7 +6,7 @@ experts' device addresses into `P.tbl[l]`, the CPU sets `go`, and the GPU runs t
 (200K context, all hits forced): 44.1 ms/token, against 37.6 ms with no handshakes. That is about 160 us per
 handshake.
 
-## Measurements (bench/sync_probe.mm, M5 Pro, `taskpolicy -b`, a model job sharing the GPU)
+## Measurements (bench/sync_probe.mm, reference 64GB+ Mac, `taskpolicy -b`, a model job sharing the GPU)
 
 The chain is 40 dependent one-simdgroup dispatches (39 handshakes). Per-handshake cost = (token - no-handshake token)
 / 39. The table gives min and median over 30 round-robin tokens. Every handshake mode also verifies that each layer read
@@ -80,7 +80,7 @@ slots), while preserving explicit `MACSEEK_*` overrides and keeping legacy defau
   (`Model::forward`) and `Model::verify_step` release layer `l-1`'s `ExpertLease` immediately after layer `l`'s
   `rdy`/`vrdy` spin-wait succeeds and before calling `cache_->ensure(l, ...)`. The final layer's lease (`l == 39`) is
   retained until after `e->wait()` (decode) or `e1->wait()` and `e0.wait()` (`verify_step`). Set
-  `MACSEEK_LEASE_RELEASE_EARLY=0` to restore legacy whole-token 40-layer lease retention. Apple Silicon GPU throughput
+  `MACSEEK_LEASE_RELEASE_EARLY=0` to restore legacy whole-token 40-layer lease retention. GPU throughput
   and latency measurements are untested pending local hardware verification.
 
 Synthetic verification (tests/test_dec_sync.mm):

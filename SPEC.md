@@ -1,4 +1,4 @@
-# MacSeek — bespoke inference engine for DeepSeek-V4.1-Flash (1214 / 1017 GGUF) on a 64 GB Apple Silicon Mac
+# MacSeek — bespoke inference engine for DeepSeek-V4.1-Flash (1214 / 1017 GGUF) on 64GB+ Macs
 
 This file is the contract between modules. If you change an interface, update this file in the same change.
 
@@ -14,10 +14,9 @@ This file is the contract between modules. If you change an interface, update th
   synthetic data only. Model runs go through `tools/modellock.sh` (flock on `logs/.model.lock`).
 - Every optimization is switchable via an env var / CLI flag, with the slow-but-correct path as fallback.
 
-## 1. Hardware (reference machine, measured)
+## 1. Hardware (reference 64GB+ Mac, measured)
 
-- Apple M5 Pro, 18 CPU cores (6 super + 12 perf), 20-core GPU, Metal 4, MTLGPUFamilyApple10, tensor API (Metal 4
-  `MetalPerformancePrimitives` matmul2d) available, bf16 available. recommendedMaxWorkingSetSize = 56.6 GB.
+- 64GB+ Mac with Metal 4 GPU, Metal 4 `MetalPerformancePrimitives` (`matmul2d`) tensor API, and bf16 support; reference machine `recommendedMaxWorkingSetSize` = 56.6 GB.
 - SSD (F_NOCACHE pread): sequential 16 MB blocks 11.5 GB/s; random 2.3 MB reads 6.9 GB/s @1 thread, 14.1 @4,
   14.7 @8, 15.1 @16; random 16 KB: 15K IOPS @1 thread, ~95K IOPS @8-32 threads.
 - RAM bandwidth (GPU, `bench_membw`, 1 GiB streaming read, idle machine): **~285 GB/s** sustained (chunked read 284
@@ -116,7 +115,7 @@ Build targets are split by `MACSEEK_BUILD_METAL` (defaults to `ON` on Apple, `OF
 - `macseek_core` (portable C++20 static library, zero Metal/ObjC++ dependencies) + `cpu`-labeled ctests build everywhere,
   including Linux CI (`.github/workflows/cpu-tests.yml` via `cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpu --parallel && ctest --test-dir build-cpu -L cpu --output-on-failure`).
 - `macseek_lib` (links `macseek_core`), `macseek` CLI, `metal_gpu`-labeled ctests, and `bench_*` require `MACSEEK_BUILD_METAL=ON`
-  on Apple Silicon (untested on Linux runners until local Apple Silicon verification).
+  on 64GB+ Macs (untested on Linux runners until local macOS verification).
 
 Metal shader bundling: the offline Metal toolchain (`xcrun metal` / `xcrun metallib`) is optional. CMake bundles all
 `src/kernels/*.metal` (inlining local `#include "x.h"`) into `build/macseek.metal` via `tools/metalc` (compile-checked
@@ -125,7 +124,7 @@ with `newLibraryWithSource`, Metal 4.0, fast math). When `xcrun metal` and `xcru
 (`MACSEEK_METAL_SOURCE`) as fallback; when offline Metal CLI tools are absent, CMake falls back cleanly to
 `build/macseek.metal` compiled at startup by `ms::Device`. Errors show at build time.
 Kernel function names must be globally unique across `.metal` files (prefix with your module, e.g. `mv_`, `attn_`).
-Apple Silicon build: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build` (use ccache). Run builds
+macOS build: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build` (use ccache). Run builds
 under `taskpolicy -b` while a model job runs.
 
 ```
@@ -212,7 +211,7 @@ state (f32); engram token history. Exact attention layouts, API and switches: do
 `encode_layer`, `persistent_state()` lists the buffers/bytes to snapshot). `save_state(path)` / `load_state(path)` must round-trip
 bit-exactly (enables the 1-minute loop: load 200K snapshot, decode 128, time a 2K prefill chunk).
 
-## 5. Memory plan (64 GB)
+## 5. Memory plan (64GB+ Macs)
 Unified GPU budget up to `60.0 GiB` (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wired_limit_mb=62259`; never swap: check
 `sysctl vm.swapusage` before/after every run). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
 `6.15 GiB` on Unsloth 1214 / 1017 `UD-IQ1_S`); `token_embd` stays pread-on-demand. Prefill activations/scratch share a
@@ -221,17 +220,17 @@ allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB
 is loaded, it allocates ~1.1 GiB before expert arena sizing (`src/model/ds41.mm`) so `memguard` accounts for it. Expert
 slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9%
 residency on 1214 `UD-IQ1_S`) via `compute_arena_budget()` (`MACSEEK_PLANNED_GB=2.0`, `MACSEEK_HEADROOM_GB=3.0`). Opt-in
-`MACSEEK_AUTO_ARENA=1` (default `0`, `src/model/ds41.mm`) sizes the arena dynamically from Metal's
+`MACSEEK_AUTO_ARENA=1` (default `0`, `src/store/memguard.cpp` / `src/model/ds41.mm`) sizes the arena dynamically from Metal's
 `recommended_working_set()` minus `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) and caps at the model's coalesced working
 set; when host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default
-`0`, `src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
+`1`, `src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels & portable CPU unit tests: every kernel has a CPU reference (`tests/ref`) and a `ctest` (`metal_gpu` label on
-  Apple Silicon) with abs/rel tolerances on random data and the real shapes above; quant dequant is checked bit-exact
+  macOS) with abs/rel tolerances on random data and the real shapes above; quant dequant is checked bit-exact
   against libggml's dequantize (`test_quant_ref`, test-only link) and self-contained on CPU (`test_quant_ref_cpu`).
   Portable `cpu`-labeled tests run in Linux CI (`.github/workflows/cpu-tests.yml`, `ctest -L cpu`); `metal_gpu` tests
-  require local Apple Silicon verification.
+  require local verification on a 64GB+ Mac.
 - (B) algorithm: chunked prefill == one-shot prefill (within fp tolerance); prefill-then-decode == prefill of n+1;
   save/load state round-trip bit-exact; compressor partial groups across chunk boundaries.
 - (C) model: `tools/quality.py` — fixed prompt set (tools/prompts/*.txt), compare full logits at every position

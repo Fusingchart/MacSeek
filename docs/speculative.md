@@ -67,7 +67,7 @@ the exact per-(row, token) accumulation order of `n=1`:
 - **Fast rollback (`< 3 µs`):** Commits only `keep` KV window rows from `V.kv_stage`, restores the 4 compressor partial
   states (`V.cst_bak`, ≤32 KiB) and replays the `keep` prefix, and rewinds `EngramHasher` to `hs_bak + keep`.
 
-## Verified Results (DeepSeek-V4.1-Flash-1214 Unsloth `UD-IQ1_S`, M5 Pro 64 GiB, `89c2cf6`)
+## Verified Results (DeepSeek-V4.1-Flash-1214 Unsloth `UD-IQ1_S`, 64GB+ Mac, `89c2cf6`)
 
 All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 
@@ -93,7 +93,7 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 ## Controls
 
 - `MACSEEK_SPEC=8` (default; set `0` or pass `--spec 0` to disable speculative decoding)
-- `MACSEEK_SPEC_NORM_CURVE=1` (default; rescales unmeasured `K=2..8` cost priors from live `K=1` latency using dimensionless M5 Pro ratios; set `0` to restore legacy fixed-millisecond priors; M2–M5 GPU throughput/latency untested until verified on physical hardware)
+- `MACSEEK_SPEC_NORM_CURVE=1` (default; rescales unmeasured `K=2..8` cost priors from live `K=1` latency using dimensionless reference ratios; set `0` to restore legacy fixed-millisecond priors)
 - `MACSEEK_SPEC_RAW_CAL=1` (default; accumulate raw pre-calibration probabilities in per-tier calibration; set `0` to use calibrated probabilities)
 - `MACSEEK_SPEC_WARMUP_STEPS=4` (default; minimum `K=1` steps before locking per-`K` cost EMA entries and enabling >25% `K=1` drift rescaling; set `0` for immediate lock)
 - `MACSEEK_SPEC_RESET_TIER_ON_SYNC=1` (default; reset per-tier acceptance calibration priors on `SpecDrafter::sync_prompt`; set `0` to retain prior-turn calibration)

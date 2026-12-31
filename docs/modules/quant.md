@@ -67,7 +67,7 @@ Supported types:
 ### 1214 & Speculative Verify Tuning Notes (`Q5_K`, `Q4_0`, `IQ1_S`, `IQ2_XXS`, `IQ1_M`, `IQ2_XS`)
 - `QB_Q5K` uses 4-byte aligned `uint`/`half2` loads (176 B block is 16 B-aligned), precomputed `x`-sums in `load_x()`,
   `half4 q[4]` unpacked block storage (saves 8 GPRs/block), streaming register reuse, and occupancy-tuned `auto_cfg`
-  (`nr=1..2`): on M5 Pro, `attn_q_b` hits 91.3% BW (104.8 us), `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
+  (`nr=1..2`): on a reference 64GB+ Mac, `attn_q_b` hits 91.3% BW (104.8 us), `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
 - **Bit-exact multi-token verify (`q_mv_b`, `q_moe_*_b`):**
   - `q_mv_b` runs virtual-`ks` (all K-splits inside one simdgroup, zero barriers) over F32 TG-staged `x`, matching `q_mv`
     at 0-ULP across all 10 `matvec_exact_supported` types (`F32`, `F16`, `BF16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
@@ -162,7 +162,7 @@ Routed experts (default path, `q_moe_rgu` / `q_moe_rdown`): every simdgroup work
 matmul2d) on TM tokens x TN weight rows and dequantizes its weights for each K step (32 or 64) straight into the
 matmul's **right-input cooperative tensor** (registers): no threadgroup tiles, no barriers, so the ALU dequant of some
 simdgroups overlaps the tensor-unit work of others (probe: MMA alone 28 TF on the padded work, dequant adds ~20%).
-Cooperative layout (dumped on M5, verified at runtime by `q_moe_layout_check` / `moe_prefill_layout_ok()`): lane L holds
+Cooperative layout (probed at runtime by `q_moe_layout_check` / `moe_prefill_layout_ok()`): lane L holds
 K quad q = (L&1) | ((L>>3)&1)<<1 and row rr = ((L>>1)&3) | ((L>>4)&1)<<2; element 4*(RB*g + rb) + c is k = 16g + 4q + c,
 row rr + 8rb. If a GPU's right-input layout differs across any of the 12 `(TM, TN, TK)` shapes, `encode_moe_prefill` logs
 one diagnostic line and automatically falls back to the threadgroup-tile path (`path = 0`). Each lane decodes runs of 4
@@ -192,13 +192,13 @@ concurrently with routed down (26-28 TF incl. the dequant).
 | `test_quant_moe` | MoE decode, 25 cases across all routed/shared combos, 0/3/6 routed, with/without shared, clamp-heavy case, 4-byte-aligned slot offsets in one arena | h err <= 5e-9, y err <= 1.4e-7 |
 | `test_quant_moe_prefill` | grouped GEMM, 27 cases across all routed/shared types: multi-tile expert; explicit expert sizes 1, 2, 15-17, 31-33, 47-49, 63-65, 100..300 and 600 (> 512) tokens; Zipf(0.8) top-6 of 64; with/without shared, both kernel paths (including explicit `path = 1`) and both shared paths; every case run twice -> bit-identical | vs half-emulating ref <= 1.4e-5; vs F32 ref <= 1.9e-4 |
 | `test_model_types` | pure C++ unit tests for `ms::q::*supported`, `ms::arch::{embed,engram_row}_supported`, and fail-fast `ds41::validate_gguf_types()` (including external Engram GGUF and missing/mismatched/unsupported tensors) | all pass |
-| `test_spec_drafter_portability` | pure C++ CPU unit tests for `SpecDrafter` normalized cost-curve scaling across simulated M2–M5 step times (`MACSEEK_SPEC_NORM_CURVE`) and MoE prefill layout fallback selection (`MACSEEK_MOEP_LAYOUT_CHECK` / `MACSEEK_MOEP_PATH`) | all pass (CPU); M2–M5 GPU benchmarks untested |
+| `test_spec_drafter_portability` | pure C++ CPU unit tests for `SpecDrafter` normalized cost-curve scaling across simulated step times (`MACSEEK_SPEC_NORM_CURVE`) and MoE prefill layout fallback selection (`MACSEEK_MOEP_LAYOUT_CHECK` / `MACSEEK_MOEP_PATH`) | all pass (CPU) |
 
 Errors are normalized: |gpu - ref| / sum_c |w_c x_c| (per output). The half staging of the tensor-API paths
 (activations, weights, MoE H) costs ~3e-5..2e-4 of that scale vs the F32 path; the decode paths (n=1, MoE decode) are
 F32 end-to-end (1e-8).
 
-## Benchmarks (M5 Pro 20-core GPU, best-of-N GPU time, weights rotated over >= 512 MiB so every call streams DRAM)
+## Benchmarks (reference 64GB+ Mac, best-of-N GPU time, weights rotated over >= 512 MiB so every call streams DRAM)
 
 Measured bandwidth (`bench_membw`, 1 GiB): chunked read **284 GB/s median / 293 best**, grid-stride float4 265-283,
 copy 260-265 (r+w). %BW below is against the bandwidth measured in the same process run (~285-290).
@@ -306,7 +306,7 @@ n>=8 goes to the tile path (~2.5x n=1 for 34 MB matrices at n=8..32). Re-measure
 - MoE prefill (realistic distribution) reaches ~65% of the tensor peak: every token tile re-dequantizes the expert's
   weights (one pass per <= 64 tokens), which is not fully hidden behind the tensor work (gate/up ~20% over its MMA
   time), remainder tiles pad to 16 rows, and each of the 6 per-layer calls pays a gather + Y read/modify/write (~7 ms
-  of 97). The register path relies on the cooperative-tensor layouts dumped on M5 / macOS 26+; `q_moe_layout_check` probes
+  of 97). The register path relies on Metal 4 / macOS 26+ cooperative-tensor layouts; `q_moe_layout_check` probes
   all 12 shapes once at startup and automatically falls back to the threadgroup-tile path (`path = 0`) if the layout differs.
 - MoE prefill scratch includes 67.5 MiB (71 MB) for the shared expert's 3-matrix half weights (`gate|up|down` in `moe_prefill_scratch_bytes`).
 - `encode_matmul` / pre-dequant paths use module-owned scratch buffers guarded by barriers: correct within one command

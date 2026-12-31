@@ -152,7 +152,7 @@ F32 with fast-math exp/div.
 
 GPU time per dispatch, measured as N dependent dispatches separated by barriers in one command buffer (the shape of a
 decode token), median of 7. Weights are distinct buffers (80 hc fn copies, 40 router matrices), so they stream from
-DRAM as they would in a real token. M5 Pro, numbers are noisy ±20% from GPU clock states:
+DRAM as they would in a real token. Reference 64GB+ Mac, numbers are noisy ±20% from GPU clock states:
 
 | kernel (decode) | per call | per token |
 |---|---|---|

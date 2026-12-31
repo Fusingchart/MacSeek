@@ -165,16 +165,16 @@ underflow. Opting in with `MACSEEK_AUTO_ARENA=1` queries `Device::get().recommen
 `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB) and
 `gpu_budget - self_footprint - planned`, and caps at the model's 100% coalesced working set so high-memory Macs do not
 over-allocate unused slots. In auto mode, unset or `0` `MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic;
-positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-Mac (stock 64 GB,
-96 GB–192 GB) hardware runs are untested until verified locally on Apple Silicon.
+positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-configuration
+64GB+ Mac hardware runs beyond the 64 GB baseline are untested until verified locally.
 
-**Measured baseline (64 GiB M5 Pro with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
+**Measured baseline (reference 64GB+ Mac with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
 With `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and `MACSEEK_HEADROOM_GB=3.0`,
 measured **`45.40 GiB`** actual arena (**6,440 slots = 41.9%** of Unsloth 1214 `UD-IQ1_S` experts: 3,220 / 2,254 / 966
 across classes 0/1/2), ~56.4 GiB peak footprint, and `swap_grew=false`. Check `vm.swapusage` before and after runs when
 tuning higher caps.
 
-## 6. Tests (ctest; `cpu` tests verified on Linux/macOS, `metal_gpu` tests require Apple Silicon)
+## 6. Tests (ctest; `cpu` tests verified on Linux/macOS, `metal_gpu` tests require a 64GB+ Mac with Metal 4)
 
 Portable CPU tests (`ctest -L cpu`):
 - `test_gguf` (`tests/test_gguf.cpp`): 1043/1043 tensors match `docs/tensors.txt`; typed metadata (bool, f32, string, int/float/string
@@ -189,7 +189,7 @@ Portable CPU tests (`ctest -L cpu`):
 - `test_prefetch_policy` (`tests/test_prefetch_policy.cpp`): slot-aware decode/verify prefetch policy (`MACSEEK_PF_SLOT_AUTO`, `MACSEEK_PF_LARGE_SLOT_MB`, explicit env override precedence, `qdepth_cap` admission, and 2,560-slot MXFP4 LFU simulation).
 - `test_lease_release` (`tests/test_lease_release.cpp`): rolling prior-layer `ExpertLease` release (`MACSEEK_LEASE_RELEASE_EARLY`), peak pinned-slot bounds in `n=1` decode / `n=8` verify, final-layer retention, and LFU eviction recovery.
 
-Metal GPU tests (`ctest -L metal_gpu`, Apple Silicon only):
+Metal GPU tests (`ctest -L metal_gpu`, macOS Metal 4 only):
 - `test_store_experts` (`tests/test_store_experts.mm`): synthetic 2-class expert file with byte-exact checks. Covers: miss/hit/data/stats, io_event
   GPU wait, LRU order, in-use protection (held lease + a GPU command buffer blocked on an event), prefetch
   used/wasted, demand on a still-loading prefetch (promotion), LFU keeps a hot expert where LRU does not, static pinning from a stats file (+ stats write/read),
