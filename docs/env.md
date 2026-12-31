@@ -222,6 +222,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_PF_FOLD` | `1` | `src/kernels/attn.mm` | Fold softmax into both passes of prefill sparse attention. |
 | `MACSEEK_ATTN_PF_MFILTER` | `1` | `src/kernels/attn.mm` | Filter chunk elements below running top-k minimum before merging. |
 | `MACSEEK_ATTN_PF2_QBLOCK` | `64` | `src/kernels/attn.mm` | Queries per pipelined block in folded two-pass prefill attention. |
+| `MACSEEK_ATTN_PF2_PACKED` | `0` | `src/kernels/attn.mm` | Opt-in `<= 16 KiB` packed threadgroup-SRAM folded two-pass prefill attention kernels (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`; `0` = baseline, `1` = packed). |
 | `MACSEEK_ATTN_PF_IDX_QBLOCK` | `256` | `src/kernels/attn.mm` | Queries per pipelined block in prefill candidate-union indexer (`0` = whole chunk). |
 
 ### Architecture kernels (hyper-connections and router)

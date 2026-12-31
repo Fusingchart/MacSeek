@@ -198,7 +198,12 @@ What changed (each switchable, see Options; the old path is the fallback):
 4. **Software-pipelined small query blocks** (`pf2_qblock` = 64). Stage j dispatches qprep(j), scores(j−1), P·V(j−2) with one
    barrier per stage (two scratch sets). A 64-query block's gathered rows (40 MB), P and Qh are still in the on-chip cache
    (`bench_attn_cache_probe`: ~0.9-1.1 TB/s up to 32 MB working sets) when pass 2 re-reads them: sparse layer 30.3 →
-   26.8 ms (random) / 24.9 → 20.4 ms (QCORR 95) vs 512-query blocks; scratch 158 MB → 19 MB.
+   26.8 ms (random) / 24.9 → 20.4 ms (QCORR 95) vs 512-query blocks; scratch 158 MB → 19 MB. Smaller values (`MACSEEK_ATTN_PF2_QBLOCK=16`
+   or `24`) shrink the active two-block scratch + gathered KV working set under the 24-32 MiB SLC budget.
+   An opt-in packed variant (`MACSEEK_ATTN_PF2_PACKED=1`, default `0`) routes `encode_sparse` to `attn_pf2_scores_packed`
+   and `attn_pf2_pv_packed`, which cap threadgroup SRAM at 16,384 B (16 KiB) and hoist `topk` row lookups once per row
+   pair while preserving 0-ULP operation order; Apple Silicon GPU timings and TFLOP/s for the packed path and smaller
+   `pf2_qblock` settings are **untested** until local M5 Pro verification runs.
 5. **Query-blocked candidate-union chain** (`pf_idx_qblock` = 256): score + merge per 256-query block, two blocks in flight,
    so S rows are re-read from cache (layer 24: 55 → 50 ms). No gain on the dense layers (compute-bound), so not used there.
 
