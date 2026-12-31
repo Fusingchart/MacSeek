@@ -104,7 +104,6 @@ class Model {
   const Config& config() const { return cfg_; }
   const VisionEncoder* vision() const { return vision_.get(); }
   VisionEncoder* vision() { return vision_.get(); }
-  bool attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err = nullptr);
   int pos() const { return pos_; }
   void reset();
 
@@ -176,6 +175,9 @@ class Model {
   int next_n_ = 0;
   long pinned_ = 0;
   std::function<void(int, int)> progress_;   // experts pinned by a multi-chunk prefill (released at the next decode)
+  int32_t prefill_chunks(const int32_t* toks, int n, float* logits_all, float* logits_last,
+                         float temperature, uint64_t seed, TopKOut* topk_out, int topk_k,
+                         const VlSpan* vl_spans, int n_vl_spans);
   int32_t forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
                   TopKOut* topk_out = nullptr, int topk_k = 0,
                   const VlSpan* vl_spans = nullptr, int n_vl_spans = 0, int chunk_offset = 0);
@@ -197,7 +199,8 @@ void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* ds
 
 // Versioned state file and in-memory snapshot I/O helpers (used by Model and unit tests).
 constexpr uint64_t kStateMagic = 0x3134534b5345534dull;  // "MSESKS41"
-constexpr uint64_t kStateVersion = 2;
+constexpr uint64_t kStateVersionV2 = 2;
+constexpr uint64_t kStateVersion = 3;
 constexpr size_t kHasherStateBytes = 20;  // packed int32_t hist[3] + int64_t pos (no struct padding)
 
 uint64_t state_config_fingerprint(const Config& cfg);
