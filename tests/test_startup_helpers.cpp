@@ -36,7 +36,7 @@ constexpr uint64_t kGiB = 1ull << 30;
 
 void test_adaptive_settling() {
   SettleConfig cfg;
-  CHECK(!cfg.adaptive);  // MACSEEK_SETTLE_ADAPTIVE defaults to 0 (opt-in legacy 250 ms loop)
+  CHECK(cfg.adaptive);  // MACSEEK_SETTLE_ADAPTIVE defaults to 1 (adaptive 50 ms loop; 0 = legacy 250 ms rollback)
   cfg.planned = 2 * kGiB;
   cfg.headroom = 3 * kGiB;
   cfg.cap = (uint64_t)(45.5 * (double)kGiB);
@@ -426,7 +426,58 @@ void test_router_transforms() {
     CHECK(bf16_ser == ref);
     CHECK(bf16_p == ref);
     CHECK(mix_p == ref);
+
+    // 3c. Fused single-pass router_prepare_weights: 0-ULP byte-exact with 3-pass sequence (BF16-exact case).
+    std::vector<uint16_t> fused_bf16_ser(kLayers * kEl, 0xAAAAu);
+    std::vector<uint16_t> fused_bf16_par(kLayers * kEl, 0x5555u);
+    std::vector<uint8_t> fused_pred_ser(total_bytes, 0x44u);
+    std::vector<uint8_t> fused_pred_par(total_bytes, 0x66u);
+    CHECK(router_prepare_weights(f32_ptrs.data(), fused_bf16_ser.data(), fused_pred_ser.data(), kLayers, kR, kC,
+                                 pred_q4, false));
+    CHECK(router_prepare_weights(f32_ptrs.data(), fused_bf16_par.data(), fused_pred_par.data(), kLayers, kR, kC,
+                                 pred_q4, true, 4));
+    CHECK(fused_bf16_ser == bf16_serial);
+    CHECK(fused_bf16_par == bf16_serial);
+    CHECK(fused_pred_ser == ref);
+    CHECK(fused_pred_par == ref);
+
+    // Null bf16_dst_all still returns accurate BF16-exactness and byte-exact pred_w.
+    std::vector<uint8_t> fused_pred_nobf16(total_bytes, 0x77u);
+    CHECK(router_prepare_weights(f32_ptrs.data(), nullptr, fused_pred_nobf16.data(), kLayers, kR, kC, pred_q4, true, 4));
+    CHECK(fused_pred_nobf16 == ref);
+
+    // 3d. Non-BF16-exact fallback cases (late layer 37 and early layer 0):
+    //     router_prepare_weights must return false AND still produce 0-ULP byte-exact pred_w.
+    for (int bad_layer : {37, 0}) {
+      const size_t bad_idx = bad_layer == 0 ? 33 : (kEl - 1);
+      const uint32_t orig_u = raw_u32[bad_layer][bad_idx];
+      const float orig_f = raw_f32[bad_layer][bad_idx];
+      uint32_t perturbed_u = orig_u | 0x0001u;
+      float perturbed_f = 0.0f;
+      std::memcpy(&perturbed_f, &perturbed_u, 4);
+      raw_u32[bad_layer][bad_idx] = perturbed_u;
+      raw_f32[bad_layer][bad_idx] = perturbed_f;
+
+      std::vector<uint8_t> nonexact_ref(total_bytes, 0xCCu);
+      router_quantize_pred(f32_ptrs.data(), nonexact_ref.data(), kLayers, kR, kC, pred_q4, false);
+
+      std::vector<uint16_t> discard_bf16_ser(kLayers * kEl, 0xAAAAu);
+      std::vector<uint16_t> discard_bf16_par(kLayers * kEl, 0x5555u);
+      std::vector<uint8_t> nonexact_ser(total_bytes, 0x88u);
+      std::vector<uint8_t> nonexact_par(total_bytes, 0x99u);
+      CHECK(!router_layers_all_bf16_exact(u32_ptrs.data(), kLayers, kEl, false));
+      CHECK(!router_prepare_weights(f32_ptrs.data(), discard_bf16_ser.data(), nonexact_ser.data(), kLayers, kR, kC,
+                                    pred_q4, false));
+      CHECK(!router_prepare_weights(f32_ptrs.data(), discard_bf16_par.data(), nonexact_par.data(), kLayers, kR, kC,
+                                    pred_q4, true, 4));
+      CHECK(nonexact_ser == nonexact_ref);
+      CHECK(nonexact_par == nonexact_ref);
+
+      raw_u32[bad_layer][bad_idx] = orig_u;
+      raw_f32[bad_layer][bad_idx] = orig_f;
+    }
   }
+  CHECK(router_prepare_weights(nullptr, nullptr, nullptr, 0, kR, kC, true, true, 4));
 }
 
 // ---- 4. Model-aware warmup_verify pipeline selection ----
