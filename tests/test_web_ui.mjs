@@ -2418,6 +2418,86 @@ test("vision_encoding phase, live vision stats, and zero decode_tok_s render acc
   assert.equal(slotEl.innerHTML, "");
 });
 
+test("progressKind is excluded from WeakMap byte cache and persisted tree, and s.vision.loaded drift triggers /props reload", async () => {
+  const h = createHarness([
+    { role: "user", content: "Describe image" },
+    { role: "assistant", content: "Working" },
+  ]);
+  const a = h.api.getMsgs()[1];
+
+  // Baseline byte count without transient progress fields
+  h.api.invalidateNodeBytes(a);
+  const baseSer = h.api.serializeTree();
+  assert.equal(baseSer.bytes, Buffer.byteLength(JSON.stringify(baseSer.data), "utf8"));
+
+  // Attach transient progressKind/progress/progressPct and re-measure: must NOT change cached bytes or appear in clean tree
+  a.progressKind = "vision_encoding";
+  a.progress = "VISION ENCODING";
+  a.progressPct = null;
+  h.api.invalidateNodeBytes(a);
+  const withTransient = h.api.serializeTree();
+  assert.equal(withTransient.bytes, baseSer.bytes);
+  assert.equal("progressKind" in withTransient.data.nodes[a.id], false);
+  assert.equal("progress" in withTransient.data.nodes[a.id], false);
+  assert.equal("progressPct" in withTransient.data.nodes[a.id], false);
+
+  // s.vision.loaded drift in /v1/stats triggers loadProps() reload
+  await new Promise((r) => setImmediate(r));
+  h.api.clearInitProps();
+  h.api.setServerProps({
+    model: "deepseek-v4.1-flash",
+    n_ctx: 32768,
+    vision_loaded: false,
+    modalities: { vision: false },
+    speculation: { enabled: false, spec_k: 0 },
+  });
+  let propsCalls = 0;
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/props")) {
+      propsCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "deepseek-v4.1-flash",
+          n_ctx: 32768,
+          vision_loaded: true,
+          modalities: { vision: true },
+          speculation: { enabled: false, spec_k: 0 },
+        }),
+      };
+    }
+    if (u.endsWith("/v1/stats")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "deepseek-v4.1-flash",
+          phase: "idle",
+          context_used: 0,
+          context_max: 32768,
+          requests: 1,
+          last: { prompt_n: 10, cache_n: 0, prompt_ms: 20, predicted_n: 2, predicted_ms: 0.05 },
+          spec: { enabled: false, k: 0 },
+          vision: { loaded: true, proj_dim: 5120, max_image_tokens: 1024, last_images: 0, last_tokens: 0, last_encode_ms: 0, total_images: 0, total_encode_ms: 0 },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 1, "vision.loaded drift in /v1/stats must trigger /props refresh");
+  assert.equal(h.byId.get("lastspeed").textContent, "—", "sub-ms predicted_ms (< 1ms) must not spike #lastspeed");
+  assert.equal(h.byId.get("e-decode").textContent, "2 TOK", "sub-ms predicted_ms (< 1ms) must omit tok/s in #e-decode");
+  assert.equal(
+    fs.readFileSync(HTML_PATH, "utf8").includes("setInterval("),
+    false,
+    "web/index.html must not reintroduce duplicate setInterval polling"
+  );
+});
+
 test("503-to-200 startup recovery retries /props automatically and updates model, vision, telemetry, and max_tokens", async () => {
   const h = createHarness();
   await new Promise((r) => setImmediate(r));

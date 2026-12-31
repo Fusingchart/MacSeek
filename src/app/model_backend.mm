@@ -219,20 +219,19 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
   struct PhaseGuard {
     std::mutex& mu;
     std::string& phase;
-    bool active = false;
+    int& inflight;
     ~PhaseGuard() {
-      if (!active) return;
       std::lock_guard<std::mutex> g(mu);
-      if (phase == "vision_encoding") phase = "idle";
+      if (inflight > 0) inflight--;
+      if (inflight == 0 && phase == "vision_encoding") phase = "idle";
     }
-  } guard{smu_, phase_, false};
+  };
   {
     std::lock_guard<std::mutex> g(smu_);
-    if (phase_ == "idle") {
-      phase_ = "vision_encoding";
-      guard.active = true;
-    }
+    vision_inflight_++;
+    if (phase_ == "idle") phase_ = "vision_encoding";
   }
+  PhaseGuard guard{smu_, phase_, vision_inflight_};
   Timer tv;
   const bool ok = server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
                                                     out_atts, err, http_status);
@@ -320,7 +319,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   auto set_error = [&](int status, const char* type, std::string msg, std::string code = "") {
     std::lock_guard<std::mutex> g(smu_);
-    phase_ = "idle";
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     last_err_.http_status = status;
     last_err_.type = type;
     last_err_.code = std::move(code);
@@ -328,7 +327,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   };
   auto set_error_if_empty = [&](int status, const char* type, std::string msg, std::string code = "") {
     std::lock_guard<std::mutex> g(smu_);
-    phase_ = "idle";
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     if (last_err_.message.empty()) {
       last_err_.http_status = status;
       last_err_.type = type;
@@ -629,7 +628,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::lock_guard<std::mutex> g(smu_);
     gen_ms_ = dec_ms;
     last_.predicted_ms = dec_ms;
-    phase_ = "idle";
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     spec_active_ = false;
   }
   const double dec_tok_s = ds41::compute_decode_tok_s((int)gen.size(), dec_ms);

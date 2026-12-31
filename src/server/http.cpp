@@ -2048,7 +2048,9 @@ Value timings_json(const GenStats& g) {
   t.set("predicted_n", Value((long long)g.predicted_n));
   t.set("predicted_ms", Value(g.predicted_ms));
   t.set("predicted_per_second",
-        Value(g.predicted_n >= 2 && g.predicted_ms > 0 ? g.predicted_n / (g.predicted_ms / 1e3) : 0.0));
+        Value(g.predicted_n >= 2 && std::isfinite(g.predicted_ms) && g.predicted_ms >= 1.0
+                  ? g.predicted_n / (g.predicted_ms / 1e3)
+                  : 0.0));
   return t;
 }
 

@@ -5205,6 +5205,13 @@ function statsPropsDrifted(s) {
     if (typeof sp.enabled === "boolean" && typeof psp.enabled === "boolean" && sp.enabled !== psp.enabled) return true;
     if (isNum(sp.k) && isNum(psp.spec_k) && Math.round(sp.k) !== Math.round(psp.spec_k)) return true;
   }
+  const vis = s.vision && typeof s.vision === "object" ? s.vision : null;
+  if (vis && typeof vis.loaded === "boolean") {
+    const propsVisLoaded = typeof serverProps.vision_loaded === "boolean"
+      ? serverProps.vision_loaded
+      : (serverProps.modalities && typeof serverProps.modalities.vision === "boolean" ? serverProps.modalities.vision : null);
+    if (propsVisLoaded !== null && vis.loaded !== propsVisLoaded) return true;
+  }
   return false;
 }
 function setAuthError(active, msg = "401 Unauthorized — API key required") {
@@ -5321,7 +5328,7 @@ function refreshStats({ fromTimer = false } = {}) {
     $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
 
     const l = s.last && typeof s.last === "object" ? s.last : {};
-    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n) && l.predicted_n >= 2
+    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2
       ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
 
     // 01 RUNTIME
@@ -5338,7 +5345,7 @@ function refreshStats({ fromTimer = false } = {}) {
       $("#e-decode").textContent = isNum(s.decode_tok_s) && s.decode_tok_s > 0
         ? `${Math.round(s.generated).toLocaleString()} TOK · ${s.decode_tok_s.toFixed(2)}/S`
         : `${Math.round(s.generated).toLocaleString()} TOK`;
-    } else if (isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n) && l.predicted_n >= 2) {
+    } else if (isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2) {
       $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S`;
     } else if (isNum(l.predicted_n) && l.predicted_n > 0) {
       $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK`;

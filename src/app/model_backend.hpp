@@ -75,6 +75,7 @@ class ModelBackend : public server::Backend {
   bool spec_active_ = false;
   int spec_steps_ = 0;
   long drafts_acc_ = 0, drafts_prop_ = 0;
+  int vision_inflight_ = 0;
   int vision_last_images_ = 0;
   int vision_last_tokens_ = 0;
   double vision_last_encode_ms_ = 0.0;

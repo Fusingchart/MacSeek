@@ -270,12 +270,17 @@ void test_props_and_stats_serialization() {
   CHECK(vj1["total_images"].as_int() == 5);
   CHECK(std::fabs(vj1["total_encode_ms"].as_double() - 398.25) < 1e-6);
 
-  // Guarded decode throughput: 0 tokens, 1 token with sub-ms wall time, 0 ms -> 0.0; >= 2 tokens + positive ms -> rate.
+  // Guarded decode throughput: 0/1 tokens, sub-ms wall time (< 1.0 ms), non-finite -> 0.0; >= 2 tokens & >= 1.0 ms -> rate.
   CHECK(ds41::compute_decode_tok_s(0, 10.0) == 0.0);
   CHECK(ds41::compute_decode_tok_s(1, 0.05) == 0.0);
   CHECK(ds41::compute_decode_tok_s(1, 50.0) == 0.0);
   CHECK(ds41::compute_decode_tok_s(2, 0.0) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, 0.05) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, 0.99) == 0.0);
   CHECK(ds41::compute_decode_tok_s(2, -1.0) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, std::nan("")) == 0.0);
+  CHECK(ds41::compute_decode_tok_s(2, INFINITY) == 0.0);
+  CHECK(std::fabs(ds41::compute_decode_tok_s(2, 1.0) - 2000.0) < 1e-6);
   CHECK(std::fabs(ds41::compute_decode_tok_s(2, 100.0) - 20.0) < 1e-6);
   CHECK(std::fabs(ds41::compute_decode_tok_s(50, 250.0) - 200.0) < 1e-6);
 }

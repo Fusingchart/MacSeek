@@ -1,6 +1,7 @@
 #include "model/telemetry.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "gguf/gguf.hpp"
@@ -135,7 +136,9 @@ json::Value build_vision_stats_json(const VisionStats& st) {
 }
 
 double compute_decode_tok_s(int generated_n, double decode_ms) {
-  return (generated_n >= 2 && decode_ms > 0.0) ? (double)generated_n / (decode_ms / 1e3) : 0.0;
+  return (generated_n >= 2 && std::isfinite(decode_ms) && decode_ms >= 1.0)
+             ? (double)generated_n / (decode_ms / 1e3)
+             : 0.0;
 }
 
 }  // namespace ms::ds41

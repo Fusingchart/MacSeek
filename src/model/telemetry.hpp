@@ -70,7 +70,7 @@ json::Value build_memory_stats_json(const MemStatus& cur, const MemStatus& base,
 // Build additive /v1/stats "vision" object from projector capabilities and encode counters.
 json::Value build_vision_stats_json(const VisionStats& st);
 
-// Guarded decode throughput (tokens/sec): returns 0.0 until at least 2 tokens and positive decode_ms.
+// Guarded decode throughput (tokens/sec): returns 0.0 until at least 2 tokens and >= 1.0 ms elapsed decode time.
 double compute_decode_tok_s(int generated_n, double decode_ms);
 
 }  // namespace ms::ds41
