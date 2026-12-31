@@ -65,7 +65,6 @@ class Tokenizer {
   }
 
   int32_t find_token(std::string_view text) const;  // exact token text -> id, -1 if none
-  const std::string& token_text(int32_t id) const;  // stored (byte-level) text
   TokenType type(int32_t id) const;
   bool is_control(int32_t id) const { return type(id) == kTokControl; }
   bool is_eog(int32_t id) const;  // end of generation (eos)

@@ -90,7 +90,6 @@ class Value {
   }
   const std::string& str() const { return s_; }  // string value (empty if not a string)
   std::string as_string(const std::string& d = "") const { return t_ == Type::String ? s_ : d; }
-  const std::string& num_text() const { return s_; }
 
   // arrays
   const Array& arr() const { return a_; }

@@ -733,11 +733,6 @@ int32_t Tokenizer::find_token(std::string_view text) const {
   auto it = d_->text_to_id.find(text);
   return it == d_->text_to_id.end() ? -1 : it->second;
 }
-const std::string& Tokenizer::token_text(int32_t id) const {
-  static const std::string empty;
-  if (id < 0 || (size_t)id >= d_->v.tokens.size()) return empty;
-  return d_->v.tokens[(size_t)id];
-}
 TokenType Tokenizer::type(int32_t id) const {
   if (id < 0 || (size_t)id >= d_->v.types.size()) return kTokUndefined;
   return (TokenType)d_->v.types[(size_t)id];
