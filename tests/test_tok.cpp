@@ -535,6 +535,207 @@ static void test_chat_misc() {
     CHECK_EQ(rg.tool_calls[0]["function"]["arguments"].str(),
              std::string("{\"obj\": {\"x\": 1, \"y\": [true, null]}}"));
   }
+
+  // Tool result sorting correctness: out-of-order, non-tool_result position preservation,
+  // duplicate tool_calls IDs (last-wins), unmatched tool_use_id fallback (key 0, stable),
+  // and assistant with empty/missing tool_calls preserving previous order map.
+  {
+    // 1. Out-of-order tool_results with interleaved text blocks preserved in place
+    json::Value req;
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c2","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c3","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"user","content_blocks":[
+            {"type":"text","text":"PREFIX"},
+            {"type":"tool_result","tool_use_id":"c3","content":"RES_3"},
+            {"type":"text","text":"MIDDLE"},
+            {"type":"tool_result","tool_use_id":"c1","content":"RES_1"},
+            {"type":"tool_result","tool_use_id":"c2","content":"RES_2"},
+            {"type":"text","text":"SUFFIX"}
+          ]}
+        ]})",
+        req));
+    std::string rout, rerr;
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_pre = rout.find("PREFIX");
+    size_t p_r1 = rout.find("RES_1");
+    size_t p_mid = rout.find("MIDDLE");
+    size_t p_r2 = rout.find("RES_2");
+    size_t p_r3 = rout.find("RES_3");
+    size_t p_suf = rout.find("SUFFIX");
+    CHECK(p_pre != std::string::npos && p_r1 != std::string::npos && p_mid != std::string::npos &&
+          p_r2 != std::string::npos && p_r3 != std::string::npos && p_suf != std::string::npos);
+    CHECK(p_pre < p_r1 && p_r1 < p_mid && p_mid < p_r2 && p_r2 < p_r3 && p_r3 < p_suf);
+
+    // 2. Duplicate tool_calls IDs: last-wins (matches encoding.py dict semantics)
+    // tool_calls: [dup (0), mid (1), dup (2)] -> order["dup"] = 2, order["mid"] = 1
+    // Results [dup, mid] should sort to [mid (1), dup (2)].
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"dup","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"mid","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"dup","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"tool","tool_call_id":"dup","content":"DUP_RES"},
+          {"role":"tool","tool_call_id":"mid","content":"MID_RES"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_mid_res = rout.find("MID_RES");
+    size_t p_dup_res = rout.find("DUP_RES");
+    CHECK(p_mid_res != std::string::npos && p_dup_res != std::string::npos && p_mid_res < p_dup_res);
+
+    // 3. Unmatched tool_use_id fallback to key 0 with stable relative ordering
+    // tool_calls: [c0 (0), c1 (1), c2 (2)]
+    // Results: [c2 (2), unkA (0), c0 (0), unkB (0), c1 (1)]
+    // Stable sort by key -> [unkA (0), c0 (0), unkB (0), c1 (1), c2 (2)]
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"c0","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"c2","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"tool","tool_call_id":"c2","content":"RES_C2"},
+          {"role":"tool","tool_call_id":"unkA","content":"RES_UNKA"},
+          {"role":"tool","tool_call_id":"c0","content":"RES_C0"},
+          {"role":"tool","tool_call_id":"unkB","content":"RES_UNKB"},
+          {"role":"tool","tool_call_id":"c1","content":"RES_C1"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_ua = rout.find("RES_UNKA");
+    size_t p_c0 = rout.find("RES_C0");
+    size_t p_ub = rout.find("RES_UNKB");
+    size_t p_c1 = rout.find("RES_C1");
+    size_t p_c2 = rout.find("RES_C2");
+    CHECK(p_ua != std::string::npos && p_c0 != std::string::npos && p_ub != std::string::npos &&
+          p_c1 != std::string::npos && p_c2 != std::string::npos);
+    CHECK(p_ua < p_c0 && p_c0 < p_ub && p_ub < p_c1 && p_c1 < p_c2);
+
+    // 4. Intermediate assistant message with empty/missing tool_calls leaves prior order intact
+    CHECK(json::parse(
+        R"({"messages":[
+          {"role":"assistant","content":"","tool_calls":[
+            {"id":"a1","type":"function","function":{"name":"f","arguments":"{}"}},
+            {"id":"a2","type":"function","function":{"name":"f","arguments":"{}"}}
+          ]},
+          {"role":"assistant","content":"thinking","tool_calls":[]},
+          {"role":"tool","tool_call_id":"a2","content":"RES_A2"},
+          {"role":"tool","tool_call_id":"a1","content":"RES_A1"}
+        ]})",
+        req));
+    CHECK(chat::format_request(req, rout, &rerr));
+    size_t p_a1 = rout.find("RES_A1");
+    size_t p_a2 = rout.find("RES_A2");
+    CHECK(p_a1 != std::string::npos && p_a2 != std::string::npos && p_a1 < p_a2);
+
+    // 5. Large adversarial tool_calls and reversed tool_results (O(M + K log K), not O(K log K * M))
+    {
+      constexpr int kN = 10000;
+      json::Value tcs = json::Value::array();
+      tcs.arr().reserve(kN);
+      for (int i = 0; i < kN; i++) {
+        json::Value fn = json::Value::object();
+        fn.set("name", json::Value("f"));
+        fn.set("arguments", json::Value("{}"));
+        json::Value tc = json::Value::object();
+        tc.set("id", json::Value("id_" + std::to_string(i)));
+        tc.set("type", json::Value("function"));
+        tc.set("function", std::move(fn));
+        tcs.push_back(std::move(tc));
+      }
+      json::Value asst = json::Value::object();
+      asst.set("role", json::Value("assistant"));
+      asst.set("content", json::Value(""));
+      asst.set("tool_calls", std::move(tcs));
+
+      json::Value msgs_arr = json::Value::array();
+      msgs_arr.arr().reserve(kN + 1);
+      msgs_arr.push_back(std::move(asst));
+      for (int i = kN - 1; i >= 0; i--) {
+        json::Value tm = json::Value::object();
+        tm.set("role", json::Value("tool"));
+        tm.set("tool_call_id", json::Value("id_" + std::to_string(i)));
+        tm.set("content", json::Value("R_" + std::to_string(i) + "_E"));
+        msgs_arr.push_back(std::move(tm));
+      }
+      json::Value big_req = json::Value::object();
+      big_req.set("messages", std::move(msgs_arr));
+
+      Timer timer;
+      CHECK(chat::format_request(big_req, rout, &rerr));
+      double ms_elapsed = timer.ms();
+      // Verify first, middle, and last tool results are sorted in ascending order
+      size_t p_first = rout.find("R_0_E");
+      size_t p_mid2 = rout.find("R_5000_E");
+      size_t p_last = rout.find("R_9999_E");
+      CHECK(p_first != std::string::npos && p_mid2 != std::string::npos && p_last != std::string::npos);
+      CHECK(p_first < p_mid2 && p_mid2 < p_last);
+      CHECK(ms_elapsed < 5000.0);
+    }
+
+    // 6. Merging many tool messages into a user message with many extra keys (O(T + U), not O(T * U))
+    {
+      constexpr int kKeys = 5000;
+      constexpr int kTools = 5000;
+      json::Value u = json::Value::object();
+      u.set("role", json::Value("user"));
+      u.set("content", json::Value("BASE_USER"));
+      for (int i = 0; i < kKeys; i++) u.set("k" + std::to_string(i), json::Value(i));
+
+      json::Value msgs_arr = json::Value::array();
+      msgs_arr.arr().reserve(kTools + 1);
+      msgs_arr.push_back(std::move(u));
+      for (int i = 0; i < kTools; i++) {
+        json::Value tm = json::Value::object();
+        tm.set("role", json::Value("tool"));
+        tm.set("tool_call_id", json::Value("t" + std::to_string(i)));
+        tm.set("content", json::Value("TM_" + std::to_string(i) + "_Z"));
+        msgs_arr.push_back(std::move(tm));
+      }
+      json::Value merge_req = json::Value::object();
+      merge_req.set("messages", std::move(msgs_arr));
+
+      Timer timer;
+      CHECK(chat::format_request(merge_req, rout, &rerr));
+      double ms_elapsed = timer.ms();
+      size_t p_u = rout.find("BASE_USER");
+      size_t p_t0 = rout.find("TM_0_Z");
+      size_t p_tlast = rout.find("TM_4999_Z");
+      CHECK(p_u != std::string::npos && p_t0 != std::string::npos && p_tlast != std::string::npos);
+      CHECK(p_u < p_t0 && p_t0 < p_tlast);
+      // All tool messages merged into the single user turn (only one <｜User｜> header)
+      size_t first_user_hdr = rout.find("<｜User｜>");
+      CHECK(first_user_hdr != std::string::npos);
+      CHECK(rout.find("<｜User｜>", first_user_hdr + 1) == std::string::npos);
+      CHECK(ms_elapsed < 5000.0);
+    }
+
+    // 7. User message with task prevents subsequent user merge, but allows tool merge
+    {
+      CHECK(json::parse(
+          R"({"messages":[
+            {"role":"user","content":"TASK_U","task":"my_task"},
+            {"role":"tool","tool_call_id":"x","content":"TOOL_MERGED"},
+            {"role":"user","content":"NEXT_U"}
+          ]})",
+          req));
+      CHECK(chat::format_request(req, rout, &rerr));
+      size_t u1 = rout.find("<｜User｜>");
+      size_t u2 = rout.find("<｜User｜>", u1 + 1);
+      CHECK(u1 != std::string::npos && u2 != std::string::npos);
+      size_t p_tm = rout.find("TOOL_MERGED");
+      size_t p_nu = rout.find("NEXT_U");
+      CHECK(p_tm != std::string::npos && p_nu != std::string::npos);
+      CHECK(u1 < p_tm && p_tm < u2 && u2 < p_nu);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
