@@ -5,20 +5,54 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
 static inline uint8_t pat(uint64_t x) { x ^= x >> 7; x *= 0x9E3779B97F4A7C15ULL; return (uint8_t)(x >> 56); }
+
+namespace ms {
+struct EngramFetcherTestPeer {
+  static constexpr size_t stripe_align() { return alignof(EngramFetcher::Stripe); }
+  static constexpr size_t stripe_size() { return sizeof(EngramFetcher::Stripe); }
+  static uintptr_t stripes_addr(const EngramFetcher& f) { return reinterpret_cast<uintptr_t>(f.stripes_.get()); }
+  static void set_stripe_clock(EngramFetcher& f, size_t stripe, uint32_t v) { f.stripes_[stripe].clock = v; }
+  static void put(EngramFetcher& f, uint64_t row, const char* data) { f.cache_put(row, data); }
+  static void clear_cache(EngramFetcher& f) {
+    for (int i = 0; i < EngramFetcher::kStripes; i++) f.stripes_[i].mu.lock();
+    std::fill(f.keys_.begin(), f.keys_.end(), 0);
+    for (int i = 0; i < EngramFetcher::kStripes; i++) f.stripes_[i].mu.unlock();
+  }
+};
+}  // namespace ms
+
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> prev;
+  ScopedEnv(const char* n, const char* v) : name(n) {
+    if (const char* cur = getenv(n)) prev = std::string(cur);
+    if (v) setenv(n, v, 1);
+    else unsetenv(n);
+  }
+  ~ScopedEnv() {
+    if (prev) setenv(name.c_str(), prev->c_str(), 1);
+    else unsetenv(name.c_str());
+  }
+};
 
 int main() {
   const uint32_t RB = 144; const uint64_t NR = 200000, BASE = 192;
@@ -122,6 +156,161 @@ int main() {
       threw = true;
     }
     CHECK(threw, "zero row_bytes throws");
+  }
+  // exact cache_sets() for 144 B (IQ4_NL) and 272 B (Q8_0) rows, MACSEEK_ENGRAM_CACHE_OPT rollback,
+  // 128-byte Stripe alignment, and sub-set budget disabling
+  {
+    static_assert(ms::EngramFetcherTestPeer::stripe_align() == 128, "Stripe must be 128-byte aligned");
+    static_assert(ms::EngramFetcherTestPeer::stripe_size() % 128 == 0, "Stripe size must be a multiple of 128 bytes");
+
+    {
+      ScopedEnv g("MACSEEK_ENGRAM_CACHE_OPT", nullptr);
+      CHECK(ms::EngramOptions::from_env().cache_opt == true, "MACSEEK_ENGRAM_CACHE_OPT default true");
+      ScopedEnv g0("MACSEEK_ENGRAM_CACHE_OPT", "0");
+      CHECK(ms::EngramOptions::from_env().cache_opt == false, "MACSEEK_ENGRAM_CACHE_OPT=0 rollback");
+      ScopedEnv g1("MACSEEK_ENGRAM_CACHE_OPT", "1");
+      CHECK(ms::EngramOptions::from_env().cache_opt == true, "MACSEEK_ENGRAM_CACHE_OPT=1 enabled");
+    }
+
+    const uint32_t row_sizes[2] = {144, 272};
+    const size_t budgets[2] = {2ull << 20, 4ull << 20};
+    for (uint32_t rb : row_sizes) {
+      for (size_t budget : budgets) {
+        const size_t expect_exact = budget / (8ull * rb);
+        size_t expect_pow2 = 1;
+        while (expect_pow2 * 2 <= expect_exact) expect_pow2 *= 2;
+
+        ms::EngramOptions o_opt;
+        o_opt.threads = 1; o_opt.cache_bytes = budget; o_opt.cache_opt = true;
+        ms::EngramFetcher f_opt(fd, BASE, rb, NR, o_opt);
+        CHECK(f_opt.cache_sets() == expect_exact, "exact cache_sets rb=%u budget=%zu: got %zu != %zu",
+              rb, budget, f_opt.cache_sets(), expect_exact);
+        CHECK(f_opt.cache_sets() * 8ull * rb <= budget, "exact allocation within cache_bytes");
+        CHECK(f_opt.cache_sets() > expect_pow2, "exact cache_sets exceeds pow2 for rb=%u", rb);
+        CHECK((ms::EngramFetcherTestPeer::stripes_addr(f_opt) % 128) == 0, "stripes_ 128-byte aligned");
+
+        ScopedEnv rollback_env("MACSEEK_ENGRAM_CACHE_OPT", "0");
+        ms::EngramOptions o_old = ms::EngramOptions::from_env();
+        o_old.threads = 1; o_old.cache_bytes = budget;
+        CHECK(o_old.cache_opt == false, "rollback option parsed from env");
+        ms::EngramFetcher f_old(fd, BASE, rb, NR, o_old);
+        CHECK(f_old.cache_sets() == expect_pow2, "rollback cache_sets rb=%u budget=%zu: got %zu != %zu",
+              rb, budget, f_old.cache_sets(), expect_pow2);
+
+        // Bit-exact cached row bytes for both 144 B and 272 B rows in both opt and rollback modes
+        std::vector<char> in(rb), out(rb, 0);
+        for (uint64_t r : {0ull, 1ull, 42ull, 99999ull}) {
+          for (uint32_t j = 0; j < rb; j++) in[j] = (char)pat(r * 1000 + j);
+          ms::EngramFetcherTestPeer::put(f_opt, r, in.data());
+          std::fill(out.begin(), out.end(), 0);
+          CHECK(f_opt.cached(r, out.data()) && memcmp(in.data(), out.data(), rb) == 0,
+                "opt bit-exact cached row rb=%u row=%llu", rb, (unsigned long long)r);
+
+          ms::EngramFetcherTestPeer::put(f_old, r, in.data());
+          std::fill(out.begin(), out.end(), 0);
+          CHECK(f_old.cached(r, out.data()) && memcmp(in.data(), out.data(), rb) == 0,
+                "rollback bit-exact cached row rb=%u row=%llu", rb, (unsigned long long)r);
+        }
+      }
+
+      // Edge case: cache_bytes < 8 * row_bytes keeps n_sets_ == 0 and disables caching cleanly
+      ms::EngramOptions o_tiny;
+      o_tiny.threads = 1; o_tiny.cache_bytes = 8ull * rb - 1; o_tiny.cache_opt = true;
+      ms::EngramFetcher f_tiny(fd, BASE, rb, NR, o_tiny);
+      CHECK(f_tiny.cache_sets() == 0, "sub-set budget disables cache for rb=%u", rb);
+      std::vector<char> row_buf(rb, 0x5A), out_buf(rb, 0);
+      ms::EngramFetcherTestPeer::put(f_tiny, 7, row_buf.data());
+      CHECK(!f_tiny.cached(7, out_buf.data()), "disabled cache never hits");
+      ms::EngramFetcherTestPeer::clear_cache(f_tiny);
+
+      ms::EngramOptions o_one;
+      o_one.threads = 1; o_one.cache_bytes = 8ull * rb; o_one.cache_opt = true;
+      ms::EngramFetcher f_one(fd, BASE, rb, NR, o_one);
+      CHECK(f_one.cache_sets() == 1, "exact 1-set budget yields cache_sets()==1 for rb=%u", rb);
+    }
+  }
+  // LRU eviction across uint32_t per-stripe clock wraparound (UINT32_MAX -> 0)
+  for (bool cache_opt : {true, false}) {
+    const uint32_t rb = 144;
+    ms::EngramOptions o;
+    o.threads = 1;
+    o.cache_bytes = 8ull * rb;   // n_sets_ == 1 -> all rows map to set 0, stripe 0
+    o.cache_opt = cache_opt;
+    ms::EngramFetcher f(fd, BASE, rb, NR, o);
+    CHECK(f.cache_sets() == 1, "clock-wrap test single set (opt=%d)", (int)cache_opt);
+    ms::EngramFetcherTestPeer::set_stripe_clock(f, 0, std::numeric_limits<uint32_t>::max() - 2);
+
+    auto make_row = [&](uint64_t r) {
+      std::vector<char> buf(rb);
+      for (uint32_t j = 0; j < rb; j++) buf[j] = (char)pat(0xABCD0000ULL + r * 257 + j);
+      return buf;
+    };
+    // Insert 8 rows across UINT32_MAX wrap: ages become MAX-1, MAX, 0, 1, 2, 3, 4, 5
+    for (uint64_t r = 0; r < 8; r++) {
+      auto buf = make_row(r);
+      ms::EngramFetcherTestPeer::put(f, r, buf.data());
+    }
+    // Touch row 0 -> age becomes 6, leaving row 1 (age UINT32_MAX) as the true LRU entry
+    std::vector<char> out(rb, 0);
+    auto r0 = make_row(0);
+    CHECK(f.cached(0, out.data()) && memcmp(out.data(), r0.data(), rb) == 0,
+          "clock-wrap hit row 0 (opt=%d)", (int)cache_opt);
+    // Insert row 8 -> now=7; wrap-safe age(row 1)=8 > age(row 2)=7 -> row 1 must be evicted
+    auto r8 = make_row(8);
+    ms::EngramFetcherTestPeer::put(f, 8, r8.data());
+
+    CHECK(!f.cached(1, out.data()), "clock-wrap evicts true LRU row 1 (opt=%d)", (int)cache_opt);
+    for (uint64_t r : {0ull, 2ull, 3ull, 4ull, 5ull, 6ull, 7ull, 8ull}) {
+      auto expect = make_row(r);
+      std::fill(out.begin(), out.end(), 0);
+      CHECK(f.cached(r, out.data()) && memcmp(out.data(), expect.data(), rb) == 0,
+            "clock-wrap retains bit-exact row %llu (opt=%d)", (unsigned long long)r, (int)cache_opt);
+    }
+  }
+  // 16-thread concurrent cached() and cache_put() stress test
+  {
+    const uint32_t rb = 144;
+    ms::EngramOptions o;
+    o.threads = 4;
+    o.cache_bytes = 256ull << 10;   // 227 exact sets (non-power-of-two)
+    o.cache_opt = true;
+    ms::EngramFetcher f(fd, BASE, rb, NR, o);
+    CHECK(f.cache_sets() == (256ull << 10) / (8ull * rb), "stress exact sets");
+
+    constexpr int kThreads = 16;
+    constexpr int kIters = 4000;
+    constexpr uint64_t kRowSpace = 512;
+    std::vector<std::vector<char>> table(kRowSpace, std::vector<char>(rb));
+    for (uint64_t r = 0; r < kRowSpace; r++)
+      for (uint32_t j = 0; j < rb; j++)
+        table[r][j] = (char)pat(0x13579ULL + r * 513 + j);
+
+    std::atomic<int> bad_bytes{0};
+    std::atomic<uint64_t> total_hits{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; tid++) {
+      workers.emplace_back([&, tid]() {
+        std::mt19937_64 trng(1000 + (uint64_t)tid * 97);
+        std::vector<char> out(rb);
+        for (int it = 0; it < kIters; it++) {
+          uint64_t r = trng() % kRowSpace;
+          if ((it & 3) == 0) {
+            ms::EngramFetcherTestPeer::put(f, r, table[r].data());
+          } else if (f.cached(r, out.data())) {
+            total_hits.fetch_add(1, std::memory_order_relaxed);
+            if (memcmp(out.data(), table[r].data(), rb) != 0)
+              bad_bytes.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            ms::EngramFetcherTestPeer::put(f, r, table[r].data());
+          }
+          if (tid == 0 && it == kIters / 2) ms::EngramFetcherTestPeer::clear_cache(f);
+        }
+      });
+    }
+    for (auto& th : workers) th.join();
+    CHECK(bad_bytes.load() == 0, "16-thread stress bit-exact hits (bad=%d)", bad_bytes.load());
+    CHECK(total_hits.load() > 0, "16-thread stress recorded cache hits (%llu)", (unsigned long long)total_hits.load());
   }
   close(fd);
   unlink(path.c_str());

@@ -17,6 +17,7 @@ namespace ms {
 
 struct PrefetchEnvConfig {
   bool slot_auto = false;
+  bool count_inflight = false;
   uint64_t large_slot_bytes = 12ull << 20;
   std::optional<int> pred_k;
   std::optional<int> pred_max_miss;
@@ -39,6 +40,7 @@ struct PrefetchEnvConfig {
   static PrefetchEnvConfig from_env() {
     PrefetchEnvConfig c;
     c.slot_auto = env_int("MACSEEK_PF_SLOT_AUTO", 0) != 0;
+    c.count_inflight = env_int("MACSEEK_PF_COUNT_INFLIGHT", 0) != 0;
     const double mb = env_f("MACSEEK_PF_LARGE_SLOT_MB", 12.0);
     c.large_slot_bytes = mb > 0.0 ? (uint64_t)(mb * (1024.0 * 1024.0)) : 0ull;
     c.pred_k = opt_env_int("MACSEEK_PRED_K");

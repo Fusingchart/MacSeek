@@ -270,7 +270,7 @@ void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos, bool skip_tail_bar,
   }
   // ---- router (+ next-layer expert prediction: logits only) ----
   if (!sk(c, kSkipRouter)) {
-    static const bool use_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    static const bool use_bf16 = env_bool("MACSEEK_ROUTER_BF16", true);
     const bool bf16 = use_bf16 && (bool)L.gate_inp_bf16;
     arch::encode_router_fused(e, B.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, B.rids, B.rw, asc, bf16);
   }

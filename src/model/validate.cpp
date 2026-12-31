@@ -43,6 +43,19 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) +
                   " (supported: F32, BF16)");
     }
+    if (t->n_dims != 2 || t->ne[0] != 5120 || t->ne[1] != 384) {
+      return fail("invalid router tensor shape for '" + t->name + "': expected [5120, 384], got " +
+                  std::to_string(t->n_dims) + "D [" + std::to_string(t->ne[0]) + ", " +
+                  std::to_string(t->ne[1]) + "]");
+    }
+    return true;
+  };
+  auto check_bias = [&](const TensorInfo* t) -> bool {
+    if (!check_f32(t)) return false;
+    if (t->nelements() < 384) {
+      return fail("invalid router bias shape for '" + t->name + "': got " + std::to_string(t->nelements()) +
+                  " elements (expected >= 384)");
+    }
     return true;
   };
   auto check_idx_k = [&](const TensorInfo* t) -> bool {
@@ -85,8 +98,8 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
   };
   static constexpr const char* kReqF32[] = {
       "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-      "attn_sinks.weight",     "exp_probs_b.bias",     "hc_attn_fn.weight",    "hc_attn_scale.weight",
-      "hc_attn_base.weight",   "hc_ffn_fn.weight",     "hc_ffn_scale.weight",  "hc_ffn_base.weight",
+      "attn_sinks.weight",     "hc_attn_fn.weight",    "hc_attn_scale.weight", "hc_attn_base.weight",
+      "hc_ffn_fn.weight",      "hc_ffn_scale.weight",  "hc_ffn_base.weight",
   };
 
   const Config cfg;
@@ -98,7 +111,8 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
       if (!check_role(ln(l, s), true, check_f32)) return false;
     }
     if (!check_role(ln(l, "ffn_gate_inp.weight"), true, check_router)) return false;
-    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
+    if (!check_role(ln(l, "exp_probs_b.bias"), true, check_bias)) return false;
+    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_bias)) return false;
 
     const bool kvsrc = cfg.is_kv_source(l);
     const bool idxsrc = cfg.is_index_source(l);

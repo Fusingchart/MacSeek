@@ -24,6 +24,7 @@
 #include "kernels/quant.hpp"
 #include "model/dec_layer.hpp"
 #include "model/engram_hash.hpp"
+#include "model/prefill_fuse.hpp"
 #include "store/engram.hpp"
 #include "store/experts.hpp"
 #include "store/prefetch_policy.hpp"
@@ -337,7 +338,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
      // Only widen BF16 router weights to F32 if the user explicitly disables BF16 routing (MACSEEK_ROUTER_BF16=0).
     const int R = 384, C = 5120, nb = C / 32;
     const size_t n_el = (size_t)R * (size_t)C;
-    const bool router_bf16_en = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    const bool router_bf16_en = env_bool("MACSEEK_ROUTER_BF16", true);
     int n_bf16 = 0;
     std::vector<int> f32_layers;
     std::vector<const uint32_t*> f32_srcs;
@@ -414,8 +415,14 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
     std::vector<const void*> layer_srcs((size_t)cfg_.n_layers, nullptr);
     std::vector<uint8_t> layer_bf16((size_t)cfg_.n_layers, 0);
     for (int l = 0; l < cfg_.n_layers; l++) {
-      layer_srcs[l] = P.L[l].gate_inp.b.cpu();
-      layer_bf16[l] = P.L[l].gate_inp.t == QType::BF16 ? 1 : 0;
+      const W& gi = P.L[l].gate_inp;
+      if (gi.rows != R || gi.cols != C || (gi.t != QType::F32 && gi.t != QType::BF16)) {
+        fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d] or type %s on layer %d\n",
+                gi.rows, gi.cols, q::type_name(gi.t), l);
+        abort();
+      }
+      layer_srcs[l] = gi.b.cpu();
+      layer_bf16[l] = gi.t == QType::BF16 ? 1 : 0;
     }
     router_quantize_pred_mixed(layer_srcs.data(), layer_bf16.data(), (uint8_t*)all.cpu(), cfg_.n_layers, R, C, pred_q4,
                                parallel_router_init);
@@ -426,10 +433,16 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   }
 
   // engram hashing
+  const TensorInfo& pe = (engram_g_ ? *engram_g_ : *g_).at("per_layer_token_embd.weight");
+  if (pe.n_dims != 2 || pe.ne[1] <= 0) {
+    fprintf(stderr, "macseek: invalid per_layer_token_embd.weight shape (%dD [%lld, %lld])\n",
+            pe.n_dims, (long long)pe.ne[0], (long long)pe.ne[1]);
+    abort();
+  }
   ehp_ = std::make_unique<EngramHashParams>();
   if (!ehp_->init(g_->get_arr_i64("deepseek41.engram.token_map"), g_->get_i64("deepseek41.engram.pad_token_id", 2),
                   g_->get_arr_i64("deepseek41.ple.layer_multipliers"), g_->get_arr_i64("deepseek41.ple.head_vocab_sizes"),
-                  g_->get_arr_i64("deepseek41.ple.head_offsets"))) {
+                  g_->get_arr_i64("deepseek41.ple.head_offsets"), (uint64_t)pe.ne[1], (uint64_t)cfg_.vocab)) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());
@@ -533,39 +546,20 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
-  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
-  const uint64_t planned = gb_to_bytes(env_f("MACSEEK_PLANNED_GB", 2.0));  // lazy prefill scratch + transients
-  const uint64_t headroom = gb_to_bytes(env_f("MACSEEK_HEADROOM_GB", 3.0));
-  const uint64_t gpu_margin = gb_to_bytes(env_f("MACSEEK_GPU_MARGIN_GB", 1.0));
-  const uint64_t explicit_cap = gb_to_bytes(env_f("MACSEEK_ARENA_CAP_GB", auto_arena ? 0.0 : 45.5));
-  const uint64_t explicit_gpu_budget = gb_to_bytes(env_f("MACSEEK_GPU_BUDGET_GB", auto_arena ? 0.0 : 60.0));
-  const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
-  const uint64_t explicit_arena = o.arena_gb > 0.0 ? gb_to_bytes(o.arena_gb) : gb_to_bytes(env_arena_gb);
   const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
   const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
 
-  ArenaBudgetRequest breq;
-  breq.recommended_working_set = rec_ws;
-  breq.planned_other = planned;
-  breq.headroom = headroom;
-  breq.gpu_margin = gpu_margin;
-  breq.explicit_cap = explicit_cap;
-  breq.explicit_gpu_budget = explicit_gpu_budget;
-  breq.explicit_arena = explicit_arena;
-  breq.model_working_set = model_ws;
-  breq.auto_arena = auto_arena;
-
   // memory freed by a process that just exited takes a moment to show up: settle only if host RAM is the bottleneck
   MemStatus ms0 = mem_status();
-  breq.mem = ms0;
+  ArenaBudgetRequest breq = arena_budget_request_from_env(ms0, rec_ws, model_ws, o.arena_gb);
   ArenaBudgetResult budget = compute_arena_budget(breq);
   if (budget.host_clamped) {
     SettleConfig sc;
-    sc.planned = planned;
-    sc.headroom = headroom;
-    uint64_t settle_cap = auto_arena ? explicit_cap : (explicit_cap > 0 ? explicit_cap : kLegacyArenaCapBytes);
-    if (auto_arena && model_ws > 0) {
+    sc.planned = breq.planned_other;
+    sc.headroom = breq.headroom;
+    uint64_t settle_cap =
+        breq.auto_arena ? breq.explicit_cap : (breq.explicit_cap > 0 ? breq.explicit_cap : kLegacyArenaCapBytes);
+    if (breq.auto_arena && model_ws > 0) {
       settle_cap = settle_cap > 0 ? std::min(settle_cap, model_ws) : model_ws;
     }
     if (settle_cap == 0) {
@@ -583,7 +577,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
+            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
             model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
@@ -1014,8 +1008,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   // Attention side of layer l for this call: hc boundary (+engram), attention, hc boundary into the FFN, router,
   // and zeroing of `sub` (the MoE accumulates into it). Encodes into E; no commit.
   static const bool dbg_on = getenv("MACSEEK_DBG_DUMP") != nullptr;
+  static const bool dbg_pf_on = getenv("MACSEEK_DBG_PF") != nullptr;
+  static const PrefillFuseOpts pf_fuse = PrefillFuseOpts::from_env();
+  static const bool pf_x16 = env_int("MACSEEK_PF_X16", 1) != 0;
   auto dbg_pt = [&](Enc& E, int l, int pt, Buffer src, uint32_t cnt) {   // diagnostics: checkpoint inside layers 0..2
-    static const bool dbg_pf_on = getenv("MACSEEK_DBG_PF") != nullptr;
     if (!((dbg_on && n == 1) || (dbg_pf_on && n > 1)) || l > 2) return;
     static void* pso_dbg = Device::get().pipeline("dbg_copy");
     E.barrier();
@@ -1025,6 +1021,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   auto encode_attn_side = [&](Enc& E, int l) {
     if (use_dmod) { encode_dec_attn_side(E, dctx, l, start); return; }
     LayerW& L = P.L[l];
+    const bool fuse_hc_x16 = pf_fuse.hc_norm && pf_x16 && n > mvn_max();
+    const Buffer x16_att = P.aout.sub(0, (size_t)n * 5120 * 2);
     // ---- hyper-connection boundary into attention (+ engram) ----
     if (cfg_.is_engram(l)) {
       if (lazy_ekv) {
@@ -1049,24 +1047,29 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       Buffer kvb = l == cfg_.engram_layers[0] ? ekv_l[0] : ekv_l[1];
       arch::encode_engram_gate(E, h, kvb, L.engram_gate.b, n, P.asc, {}, has_vl ? P.vl_mask : Buffer{}); E.barrier();
       arch::HcStep c; c.h_in = h; c.h_out = h; c.mix_prev = P.mixF; c.fn = L.hc_attn_fn.b; c.scale = L.hc_attn_scale.b;
-      c.base = L.hc_attn_base.b; c.mix_out = P.mixA; c.norm_w = L.attn_norm.b; c.x_out = P.x; c.n = n;
+      c.base = L.hc_attn_base.b; c.mix_out = P.mixA; c.norm_w = L.attn_norm.b;
+      if (fuse_hc_x16) { c.x_out = dbg_pf_on ? P.x : Buffer{}; c.x_out16 = x16_att; }
+      else { c.x_out = P.x; }
+      c.n = n;
       arch::encode_hc_step(E, c, P.asc); E.barrier();
     } else {
       if (l == 0) { dbg_pt(E, 0, 3, h, 20480); dbg_pt(E, 0, 4, P.mixF, 24); }
       arch::HcStep a; a.h_in = h; a.h_out = h; if (l > 0) a.x_sub = P.sub; a.mix_prev = P.mixF;
       a.fn = L.hc_attn_fn.b; a.scale = L.hc_attn_scale.b; a.base = L.hc_attn_base.b; a.mix_out = P.mixA;
-      a.norm_w = L.attn_norm.b; a.x_out = P.x; a.n = n;
+      a.norm_w = L.attn_norm.b;
+      if (fuse_hc_x16) { a.x_out = dbg_pf_on ? P.x : Buffer{}; a.x_out16 = x16_att; }
+      else { a.x_out = P.x; }
+      a.n = n;
       arch::encode_hc_step(E, a, P.asc); E.barrier();
     }
     dbg_pt(E, l, 0, P.x, 5120);
     // ---- attention projections ----
     const bool kvsrc = cfg_.is_kv_source(l), idxsrc = cfg_.is_index_source(l);
-    static const bool pf_x16 = env_int("MACSEEK_PF_X16", 1) != 0;
     if (pf_x16 && n > mvn_max()) {
       // Convert P.x once into dead P.aout scratch (40 MB vs 512 MB; P.aout unused until attn::encode_layer below)
       // instead of 2-5x via linear()->encode_matmul's shared mm_scratch + barriers.
-      const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
-      q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier();
+      const Buffer x16 = x16_att;
+      if (!fuse_hc_x16) { q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier(); }
       q::MatmulHItem grp_a[5];
       int na = 0;
       grp_a[na++] = {L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa};
@@ -1078,9 +1081,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (idxsrc) grp_a[na++] = {L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw};
       q::encode_matmul_h_batch(E, grp_a, na, n);
       E.barrier();
-      arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
       const Buffer qrn16 = P.aout.sub(0, (size_t)n * 1280 * 2);
-      q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
+      if (pf_fuse.hc_norm) {
+        arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, qrn16, n, 1280, cfg_.norm_eps, 0, 0, true); E.barrier();
+      } else {
+        arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
+        q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
+      }
       q::MatmulHItem grp_b[2];
       int nb = 0;
       grp_b[nb++] = {L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q};
@@ -1112,6 +1119,21 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (n == 1) q::encode_matvec(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, oa_use, false, 8);
       else q::encode_matvec_n(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, oa_use, n, false, 8);
       E.barrier();
+      linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
+    } else if (pf_fuse.woa) {
+      q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
+      const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
+      q::MatmulHItem grp_c[8];
+      for (int g = 0; g < 8; g++)
+        grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
+                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    oa_use.sub((size_t)g * 1024 * 2, (size_t)n * 8192 * 2 - (size_t)g * 1024 * 2),
+                    false, 32768, 8192, true};
+      q::encode_matmul_h_batch(E, grp_c, 8, n);
+      E.barrier();
+      q::encode_matmul_h(E, L.o_b.t, L.o_b.b, L.o_b.rows, L.o_b.cols,
+                         oa_use.sub(0, (size_t)n * 8192 * 2), P.sub, n);
+      E.barrier();
     } else {
       q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
@@ -1126,8 +1148,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, oa_use); e->set_bytes(2, a4, sizeof a4);
       e->dispatch_threads(1024 / 4, n, 8, 64, 1, 1);
       E.barrier();
+      linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
     }
-    linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
     dbg_pt(E, l, 7, P.sub, 5120);
     // ---- hyper-connection boundary into the FFN ----
     {
@@ -1150,8 +1172,24 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
     }
     else {
-      linear(E, L.gate_inp, P.x, P.rlog, n);
-      if (pf_pred && n >= pf_prefetch_min && l + 1 < cfg_.n_layers) linear(E, P.L[l + 1].gate_inp, P.x, P.plog_n, n);
+      const bool do_pf_pred = pf_pred && n >= pf_prefetch_min && l + 1 < cfg_.n_layers;
+      if (pf_fuse.router && n > mvn_max()) {
+        // Convert P.x once into dead P.aout scratch and share across L.gate_inp and P.L[l+1].gate_inp.
+        const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
+        q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120);
+        E.barrier();
+        q::MatmulHItem grp_r[2];
+        int nr = 0;
+        grp_r[nr++] = {L.gate_inp.t, L.gate_inp.b, L.gate_inp.rows, L.gate_inp.cols, x16, P.rlog};
+        if (do_pf_pred) {
+          const W& g1 = P.L[l + 1].gate_inp;
+          grp_r[nr++] = {g1.t, g1.b, g1.rows, g1.cols, x16, P.plog_n};
+        }
+        q::encode_matmul_h_batch(E, grp_r, nr, n);
+      } else {
+        linear(E, L.gate_inp, P.x, P.rlog, n);
+        if (do_pf_pred) linear(E, P.L[l + 1].gate_inp, P.x, P.plog_n, n);
+      }
       E.barrier();
       if (has_vl && L.bias_vl)
         arch::encode_router_topk_vl(E, P.rlog, L.bias.b, L.bias_vl.b, P.vl_mask, P.rids, P.rw, n);
@@ -1159,7 +1197,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         arch::encode_router_topk(E, P.rlog, L.bias.b, P.rids, P.rw, n);
     }
     E.barrier();
-    fill(E, P.sub, (size_t)n * 5120);  // MoE accumulates into sub (sub was consumed by the hc step above)
+    if (!(pf_fuse.moe_overwrite && !dec && n > mvn_max()))
+      fill(E, P.sub, (size_t)n * 5120);  // MoE accumulates into sub (sub was consumed by the hc step above)
   };
 
   const bool pipe = dec && env_int("MACSEEK_DEC_PIPE", 0) != 0;
@@ -1740,6 +1779,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         m.slot_of = P.route_dev[sb].sub((size_t)n * 6 * 8, (size_t)n * 6 * 4); m.k_per_token = 6;
         m.has_shared = gi == 0; m.t_shared = L.sh_gate.t; m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
         m.X = P.x; m.Y = P.sub; m.scratch = P.moe_scr[sb];
+        m.overwrite = pf_fuse.moe_overwrite && n > mvn_max() && gi == 0;
         q::encode_moe_prefill(eg, m);
         eg.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:pchain value:++pval]; });
         leases[gi].release_after(eg.cmdbuf());
@@ -1928,7 +1968,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   vtb += cfg_.n_layers;
   static const std::vector<Buffer> no_arena;
   const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
-  static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+  static const bool use_bf16_router = env_bool("MACSEEK_ROUTER_BF16", true);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
   static const PrefetchEnvConfig v_pf_env = PrefetchEnvConfig::from_env();
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);

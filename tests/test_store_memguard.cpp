@@ -401,6 +401,37 @@ void test_adaptive_settle() {
   }
 }
 
+void test_env_budget_request_defaults_and_opt_in() {
+  unsetenv("MACSEEK_AUTO_ARENA");
+  unsetenv("MACSEEK_ARENA_GB");
+  unsetenv("MACSEEK_ARENA_CAP_GB");
+  unsetenv("MACSEEK_GPU_BUDGET_GB");
+  unsetenv("MACSEEK_HEADROOM_GB");
+  unsetenv("MACSEEK_PLANNED_GB");
+  unsetenv("MACSEEK_GPU_MARGIN_GB");
+
+  MemStatus m128;
+  m128.total = gib(128.0);
+  m128.available = gib(110.0);
+  m128.self_footprint = gib(9.0);
+
+  // Default (MACSEEK_AUTO_ARENA=0): preserves legacy 45.5 GiB cap / 60.0 GiB GPU budget
+  auto req_def = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  CHECK(!req_def.auto_arena);
+  auto res_def = compute_arena_budget(req_def);
+  CHECK(res_def.arena_bytes == kLegacyArenaCapBytes);
+  CHECK(res_def.gpu_budget == kLegacyGpuBudgetBytes);
+
+  // Opt-in (MACSEEK_AUTO_ARENA=1): scales dynamically with Metal working set
+  setenv("MACSEEK_AUTO_ARENA", "1", 1);
+  auto req_opt = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  CHECK(req_opt.auto_arena);
+  CHECK(req_opt.explicit_cap == 0 && req_opt.explicit_gpu_budget == 0);
+  auto res_opt = compute_arena_budget(req_opt);
+  CHECK(approx_gib(res_opt.arena_bytes, 84.0));
+  unsetenv("MACSEEK_AUTO_ARENA");
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +442,7 @@ int main() {
   test_flag_precedence();
   test_expert_layout_working_set();
   test_adaptive_settle();
+  test_env_budget_request_defaults_and_opt_in();
   printf("test_store_memguard: ALL PASSED\n");
   return 0;
 }
