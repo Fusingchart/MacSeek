@@ -500,7 +500,178 @@ static int test_matvec_ref() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// 3. Portable CPU 0-ULP verification of single-unpack Block dot_b vs direct dot for Q4_K, Q3_K, and Q2_K
+// 3. Exhaustive 0-ULP bit-exact verification of branchless ALU replacements for Q1_0 and IQ2 sign LUTs
+// ----------------------------------------------------------------------------------------------------------------
+static inline uint32_t alu_iq2_sign_word(uint32_t s8, int word) {
+  const uint32_t b0 = (s8 >> (2 * word)) & 1u;
+  const uint32_t b1 = (s8 >> (2 * word + 1)) & 1u;
+  return (b0 << 15) | (b1 << 31);
+}
+
+static inline float alu_sign_xor_f32(float v, uint32_t bit) {
+  return bitsf(fbits(v) ^ ((bit & 1u) << 31));
+}
+
+static int test_q1_0_and_iq2_alu_lut_exact() {
+  int fails = 0;
+  printf("exhaustive ALU vs LUT 0-ULP verification (Q1_0 1024 words, IQ2 512 words, dot_raw):\n");
+
+  // 3a. Exhaustive Q_Q1_0_GRID_HALF_VALUES (all 256 byte entries = 1,024 uint32 words)
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    int bad = 0;
+    for (uint32_t q = 0; q < 256; q++) {
+      const uint32_t nq = ~q;
+      for (int w = 0; w < 4; w++) {
+        const uint16_t h0 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w)) & 1u) << 15));
+        const uint16_t h1 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w + 1)) & 1u) << 15));
+        const uint32_t got = (uint32_t)h0 | ((uint32_t)h1 << 16);
+        const uint32_t exp = kQ1_0GridH[4 * q + w];
+        if (got != exp) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_Q1_0_GRID_HALF_VALUES [q=%u w=%d]: got=0x%08x exp=0x%08x\n",
+                    q, w, got, exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "gridh-1024-words", 1024, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+
+    // Also verify FP32 sign-bit XOR on d matches d * float(half(gridh)) across edge-case scales
+    // (positive, negative, +0.0, -0.0, subnormal, max finite half).
+    const uint16_t edge_scales[6] = {0x3C00, 0xBC00, 0x0000, 0x8000, 0x0001, 0x7BFF};
+    int bad_deq = 0;
+    for (uint16_t dh : edge_scales) {
+      const float d = ref::fp16_to_f32(dh);
+      for (uint32_t q = 0; q < 256; q++) {
+        const uint32_t nq = ~q;
+        for (int j = 0; j < 8; j++) {
+          const uint32_t word = kQ1_0GridH[4 * q + (j >> 1)];
+          const uint16_t hh = (uint16_t)((word >> (16 * (j & 1))) & 0xFFFFu);
+          const float exp = d * ref::fp16_to_f32(hh);
+          const float got = alu_sign_xor_f32(d, nq >> j);
+          if (fbits(got) != fbits(exp)) {
+            if (bad_deq < 3) {
+              fprintf(stderr, "  MISMATCH Q1_0 deq sign-XOR [d=0x%04x q=%u j=%d]: got=0x%08x exp=0x%08x\n",
+                      dh, q, j, fbits(got), fbits(exp));
+            }
+            bad_deq++;
+          }
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "deq-sign-xor-edges", 6 * 256 * 8, bad_deq ? "MISMATCH" : "0-ULP exact");
+    fails += bad_deq ? 1 : 0;
+  }
+
+  // 3b. Exhaustive Q_IQ2_SIGNH_VALUES (all 128 7-bit indices = 512 uint32 words)
+  {
+    static const uint32_t kIQ2SignH[512] = {Q_IQ2_SIGNH_VALUES};
+    int bad = 0;
+    for (uint32_t s7 = 0; s7 < 128; s7++) {
+      const uint32_t s8 = s7 | (((uint32_t)__builtin_popcount(s7) & 1u) << 7);
+      const uint32_t w[4] = {
+          ((s8 & 1u) << 15) | ((s8 & 2u) << 30),
+          ((s8 & 4u) << 13) | ((s8 & 8u) << 28),
+          ((s8 & 16u) << 11) | ((s8 & 32u) << 26),
+          ((s8 & 64u) << 9) | ((s8 & 128u) << 24),
+      };
+      if (s8 != kSigns[s7]) bad++;
+      for (int k = 0; k < 4; k++) {
+        const uint32_t exp = kIQ2SignH[4 * s7 + k];
+        if (w[k] != exp || w[k] != alu_iq2_sign_word(s8, k)) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_IQ2_SIGNH_VALUES [s7=%u k=%d]: got=0x%08x exp=0x%08x\n",
+                    s7, k, w[k], exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "IQ2", "signh-512-words", 512, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+  }
+
+  // 3c. QB_Q1_0::deq and QB_Q1_0::dot_raw sign-XOR accumulation vs baseline LUT+FMA and ref::dequant_row
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    const int64_t n_blocks = 8;
+    const int64_t n = n_blocks * 128;
+    auto blocks = det_blocks(QType::Q1_0, n_blocks, 0xCAFEBABE1234ull);
+    std::vector<float> ref_w((size_t)n), alu_w((size_t)n);
+    ref::dequant_row(QType::Q1_0, blocks.data(), ref_w.data(), n);
+
+    // Deterministic activation vector including positive, negative, +0.0f, -0.0f, and subnormal values.
+    SplitMix64 rng(0x13579BDF2468ACE0ull);
+    std::vector<float> x((size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+      if (i % 32 == 0) x[(size_t)i] = 0.0f;
+      else if (i % 32 == 1) x[(size_t)i] = -0.0f;
+      else if (i % 32 == 2) x[(size_t)i] = bitsf(0x00000001u);  // smallest positive subnormal
+      else if (i % 32 == 3) x[(size_t)i] = bitsf(0x80000001u);  // smallest negative subnormal
+      else x[(size_t)i] = ((int)(rng.next() & 0xFFFF) - 32768) * 0.0009765625f;
+    }
+
+    int bad_dot = 0;
+    for (int64_t b = 0; b < n_blocks; b++) {
+      const uint8_t* p = blocks.data() + (size_t)b * 18;
+      uint16_t dh;
+      memcpy(&dh, p, 2);
+      const float d = ref::fp16_to_f32(dh);
+
+      // Verify QB_Q1_0::deq ALU across all 4 sub-blocks (32 elems each)
+      for (int sub = 0; sub < 4; sub++) {
+        uint32_t qs;
+        memcpy(&qs, p + 2 + 4 * sub, 4);
+        const uint32_t nq = ~qs;
+        for (int j = 0; j < 32; j++) {
+          alu_w[(size_t)(b * 128 + sub * 32 + j)] = alu_sign_xor_f32(d, nq >> j);
+        }
+
+        // Compare QB_Q1_0::dot_raw ALU path vs baseline LUT+FMA path with exact (acc.x+acc.y)+(acc.z+acc.w) order
+        const float* xr = x.data() + (size_t)(b * 128 + sub * 32);
+        float acc_alu[4] = {};
+        float acc_lut[4] = {};
+        for (int c = 0; c < 4; c++) {
+          const uint32_t w0 = kQ1_0GridH[4 * (qs & 0xFFu) + (c >> 1)];
+          const uint16_t h0 = (uint16_t)((w0 >> (16 * (c & 1))) & 0xFFFFu);
+          acc_lut[c] = ref::fp16_to_f32(h0) * xr[c];
+          acc_alu[c] = alu_sign_xor_f32(xr[c], nq >> c);
+        }
+        for (int k = 1; k < 8; k++) {
+          const uint32_t byte_val = (qs >> (8 * (k >> 1))) & 0xFFu;
+          const int half_off = (k & 1) * 2;
+          for (int c = 0; c < 4; c++) {
+            const uint32_t wk = kQ1_0GridH[4 * byte_val + half_off + (c >> 1)];
+            const uint16_t hk = (uint16_t)((wk >> (16 * (c & 1))) & 0xFFFFu);
+            acc_lut[c] = std::fma(ref::fp16_to_f32(hk), xr[4 * k + c], acc_lut[c]);
+            acc_alu[c] = acc_alu[c] + alu_sign_xor_f32(xr[4 * k + c], nq >> (4 * k + c));
+          }
+        }
+        const float dot_lut = d * ((acc_lut[0] + acc_lut[1]) + (acc_lut[2] + acc_lut[3]));
+        const float dot_alu = d * ((acc_alu[0] + acc_alu[1]) + (acc_alu[2] + acc_alu[3]));
+        if (fbits(dot_alu) != fbits(dot_lut)) {
+          if (bad_dot < 3) {
+            fprintf(stderr, "  MISMATCH Q1_0 dot_raw [b=%lld sub=%d]: alu=%.9g (0x%08x) lut=%.9g (0x%08x)\n",
+                    (long long)b, sub, dot_alu, fbits(dot_alu), dot_lut, fbits(dot_lut));
+          }
+          bad_dot++;
+        }
+      }
+    }
+    fails += check_exact(QType::Q1_0, alu_w.data(), ref_w.data(), n, "alu-deq-vs-ref");
+    printf("  %-8s %-24s n=%-5lld %s\n", "Q1_0", "dot_raw-alu-vs-lut", (long long)(n_blocks * 4),
+           bad_dot ? "MISMATCH" : "0-ULP exact");
+    fails += bad_dot ? 1 : 0;
+  }
+
+  return fails;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// 4. Portable CPU 0-ULP verification of single-unpack Block dot_b vs direct dot for Q4_K, Q3_K, and Q2_K
 //    (mirrors src/kernels/quant_blocks.h QB_Q4K / QB_Q3K / QB_Q2K and q_mv_b ks==1 / ks>1 reduction order)
 // ----------------------------------------------------------------------------------------------------------------
 struct Float4 { float x, y, z, w; };
@@ -820,6 +991,7 @@ int main() {
   fails += test_analytical_vectors();
   fails += test_golden_digests();
   fails += test_matvec_ref();
+  fails += test_q1_0_and_iq2_alu_lut_exact();
   fails += test_kquant_dot_b_exact();
   printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types 0-ULP bit-exact OK");
   return fails ? 1 : 0;
