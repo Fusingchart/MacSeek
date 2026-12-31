@@ -16,16 +16,20 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -739,6 +743,272 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// Backend that blocks in generate() until release() is called, counting total generate() invocations.
+class GateBackend : public server::Backend {
+ public:
+  explicit GateBackend(const tok::Tokenizer& tk) : tk_(tk), tok_a_(tk.find_token("A")) {}
+  std::string model_id() const override { return "gate-test"; }
+  server::Finish generate(const std::vector<int32_t>&, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      entered_ = true;
+      cv_.notify_all();
+      cv_.wait(lk, [&] { return released_; });
+    }
+    if (!emit(tok_a_)) return server::Finish::Cancelled;
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  void wait_entered() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(2000), [&] { return entered_; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void reset_gate() {
+    std::lock_guard<std::mutex> lk(mu_);
+    entered_ = false;
+    released_ = false;
+    generate_calls_.store(0, std::memory_order_relaxed);
+  }
+
+  std::atomic<int> generate_calls_{0};
+
+ private:
+  const tok::Tokenizer& tk_;
+  int32_t tok_a_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool released_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8a: Queued requests skip be_.generate() when server is stopping
+// ---------------------------------------------------------------------------------------------------------------
+void test_skip_prefill_on_shutdown(const tok::Tokenizer& tk) {
+  auto run_case = [&](const std::string& path, const std::string& body) {
+    GateBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 8;
+    cfg.worker_threads = 4;
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::thread t1([&] { (void)http_req(port, "POST", path, body, 3000); });
+    be.wait_entered();
+    CHECK_EQ(be.generate_calls_.load(), 1);
+
+    // Queue a second request behind gen_mu_.
+    std::thread t2([&] { (void)http_req(port, "POST", path, body, 3000); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    // Trigger shutdown while request 2 is waiting on gen_mu_, then release request 1.
+    std::thread stopper([&] { srv.stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    be.release();
+
+    stopper.join();
+    t1.join();
+    t2.join();
+
+    // Request 2 must have observed stopping_ after acquiring gen_mu_ and skipped be_.generate().
+    CHECK_EQ(be.generate_calls_.load(), 1);
+  };
+
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":false,"max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":true,"max_tokens":4})");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8b: Queued streaming requests skip be_.generate() if the SSE client disconnects while waiting on gen_mu_
+// ---------------------------------------------------------------------------------------------------------------
+void test_skip_prefill_on_sse_disconnect(const tok::Tokenizer& tk) {
+  auto run_case = [&](const std::string& path, const std::string& first_body, const std::string& stream_body) {
+    GateBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 8;
+    cfg.worker_threads = 4;
+    cfg.sse_keepalive_ms = 20;
+    cfg.sse_write_timeout_ms = 100;
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::thread t1([&] {
+      Resp r = http_req(port, "POST", path, first_body, 3000);
+      CHECK_EQ(r.status, 200);
+    });
+    be.wait_entered();
+    CHECK_EQ(be.generate_calls_.load(), 1);
+
+    // Connect a second streaming client, wait until SSE headers arrive (so it is queued on gen_mu_), then close.
+    int fd2 = connect_to(port);
+    CHECK(fd2 >= 0);
+    std::string req2 = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                       "Content-Type: application/json\r\nContent-Length: " +
+                       std::to_string(stream_body.size()) + "\r\n\r\n" + stream_body;
+    CHECK(server::send_all(fd2, req2.data(), req2.size(), 1000));
+    std::string hdr_buf;
+    auto deadline = SteadyClock::now() + std::chrono::milliseconds(2000);
+    while (hdr_buf.find("\r\n\r\n") == std::string::npos && SteadyClock::now() < deadline) {
+      struct pollfd pfd{};
+      pfd.fd = fd2;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 50) > 0) {
+        char tmp[1024];
+        ssize_t k = ::recv(fd2, tmp, sizeof tmp, 0);
+        if (k <= 0) break;
+        hdr_buf.append(tmp, (size_t)k);
+      }
+    }
+    CHECK(hdr_buf.find("200 OK") != std::string::npos);
+    ::close(fd2);
+
+    // Give SseWriter keepalive loop time to detect the closed peer socket and mark failed_.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    be.release();
+    t1.join();
+    // Wait briefly so worker 2 acquires gen_mu_ and exits via the !sse.ok() guard.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    CHECK_EQ(be.generate_calls_.load(), 1);
+    srv.stop();
+  };
+
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":false,"max_tokens":4})",
+           R"({"prompt":"hi","stream":true,"max_tokens":4})");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8c: Non-blocking 503 rejection does not stall accept_loop() against stalled peers
+// ---------------------------------------------------------------------------------------------------------------
+void test_nonblocking_503_stalled_peers(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 2;
+  cfg.worker_threads = 2;
+  cfg.header_timeout_ms = 5000;
+  cfg.body_timeout_ms = 5000;
+  cfg.keep_alive_timeout_ms = 5000;
+  cfg.write_timeout_ms = 2000;
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  // Saturate max_connections.
+  std::vector<int> held;
+  for (int i = 0; i < 2; i++) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    held.push_back(fd);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // Connect stalled peers (tiny rcvbuf, never read) interleaved with normal excess requests.
+  auto t0 = SteadyClock::now();
+  std::vector<int> stalled;
+  for (int i = 0; i < 12; i++) {
+    int fd = connect_to(port, 4096);
+    CHECK(fd >= 0);
+    stalled.push_back(fd);
+  }
+  int got_503 = 0;
+  for (int i = 0; i < 8; i++) {
+    Resp r = http_req(port, "GET", "/health", "", 1000);
+    if (r.status == 503) {
+      got_503++;
+      CHECK(r.headers.find("Connection: close") != std::string::npos);
+      CHECK(r.body.find("server busy") != std::string::npos);
+    }
+  }
+  double ms = elapsed_ms(t0);
+  CHECK_EQ(got_503, 8);
+  CHECK(ms < 1000.0);
+
+  for (int fd : stalled) ::close(fd);
+  for (int fd : held) ::close(fd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  Resp ok = http_req(port, "GET", "/health", "", 2000);
+  CHECK_EQ(ok.status, 200);
+  srv.stop();
+}
+
+// Backend that throws std::runtime_error on call 1, an int on call 2, and succeeds thereafter.
+class ThrowingBackend : public server::Backend {
+ public:
+  explicit ThrowingBackend(const tok::Tokenizer& tk) : tk_(tk) {}
+  std::string model_id() const override { return "throwing-test"; }
+  server::Finish generate(const std::vector<int32_t>&, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    int n = calls_.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) throw std::runtime_error("simulated backend failure");
+    if (n == 1) throw 42;
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  std::atomic<int> calls_{0};
+
+ private:
+  const tok::Tokenizer& tk_;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8d: Worker exception containment prevents std::terminate() and keeps server healthy
+// ---------------------------------------------------------------------------------------------------------------
+void test_worker_exception_containment(const tok::Tokenizer& tk) {
+  ThrowingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 2;
+  cfg.worker_threads = 1;  // single worker so we also verify the worker thread survives exceptions
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  const std::string body =
+      R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})";
+
+  // Call 1 throws std::runtime_error; call 2 throws int (caught by catch (...)).
+  (void)http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  (void)http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  CHECK_EQ(be.calls_.load(), 2);
+
+  // Worker must still be alive, active_fds_ cleaned up, and subsequent requests succeed.
+  Resp r_ok = http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  CHECK_EQ(r_ok.status, 200);
+  Resp h_ok = http_req(port, "GET", "/health", "", 2000);
+  CHECK_EQ(h_ok.status, 200);
+
+  srv.stop();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Test 8: Auth, bodyless routes, and method/path checks reject before reading body bytes and close connection
 // ---------------------------------------------------------------------------------------------------------------
@@ -937,6 +1207,14 @@ void test_header_validation_before_body_read(const tok::Tokenizer& tk) {
     CHECK(ms < 1500.0);
     ::close(fd);
   }
+
+  // 8e. Disallowed Host on unknown path with large Content-Length rejects with 403 before body read (not 404).
+  send_headers_only_expect(
+      "POST /nonexistent HTTP/1.1\r\nHost: evil.example\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      403);
+  send_headers_only_expect(
+      "PUT /nonexistent HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 1048576\r\n\r\n",
+      403);
 
   srv.stop();
 }
@@ -1308,6 +1586,335 @@ void test_tokenize_limits_and_serialization(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 13: HTTP security hardening (Host, Origin, LAN 0.0.0.0, Content-Type, security headers, sanitized UI errors)
+// ---------------------------------------------------------------------------------------------------------------
+Resp send_raw_http(int port, const std::string& raw, int timeout_ms = 5000) {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  if (server::send_all(fd, raw.data(), raw.size(), timeout_ms)) {
+    std::string buf;
+    read_resp_timeout(fd, buf, r, timeout_ms);
+  }
+  ::close(fd);
+  return r;
+}
+
+std::string lower_hdrs(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) c = (char)tolower((unsigned char)c);
+  return out;
+}
+
+class CountingBackend : public server::EchoBackend {
+ public:
+  explicit CountingBackend(const tok::Tokenizer& tk) : EchoBackend(tk) {}
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls.fetch_add(1, std::memory_order_relaxed);
+    return EchoBackend::generate(prompt, p, emit);
+  }
+  std::atomic<int> generate_calls{0};
+};
+
+void test_http_security_hardening(const tok::Tokenizer& tk) {
+  const std::string ui_path = "/tmp/macseek_sec_ui_" + std::to_string((long)getpid()) + ".html";
+  const std::string ui_html = "<!doctype html><html><body>MacSeek UI</body></html>";
+  {
+    std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+    out << ui_html;
+  }
+
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = ui_path;
+  cfg.max_ui_bytes = 512;
+  cfg.cors_origins = {"https://allowed.example"};
+  server::append_allowed_hosts(cfg.allowed_hosts, "proxy.internal, edge.example:8443");
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto check_baseline = [&](const std::string& hdrs) {
+    std::string lh = lower_hdrs(hdrs);
+    CHECK(lh.find("x-content-type-options: nosniff\r\n") != std::string::npos);
+    CHECK(lh.find("x-frame-options: deny\r\n") != std::string::npos);
+    CHECK(lh.find("referrer-policy: no-referrer\r\n") != std::string::npos);
+    CHECK(lh.find("content-security-policy:") != std::string::npos);
+  };
+
+  // 1. Host header validation (DNS rebinding protection + duplicate/missing Host + allowed_hosts)
+  {
+    Resp evil = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(evil.status, 403);
+
+    Resp wrong_port = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(wrong_port.status, 403);
+
+    Resp dup = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup.status, 400);
+
+    Resp missing_11 = send_raw_http(port, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(missing_11.status, 400);
+
+    Resp ok_ip = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_ip.status, 200);
+
+    Resp ok_lh = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_lh.status, 200);
+
+    Resp ok_v6 = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: [::1]:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_v6.status, 200);
+
+    Resp ok_allowed = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_allowed.status, 200);
+
+    // Reverse proxy Host without port and explicit host:port entry in allowed_hosts
+    Resp ok_proxy_noport = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_proxy_noport.status, 200);
+
+    Resp ok_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:8443\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_edge_port.status, 200);
+
+    Resp bad_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:9999\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(bad_edge_port.status, 403);
+  }
+
+  // 2. Content-Type validation on /v1/tokenize, /v1/chat/completions, /v1/completions
+  {
+    const std::pair<std::string, std::string> endpoints[] = {
+        {"/v1/tokenize", R"({"content":"hello"})"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})"},
+        {"/v1/completions", R"({"prompt":"hi","stream":false})"},
+    };
+    for (const auto& [path, body] : endpoints) {
+      int calls_before = be.generate_calls.load();
+      std::string req_plain = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                              "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_plain = send_raw_http(port, req_plain);
+      CHECK_EQ(r_plain.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_missing = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                                "\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_missing = send_raw_http(port, req_missing);
+      CHECK_EQ(r_missing.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_ok = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                           "\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_ok = send_raw_http(port, req_ok);
+      CHECK_EQ(r_ok.status, 200);
+    }
+  }
+
+  // 3. Origin validation on JSON POST routes (never invokes Backend::generate() on rejection)
+  {
+    const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})";
+    auto post_with_origin = [&](const std::string& path, const std::string& body, const std::string& origin_hdr,
+                                const std::string& host_hdr = "") {
+      std::string host = host_hdr.empty() ? ("127.0.0.1:" + std::to_string(port)) : host_hdr;
+      std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + host +
+                        "\r\nContent-Type: application/json\r\n";
+      if (!origin_hdr.empty()) req += "Origin: " + origin_hdr + "\r\n";
+      req += "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      return send_raw_http(port, req);
+    };
+
+    int calls_before = be.generate_calls.load();
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/completions", R"({"prompt":"hi","stream":false})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/tokenize", R"({"content":"hi"})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "null").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example", "proxy.internal").status, 403);
+    CHECK_EQ(be.generate_calls.load(), calls_before);
+
+    // Same-origin (loopback, reverse-proxy Host) and allowlisted origins succeed
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://127.0.0.1:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://localhost:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://allowed.example").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://proxy.internal", "proxy.internal").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://edge.example:8443", "edge.example:8443").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "").status, 200);
+  }
+
+  // 4. Security headers on HTML, JSON, SSE, and 204 OPTIONS (omitting Content-Length + preserving ACRH reflection)
+  {
+    Resp r_html = http_req(port, "GET", "/");
+    CHECK_EQ(r_html.status, 200);
+    check_baseline(r_html.headers);
+    {
+      std::string lh = lower_hdrs(r_html.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("script-src 'self' 'unsafe-inline'") != std::string::npos);
+      CHECK(lh.find("img-src 'self' data: blob:") != std::string::npos);
+      CHECK(lh.find("frame-ancestors 'none'") != std::string::npos);
+    }
+
+    Resp r_json = http_req(port, "GET", "/health");
+    CHECK_EQ(r_json.status, 200);
+    check_baseline(r_json.headers);
+    {
+      std::string lh = lower_hdrs(r_json.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    Resp r_sse = http_req(
+        port, "POST", "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":true})");
+    CHECK_EQ(r_sse.status, 200);
+    check_baseline(r_sse.headers);
+    {
+      std::string lh = lower_hdrs(r_sse.headers);
+      CHECK(lh.find("cache-control: no-cache, no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    // 204 OPTIONS must omit Content-Length and preserve ACRH reflection + Vary
+    Resp r_opt = send_raw_http(
+        port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: https://allowed.example\r\n"
+                  "Access-Control-Request-Headers: X-Custom-Header, Authorization\r\n"
+                  "Connection: close\r\n\r\n");
+    CHECK_EQ(r_opt.status, 204);
+    check_baseline(r_opt.headers);
+    {
+      std::string lh = lower_hdrs(r_opt.headers);
+      CHECK(lh.find("content-length:") == std::string::npos);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-origin: https://allowed.example\r\n") != std::string::npos);
+      CHECK(lh.find("vary: origin, access-control-request-headers\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-headers: x-custom-header, authorization\r\n") != std::string::npos);
+    }
+  }
+
+  // 5. Sanitized UI error responses never leak ui_path or strerror(errno)
+  {
+    auto check_no_leak = [&](const Resp& r, int expected_status, const std::string& expected_msg) {
+      CHECK_EQ(r.status, expected_status);
+      CHECK(r.body.find(ui_path) == std::string::npos);
+      CHECK(r.body.find(strerror(ENOENT)) == std::string::npos);
+      CHECK(r.body.find(strerror(EACCES)) == std::string::npos);
+      CHECK(r.body.find(expected_msg) != std::string::npos);
+    };
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << std::string(1024, 'X');
+    }
+    check_no_leak(http_req(port, "GET", "/"), 413, "UI file exceeds maximum size");
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << "<html>ok</html>";
+    }
+    if (::chmod(ui_path.c_str(), 0000) == 0 && ::geteuid() != 0) {
+      check_no_leak(http_req(port, "GET", "/"), 500, "failed to load UI file");
+      ::chmod(ui_path.c_str(), 0600);
+    }
+
+    ::unlink(ui_path.c_str());
+    check_no_leak(http_req(port, "GET", "/"), 404, "UI file not available");
+
+    CHECK(::mkdir(ui_path.c_str(), 0700) == 0);
+    check_no_leak(http_req(port, "GET", "/index.html"), 500, "failed to load UI file");
+    ::rmdir(ui_path.c_str());
+  }
+
+  srv.stop();
+
+  // 6. Wildcard LAN bind (0.0.0.0): allow same-origin LAN Origin matching Host, block cross-origin Origin
+  {
+    server::EchoBackend lan_be(tk);
+    server::ServerConfig lan_cfg;
+    lan_cfg.host = "0.0.0.0";
+    lan_cfg.port = 0;
+    server::Server lan_srv(tk, lan_be, lan_cfg);
+    CHECK(lan_srv.start(&err));
+    const int lan_port = lan_srv.port();
+    CHECK(lan_port > 0);
+    CHECK(!lan_srv.is_loopback());
+
+    const std::string body = R"({"content":"lan test"})";
+    const std::string lan_host = "192.168.1.50:" + std::to_string(lan_port);
+
+    // Same-origin LAN browser request -> 200
+    Resp ok_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://" + lan_host +
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(ok_lan.status, 200);
+
+    // Cross-origin request on wildcard bind -> 403
+    Resp evil_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://evil.example"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(evil_lan.status, 403);
+
+    // Different-port Origin on same LAN IP -> 403
+    Resp wrong_port_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://192.168.1.50:1"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(wrong_port_lan.status, 403);
+
+    lan_srv.stop();
+  }
+
+  // 7. Preformatted 503 rejection response includes baseline security headers + CSP + Cache-Control
+  {
+    server::EchoBackend cap_be(tk);
+    server::ServerConfig cap_cfg;
+    cap_cfg.port = 0;
+    cap_cfg.max_connections = 1;
+    cap_cfg.worker_threads = 1;
+    cap_cfg.header_timeout_ms = 5000;
+    server::Server cap_srv(tk, cap_be, cap_cfg);
+    CHECK(cap_srv.start(&err));
+    const int cap_port = cap_srv.port();
+
+    int hold_fd = connect_to(cap_port);
+    CHECK(hold_fd >= 0);
+    std::string partial = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    CHECK(server::send_all(hold_fd, partial.data(), partial.size(), 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    Resp r503 = http_req(cap_port, "GET", "/health", "", 2000);
+    CHECK_EQ(r503.status, 503);
+    check_baseline(r503.headers);
+    {
+      std::string lh = lower_hdrs(r503.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    ::close(hold_fd);
+    cap_srv.stop();
+  }
+}
 }  // namespace
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
@@ -1344,11 +1951,16 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_skip_prefill_on_shutdown(*tk);
+  test_skip_prefill_on_sse_disconnect(*tk);
+  test_nonblocking_503_stalled_peers(*tk);
+  test_worker_exception_containment(*tk);
   test_header_validation_before_body_read(*tk);
   test_nonblocking_503_backpressure(*tk);
   test_pending_rejects_bounded_no_fd_leak(*tk);
   test_stop_fast_during_503_backpressure(*tk);
   test_tokenize_limits_and_serialization(*tk);
+  test_http_security_hardening(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

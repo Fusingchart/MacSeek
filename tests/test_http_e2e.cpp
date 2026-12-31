@@ -131,28 +131,34 @@ class MockBackend : public server::Backend {
     last_prompt = prompt;
     last_params = p;
     call_count++;
+    server::Finish ret = finish_code;
     if (custom_gen) {
-      last_return = custom_gen(prompt, p, emit);
-      return last_return;
+      ret = custom_gen(prompt, p, emit);
+    } else {
+      int emitted = 0;
+      for (int32_t tok : next_tokens) {
+        if (p.max_tokens >= 0 && emitted >= p.max_tokens) {
+          ret = server::Finish::Length;
+          break;
+        }
+        if (!emit(tok)) {
+          ret = server::Finish::Cancelled;
+          break;
+        }
+        emitted++;
+        if (tk_.is_eog(tok)) {
+          ret = finish_code;
+          break;
+        }
+      }
     }
-    int emitted = 0;
-    for (int32_t tok : next_tokens) {
-      if (p.max_tokens >= 0 && emitted >= p.max_tokens) {
-        last_return = server::Finish::Length;
-        return last_return;
-      }
-      if (!emit(tok)) {
-        last_return = server::Finish::Cancelled;
-        return last_return;
-      }
-      emitted++;
-      if (tk_.is_eog(tok)) {
-        last_return = finish_code;
-        return last_return;
-      }
+    {
+      std::lock_guard<std::mutex> lk(gen_mu);
+      last_return = ret;
+      completed_calls++;
+      gen_cv.notify_all();
     }
-    last_return = finish_code;
-    return last_return;
+    return ret;
   }
 
   // Configurable behavior
@@ -168,6 +174,9 @@ class MockBackend : public server::Backend {
   std::vector<int32_t> last_prompt;
   server::GenParams last_params;
   int call_count = 0;
+  std::mutex gen_mu;
+  std::condition_variable gen_cv;
+  int completed_calls = 0;
   server::Finish last_return = server::Finish::Stop;
 
  private:
@@ -379,7 +388,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     server::HttpRequest rq;
     std::string err;
-    CHECK(!run_read_request("POST /x HTTP/1.1\r\nContent-Length: 20\r\n\r\n12345", 1024, rq, err));
+    CHECK(!run_read_request("POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n12345", 1024, rq, err));
     CHECK_EQ(err, std::string("connection closed in body"));
   }
 
@@ -424,7 +433,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     server::HttpRequest rq;
     std::string err;
     int status = 0;
-    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nContent-Length: 200\r\n\r\n",
+    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 200\r\n\r\n",
                             100, rq, err, nullptr, &status));
     CHECK_EQ(status, 413);
     CHECK_EQ(err, std::string("body too large"));
@@ -454,7 +463,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -468,7 +477,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "GET /health HTTP/1.1\r\nHost: x\r\nX-Big: ";
+    std::string raw = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: ";
     raw.append((64u << 10) + 4096, 'A');
     raw += "\r\n\r\n";
     std::thread writer([&]() { server::send_all(fd, raw.data(), raw.size()); });
@@ -485,7 +494,7 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
   {
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "GET /health HTTP/1.0\r\nHost: x\r\n\r\n";
+    std::string raw = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -503,8 +512,8 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     int fd = connect_to(port);
     CHECK(fd >= 0);
     std::string raw =
-        "GET /health HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"
-        "GET /v1/health HTTP/1.0\r\nHost: x\r\n\r\n";
+        "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+        "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r1, r2;
@@ -525,8 +534,8 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     int fd = connect_to(port);
     CHECK(fd >= 0);
     std::string raw =
-        "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
-        "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r1, r2;
@@ -1580,22 +1589,26 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     std::condition_variable cv;
     bool started = false;
     bool client_closed = false;
-    bool gen_done = false;
     const int32_t tok_a = tk.encode("A", true, false)[0];
+    int prev_completed = 0;
+    {
+      std::lock_guard<std::mutex> lk(be.gen_mu);
+      prev_completed = be.completed_calls;
+    }
 
     be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
                         const std::function<bool(int32_t)>& emit) -> server::Finish {
       if (!emit(tok_a)) {
         std::lock_guard<std::mutex> lk(mu);
-        gen_done = true;
+        started = true;
         cv.notify_all();
         return server::Finish::Cancelled;
       }
       {
         std::lock_guard<std::mutex> lk(mu);
         started = true;
+        cv.notify_all();
       }
-      cv.notify_all();
       {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait_for(lk, std::chrono::seconds(5), [&] { return client_closed; });
@@ -1609,11 +1622,6 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
         }
         if ((i & 63) == 63) std::this_thread::yield();
       }
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        gen_done = true;
-      }
-      cv.notify_all();
       return ret;
     };
 
@@ -1637,14 +1645,15 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     {
       std::lock_guard<std::mutex> lk(mu);
       client_closed = true;
+      cv.notify_all();
     }
-    cv.notify_all();
 
     {
-      std::unique_lock<std::mutex> lk(mu);
-      CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return gen_done; }));
+      std::unique_lock<std::mutex> lk(be.gen_mu);
+      CHECK(be.gen_cv.wait_for(lk, std::chrono::seconds(5),
+                               [&] { return be.completed_calls > prev_completed; }));
+      CHECK(be.last_return == server::Finish::Cancelled);
     }
-    CHECK(be.last_return == server::Finish::Cancelled);
     be.custom_gen = nullptr;
   }
 
@@ -2531,6 +2540,108 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 8: HTTP JSON parse caps (/v1/chat/completions, /tokenize, /v1/completions)
+// ---------------------------------------------------------------------------------------------------------------
+void test_json_parse_caps(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("ok");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto make_int_array = [](size_t n) {
+    std::string s;
+    s.reserve(n * 2 + 2);
+    s += '[';
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += '2';
+    }
+    s += ']';
+    return s;
+  };
+  auto make_many_keys = [](size_t n, const std::string& extra_fields) {
+    std::string s = "{";
+    if (!extra_fields.empty()) {
+      s += extra_fields;
+      s += ',';
+    }
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += "\"k" + std::to_string(i) + "\":0";
+    }
+    s += '}';
+    return s;
+  };
+
+  // /v1/chat/completions: reject > 65536 nodes and > 4096 keys with 400 before backend generation
+  {
+    std::string too_many_nodes =
+        std::string(R"({"messages":[{"role":"user","content":"hi"}],"extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    std::string too_many_keys = make_many_keys(4097, R"("messages":[{"role":"user","content":"hi"}])");
+    Resp r2 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/chat/completions",
+                         R"({"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /tokenize: reject > 65536 nodes and > 4096 keys with 400, accept valid payload with 200
+  {
+    std::string too_many_nodes =
+        std::string(R"({"content":"hi","extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/tokenize", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_keys = make_many_keys(4097, R"("content":"hi")");
+    Resp r2 = http_req(srv.port(), "POST", "/tokenize", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/tokenize", R"({"content":"hello"})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /v1/completions: reject > 4096 keys and > scaled max_nodes (ctx=131072 -> budget 135168) with 400,
+  // while allowing legitimate token-ID prompt arrays > 65536 elements.
+  {
+    std::string too_many_keys = make_many_keys(4097, R"("prompt":"hi")");
+    Resp r1 = http_req(srv.port(), "POST", "/v1/completions", too_many_keys);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_nodes = std::string(R"({"prompt":)") + make_int_array(136000) + "}";
+    Resp r2 = http_req(srv.port(), "POST", "/v1/completions", too_many_nodes);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string valid_tokens = std::string(R"({"prompt":)") + make_int_array(70000) + R"(,"max_tokens":4})";
+    Resp r_toks = http_req(srv.port(), "POST", "/v1/completions", valid_tokens);
+    CHECK_EQ(r_toks.status, 200);
+    CHECK_EQ(be.call_count, 2);
+    CHECK_EQ(be.last_prompt.size(), (size_t)70000);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/completions", R"({"prompt":"hello","max_tokens":4})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 3);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2544,6 +2655,7 @@ int main() {
   test_completions_validation(*tk);
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
+  test_json_parse_caps(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

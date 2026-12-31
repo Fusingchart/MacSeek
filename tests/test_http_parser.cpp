@@ -104,11 +104,11 @@ static void test_valid_requests() {
 
   // Content-Length: 0 and multi-digit zero values.
   {
-    auto r0 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    auto r0 = parse_raw("POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
     CHECK(r0.ok);
     CHECK(r0.rq.body.empty());
 
-    auto r000 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0000\r\n\r\n");
+    auto r000 = parse_raw("POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0000\r\n\r\n");
     CHECK(r000.ok);
     CHECK(r000.rq.body.empty());
   }
@@ -285,6 +285,27 @@ static void test_framing_smuggling_and_te() {
     CHECK_EQ(r2.status, 400);
   }
 
+  // Duplicate Host header (same or mixed case) -> 400.
+  {
+    auto r1 = parse_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nhost: evil.example\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Missing Host header on HTTP/1.1 -> 400 (HTTP/1.0 remains allowed by parser).
+  {
+    auto r1 = parse_raw("GET /health HTTP/1.1\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET /health HTTP/1.0\r\n\r\n");
+    CHECK(r2.ok);
+  }
+
   // Single Transfer-Encoding (chunked or any other coding) -> 501.
   {
     auto r1 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
@@ -319,7 +340,7 @@ static void test_content_length_validation() {
 
   // Oversized body -> 413.
   {
-    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: 101\r\n\r\n", /*max_body=*/100);
+    auto r = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 101\r\n\r\n", /*max_body=*/100);
     CHECK(!r.ok);
     CHECK_EQ(r.status, 413);
   }
@@ -327,7 +348,7 @@ static void test_content_length_validation() {
   // Overflow guard on body_start + clen when max_body == SIZE_MAX -> 413.
   {
     std::string huge = std::to_string(std::numeric_limits<size_t>::max());
-    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: " + huge + "\r\n\r\n",
+    auto r = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + huge + "\r\n\r\n",
                        /*max_body=*/std::numeric_limits<size_t>::max());
     CHECK(!r.ok);
     CHECK_EQ(r.status, 413);
@@ -414,19 +435,19 @@ static void test_header_caps() {
   // Exact max_request_line_bytes accepted; +1 rejected with 431.
   {
     const std::string line = "GET /1234 HTTP/1.1";  // 18 bytes
-    auto ok = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size());
+    auto ok = parse_raw(line + "\r\nHost: 127.0.0.1\r\n\r\n", 1024, 1024, 16, line.size());
     CHECK(ok.ok);
-    auto fail = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size() - 1);
+    auto fail = parse_raw(line + "\r\nHost: 127.0.0.1\r\n\r\n", 1024, 1024, 16, line.size() - 1);
     CHECK(!fail.ok);
     CHECK_EQ(fail.status, 431);
   }
 
   // Exact max_header_count accepted; +1 rejected with 431.
   {
-    const std::string req2 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\n\r\n";
+    const std::string req2 = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nH2: b\r\n\r\n";
     auto ok = parse_raw(req2, 1024, 1024, 2, 1024);
     CHECK(ok.ok);
-    const std::string req3 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\nH3: c\r\n\r\n";
+    const std::string req3 = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nH2: b\r\nH3: c\r\n\r\n";
     auto fail = parse_raw(req3, 1024, 1024, 2, 1024);
     CHECK(!fail.ok);
     CHECK_EQ(fail.status, 431);
@@ -517,7 +538,7 @@ static void test_server_status_mapping() {
 
   // Valid request -> 200 OK
   {
-    std::string resp = send_raw_and_read_resp(port, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    std::string resp = send_raw_and_read_resp(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
   }
 
@@ -529,7 +550,8 @@ static void test_server_status_mapping() {
 
   // Oversized body -> 413 Payload Too Large
   {
-    std::string resp = send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nContent-Length: 64\r\n\r\n");
+    std::string resp =
+        send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n");
     CHECK(resp.find("HTTP/1.1 413 Payload Too Large\r\n") == 0);
   }
 

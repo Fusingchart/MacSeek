@@ -28,11 +28,16 @@ struct Options {
 bool format(const json::Value& messages, const json::Value& tools, const json::Value& response_format,
             const Options& opt, std::string& out, std::string* err = nullptr,
             std::vector<json::Value>* images_out = nullptr);
+bool format(json::Value&& messages, json::Value&& tools, json::Value&& response_format,
+            const Options& opt, std::string& out, std::string* err = nullptr,
+            std::vector<json::Value>* images_out = nullptr);
 
 // Same as format() but takes an OpenAI chat-completions request body. Recognised extensions (top level or inside
 // "chat_template_kwargs"): thinking_mode, enable_thinking, thinking (bool), reasoning_effort, drop_thinking,
 // add_generation_prompt. `resolved` (optional) receives the options used.
 bool format_request(const json::Value& body, std::string& out, std::string* err = nullptr,
+                    Options* resolved = nullptr, std::vector<json::Value>* images_out = nullptr);
+bool format_request(json::Value&& body, std::string& out, std::string* err = nullptr,
                     Options* resolved = nullptr, std::vector<json::Value>* images_out = nullptr);
 
 // Budget for a reasoning_effort value (returns -1 if invalid).

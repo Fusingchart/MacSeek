@@ -90,18 +90,19 @@ static void test_command_table_completeness() {
   }
   CHECK(cli::find_command("nonexistent") == nullptr);
 
-  // Verify all 47 unique canonical flags are registered across commands + global options.
+  // Verify all 48 unique canonical flags are registered across commands + global options.
   std::set<std::string> canonical_flags;
   for (const auto& g : cli::global_options()) canonical_flags.insert(g.name);
   for (const auto& c : cmds) {
     for (const auto& o : c.options) canonical_flags.insert(o.name);
   }
-  CHECK_EQ(canonical_flags.size(), static_cast<size_t>(47));
+  CHECK_EQ(canonical_flags.size(), static_cast<size_t>(48));
   CHECK(canonical_flags.count("--engram") == 1);
   CHECK(canonical_flags.count("--ui") == 1);
   CHECK(canonical_flags.count("--model-id") == 1);
   CHECK(canonical_flags.count("--api-key") == 1);
   CHECK(canonical_flags.count("--cors-origin") == 1);
+  CHECK(canonical_flags.count("--allowed-hosts") == 1);
   CHECK(canonical_flags.count("--spec") == 1);
   CHECK(canonical_flags.count("--mmproj") == 1);
   CHECK(canonical_flags.count("-n") == 1);
@@ -138,6 +139,10 @@ static void test_serve_flag_binding_and_env() {
                                        "https://a.example",
                                        "--cors-origin",
                                        "https://b.example",
+                                       "--allowed-hosts",
+                                       "proxy.internal,api.example:8443",
+                                       "--allowed-hosts",
+                                       "edge.example",
                                    });
   CHECK(a.ok);
   CHECK(!a.help);
@@ -157,6 +162,12 @@ static void test_serve_flag_binding_and_env() {
     CHECK_EQ(origins.size(), static_cast<size_t>(2));
     CHECK_EQ(origins[0], std::string("https://a.example"));
     CHECK_EQ(origins[1], std::string("https://b.example"));
+  }
+  {
+    auto hosts = a.get_all("--allowed-hosts");
+    CHECK_EQ(hosts.size(), static_cast<size_t>(2));
+    CHECK_EQ(hosts[0], std::string("proxy.internal,api.example:8443"));
+    CHECK_EQ(hosts[1], std::string("edge.example"));
   }
   CHECK(!a.flag("--echo"));
 
