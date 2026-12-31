@@ -2291,6 +2291,213 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
 
+test("vision_encoding phase, live vision stats, and zero decode_tok_s render accurately across header, Engine tab, and progress slot", async () => {
+  const h = createHarness();
+
+  // 1. vision_encoding phase -> busy dot, VISION ENCODING in header & Engine tab, ENCODING in #e-vision.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "vision_encoding",
+      prefill_done: 0,
+      prefill_total: 0,
+      generated: 0,
+      decode_tok_s: 0.0,
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: {},
+      vision: {
+        loaded: true,
+        proj_dim: 5120,
+        max_image_tokens: 1024,
+        last_images: 0,
+        last_tokens: 0,
+        last_encode_ms: 0,
+        total_images: 0,
+        total_encode_ms: 0,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "VISION ENCODING");
+  assert.equal(h.byId.get("e-phase").textContent, "VISION ENCODING");
+  assert.equal(h.byId.get("e-vision").textContent, "ENCODING");
+
+  // 2. Post-encode prefill with 0 / 2,000 tokens -> header shows PREFILL 0%, #e-prefill shows 0 / 2,000, #e-vision shows last encode stats.
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "prefill",
+      prefill_done: 0,
+      prefill_total: 2000,
+      generated: 0,
+      decode_tok_s: 0.0,
+      context_used: 0,
+      context_max: 200000,
+      requests: 1,
+      last: { prompt_n: 2000, cache_n: 0, prompt_ms: 0, predicted_n: 0, predicted_ms: 0 },
+      vision: {
+        loaded: true,
+        proj_dim: 5120,
+        max_image_tokens: 1024,
+        last_images: 2,
+        last_tokens: 516,
+        last_encode_ms: 142.4,
+        total_images: 2,
+        total_encode_ms: 142.4,
+      },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "PREFILL 0%");
+  assert.equal(h.byId.get("e-phase").textContent, "PREFILL");
+  assert.equal(h.byId.get("e-prefill").textContent, "0 / 2,000");
+  assert.equal(h.byId.get("e-vision").textContent, "2 IMG · 516 TOK · 142 MS");
+
+  // 3. Early decode poll at token 1 (decode_tok_s === 0) -> omits 0.0 TOK/S in header & Engine tab, #lastspeed stays "—".
+  h.setFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      model: "deepseek-v4.1-flash",
+      phase: "decode",
+      prefill_done: 2000,
+      prefill_total: 2000,
+      generated: 1,
+      decode_tok_s: 0.0,
+      context_used: 2000,
+      context_max: 200000,
+      requests: 1,
+      last: { prompt_n: 2000, cache_n: 0, prompt_ms: 4000, predicted_n: 1, predicted_ms: 0 },
+      vision: { loaded: false, proj_dim: 0, max_image_tokens: 0, last_images: 0, last_tokens: 0, last_encode_ms: 0, total_images: 0, total_encode_ms: 0 },
+    }),
+  }));
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("dot").className, "dot busy");
+  assert.equal(h.byId.get("phase").textContent, "DECODE");
+  assert.equal(h.byId.get("e-decode").textContent, "1 TOK");
+  assert.equal(h.byId.get("lastspeed").textContent, "—");
+  assert.equal(h.byId.get("e-vision").textContent, "OFF");
+
+  // 4. Chat message progress slot transitions in place from vision_encoding -> prefill -> cleared.
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const activeNode = h.log.children[0];
+
+  a.progressKind = "vision_encoding";
+  a.progress = "VISION ENCODING";
+  a.progressPct = null;
+  h.api.patchActiveMessage();
+  const progEl = activeNode.querySelector(".progress");
+  const slotEl = activeNode.querySelector(".slot-progress");
+  assert.equal(slotEl.querySelector(".meta").textContent, "VISION ENCODING");
+  assert.equal(progEl.classList.contains("indet"), true);
+  assert.equal(progEl.getAttribute("aria-label"), "Vision encoding");
+  assert.equal(progEl.getAttribute("aria-valuenow"), null);
+
+  a.progressKind = "prefill";
+  a.progress = "0 / 2,000";
+  a.progressPct = 0;
+  h.api.patchActiveMessage();
+  assert.strictEqual(activeNode.querySelector(".progress"), progEl, "Progress element must update in place");
+  assert.equal(slotEl.querySelector(".meta").textContent, "PREFILL 0 / 2,000");
+  assert.equal(progEl.classList.contains("indet"), false);
+  assert.equal(progEl.getAttribute("aria-label"), "Prefill progress");
+  assert.equal(progEl.getAttribute("aria-valuenow"), "0");
+  assert.equal(progEl.firstChild.style.width, "0%");
+
+  delete a.progress;
+  delete a.progressPct;
+  delete a.progressKind;
+  a.content = "Done";
+  h.api.patchActiveMessage();
+  assert.equal(slotEl.innerHTML, "");
+});
+
+test("progressKind is excluded from WeakMap byte cache and persisted tree, and s.vision.loaded drift triggers /props reload", async () => {
+  const h = createHarness([
+    { role: "user", content: "Describe image" },
+    { role: "assistant", content: "Working" },
+  ]);
+  const a = h.api.getMsgs()[1];
+
+  // Baseline byte count without transient progress fields
+  h.api.invalidateNodeBytes(a);
+  const baseSer = h.api.serializeTree();
+  assert.equal(baseSer.bytes, Buffer.byteLength(JSON.stringify(baseSer.data), "utf8"));
+
+  // Attach transient progressKind/progress/progressPct and re-measure: must NOT change cached bytes or appear in clean tree
+  a.progressKind = "vision_encoding";
+  a.progress = "VISION ENCODING";
+  a.progressPct = null;
+  h.api.invalidateNodeBytes(a);
+  const withTransient = h.api.serializeTree();
+  assert.equal(withTransient.bytes, baseSer.bytes);
+  assert.equal("progressKind" in withTransient.data.nodes[a.id], false);
+  assert.equal("progress" in withTransient.data.nodes[a.id], false);
+  assert.equal("progressPct" in withTransient.data.nodes[a.id], false);
+
+  // s.vision.loaded drift in /v1/stats triggers loadProps() reload
+  await new Promise((r) => setImmediate(r));
+  h.api.clearInitProps();
+  h.api.setServerProps({
+    model: "deepseek-v4.1-flash",
+    n_ctx: 32768,
+    vision_loaded: false,
+    modalities: { vision: false },
+    speculation: { enabled: false, spec_k: 0 },
+  });
+  let propsCalls = 0;
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/props")) {
+      propsCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "deepseek-v4.1-flash",
+          n_ctx: 32768,
+          vision_loaded: true,
+          modalities: { vision: true },
+          speculation: { enabled: false, spec_k: 0 },
+        }),
+      };
+    }
+    if (u.endsWith("/v1/stats")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "deepseek-v4.1-flash",
+          phase: "idle",
+          context_used: 0,
+          context_max: 32768,
+          requests: 1,
+          last: { prompt_n: 10, cache_n: 0, prompt_ms: 20, predicted_n: 2, predicted_ms: 0.05 },
+          spec: { enabled: false, k: 0 },
+          vision: { loaded: true, proj_dim: 5120, max_image_tokens: 1024, last_images: 0, last_tokens: 0, last_encode_ms: 0, total_images: 0, total_encode_ms: 0 },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(propsCalls, 1, "vision.loaded drift in /v1/stats must trigger /props refresh");
+  assert.equal(h.byId.get("lastspeed").textContent, "—", "sub-ms predicted_ms (< 1ms) must not spike #lastspeed");
+  assert.equal(h.byId.get("e-decode").textContent, "2 TOK", "sub-ms predicted_ms (< 1ms) must omit tok/s in #e-decode");
+  assert.equal(
+    fs.readFileSync(HTML_PATH, "utf8").includes("setInterval("),
+    false,
+    "web/index.html must not reintroduce duplicate setInterval polling"
+  );
+});
+
 test("503-to-200 startup recovery retries /props automatically and updates model, vision, telemetry, and max_tokens", async () => {
   const h = createHarness();
   await new Promise((r) => setImmediate(r));

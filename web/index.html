@@ -197,10 +197,15 @@ details.think[open] summary { border-bottom: var(--hair); background: var(--ink)
 details.think summary:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
 details.think[open] summary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-wrap; font-size: var(--fs-md); max-height: 360px; overflow-y: auto; }
-.progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
+.progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; overflow: hidden; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
+.progress.indet i { width: 32%; animation: indet-slide 1.1s linear infinite; }
+@keyframes indet-slide { 0% { left: -32%; } 100% { left: 100%; } }
 .cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
-@media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .dot.busy, .cursor::after, .progress.indet i { animation: none; }
+  .progress.indet i { left: 0; width: 100%; opacity: .35; }
+}
 .err { border: var(--rule); padding: 14px 16px; background: var(--paper); color: var(--ink); }
 .err .err-msg { text-transform: uppercase; font-size: var(--fs-sm); font-weight: 700; letter-spacing: .06em; line-height: 1.5; }
 .err .err-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
@@ -1330,7 +1335,7 @@ function getNodeBytesEntry(id, node) {
   let entry = nodeBytesCache.get(node);
   const childrenLen = Array.isArray(node.children) ? node.children.length : -1;
   if (!entry) {
-    const { progress, progressPct, parentId, children, lastChildId, ...payload } = node;
+    const { progress, progressPct, progressKind, parentId, children, lastChildId, ...payload } = node;
     const payloadBytes = utf8ByteLength(JSON.stringify(payload));
     const pointerBytes = measureNodePointerBytes(node);
     const nodeBytes = combineNodeJsonBytes(payloadBytes, pointerBytes);
@@ -1372,8 +1377,8 @@ function buildCleanTreeData(t = tree) {
   const cleanNodes = {};
   for (const id in t.nodes) {
     const n = t.nodes[id];
-    if ("progress" in n || "progressPct" in n) {
-      const { progress, progressPct, ...clean } = n;
+    if ("progress" in n || "progressPct" in n || "progressKind" in n) {
+      const { progress, progressPct, progressKind, ...clean } = n;
       cleanNodes[id] = clean;
     } else {
       cleanNodes[id] = n;
@@ -3244,45 +3249,66 @@ function ensureThinkSlot(slots, state, openByDefault) {
 }
 function patchProgressSlot(slots, state, m) {
   if (m.progress != null) {
+    const kind = m.progressKind === "vision_encoding" ? "vision_encoding" : "prefill";
     if (!slots.progressLabel) {
       const meta = document.createElement("div");
       meta.className = "meta";
       const span = document.createElement("span");
-      span.appendChild(document.createTextNode("PREFILL "));
+      const prefix = document.createTextNode(kind === "vision_encoding" ? "" : "PREFILL ");
+      span.appendChild(prefix);
       const b = document.createElement("b");
       span.appendChild(b);
       meta.appendChild(span);
       const prog = document.createElement("div");
       prog.className = "progress";
       prog.setAttribute("role", "progressbar");
-      prog.setAttribute("aria-label", "Prefill progress");
+      prog.setAttribute("aria-label", kind === "vision_encoding" ? "Vision encoding" : "Prefill progress");
       prog.setAttribute("aria-valuemin", "0");
       prog.setAttribute("aria-valuemax", "100");
       const bar = document.createElement("i");
       prog.appendChild(bar);
       slots.progress.appendChild(meta);
       slots.progress.appendChild(prog);
+      slots.progressPrefix = prefix;
       slots.progressLabel = b;
       slots.progressEl = prog;
       slots.progressBar = bar;
+      state.progressKind = kind;
+    }
+    if (state.progressKind !== kind) {
+      slots.progressPrefix.textContent = kind === "vision_encoding" ? "" : "PREFILL ";
+      slots.progressEl.setAttribute("aria-label", kind === "vision_encoding" ? "Vision encoding" : "Prefill progress");
+      state.progressKind = kind;
     }
     if (state.progress !== m.progress) {
       slots.progressLabel.textContent = m.progress;
       state.progress = m.progress;
     }
-    const pct = Math.max(0, Math.min(100, Number(m.progressPct) || 0));
-    if (state.progressPct !== pct) {
-      slots.progressBar.style.width = pct + "%";
-      slots.progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
-      state.progressPct = pct;
+    if (kind === "vision_encoding") {
+      slots.progressEl.classList.add("indet");
+      slots.progressEl.removeAttribute("aria-valuenow");
+      if (state.progressPct !== null) {
+        slots.progressBar.style.width = "";
+        state.progressPct = null;
+      }
+    } else {
+      slots.progressEl.classList.remove("indet");
+      const pct = Math.max(0, Math.min(100, Number(m.progressPct) || 0));
+      if (state.progressPct !== pct) {
+        slots.progressBar.style.width = pct + "%";
+        slots.progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+        state.progressPct = pct;
+      }
     }
   } else if (slots.progressLabel) {
     slots.progress.textContent = "";
+    slots.progressPrefix = null;
     slots.progressLabel = null;
     slots.progressEl = null;
     slots.progressBar = null;
     state.progress = null;
     state.progressPct = null;
+    state.progressKind = null;
   }
 }
 function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
@@ -3372,13 +3398,13 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     meta: makeSlot("slot-meta"),
     tools: makeSlot("slot-tools"),
     thinkDetails: null, thinkSummarySpan: null, thinkTextNode: null,
-    progressLabel: null, progressEl: null, progressBar: null,
+    progressPrefix: null, progressLabel: null, progressEl: null, progressBar: null,
   };
   const state = {
     msg: m, idx, slots,
     reasoningLen: 0, renderedContent: "", renderedToolCallsJson: "",
     committedLen: 0, committedPrefix: "", contentTail: null,
-    progress: null, progressPct: null,
+    progress: null, progressPct: null, progressKind: null,
     expectedOpen: false, userToggledThink: false, autoCollapsed: false,
   };
   body.append(slots.think, slots.progress, slots.content, slots.toolCalls, slots.err, slots.cursor, slots.meta, slots.tools);
@@ -4849,6 +4875,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
               }
               delete a.progress;
               delete a.progressPct;
+              delete a.progressKind;
             }
             if (ch.delta.reasoning_content) {
               if (continuePostThink) a.content += ch.delta.reasoning_content;
@@ -4904,7 +4931,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     }
   } finally {
     if (prefillTarget === a) prefillTarget = null;
-    delete a.progress; delete a.progressPct;
+    delete a.progress; delete a.progressPct; delete a.progressKind;
     const finalMeta = sanitizeMeta(Object.assign({}, a.meta, { ttft: first }));
     if (finalMeta) a.meta = finalMeta;
     else delete a.meta;
@@ -5178,6 +5205,13 @@ function statsPropsDrifted(s) {
     if (typeof sp.enabled === "boolean" && typeof psp.enabled === "boolean" && sp.enabled !== psp.enabled) return true;
     if (isNum(sp.k) && isNum(psp.spec_k) && Math.round(sp.k) !== Math.round(psp.spec_k)) return true;
   }
+  const vis = s.vision && typeof s.vision === "object" ? s.vision : null;
+  if (vis && typeof vis.loaded === "boolean") {
+    const propsVisLoaded = typeof serverProps.vision_loaded === "boolean"
+      ? serverProps.vision_loaded
+      : (serverProps.modalities && typeof serverProps.modalities.vision === "boolean" ? serverProps.modalities.vision : null);
+    if (propsVisLoaded !== null && vis.loaded !== propsVisLoaded) return true;
+  }
   return false;
 }
 function setAuthError(active, msg = "401 Unauthorized — API key required") {
@@ -5255,19 +5289,30 @@ function refreshStats({ fromTimer = false } = {}) {
           }
 
           const phase = typeof s.phase === "string" && s.phase ? s.phase : null;
-          if (prefillTarget && phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
-            prefillTarget.progress = `${Math.round(s.prefill_done).toLocaleString()} / ${Math.round(s.prefill_total).toLocaleString()}`;
-            prefillTarget.progressPct = (100 * s.prefill_done) / s.prefill_total;
-            renderSoon();
+          const phaseLabel = phase ? phase.replace(/_/g, " ").toUpperCase() : "IDLE";
+          if (prefillTarget) {
+            if (phase === "vision_encoding") {
+              prefillTarget.progressKind = "vision_encoding";
+              prefillTarget.progress = "VISION ENCODING";
+              prefillTarget.progressPct = null;
+              renderSoon();
+            } else if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
+              prefillTarget.progressKind = "prefill";
+              prefillTarget.progress = `${Math.round(s.prefill_done).toLocaleString()} / ${Math.round(s.prefill_total).toLocaleString()}`;
+              prefillTarget.progressPct = (100 * s.prefill_done) / s.prefill_total;
+              renderSoon();
+            }
           }
-          const isBusy = phase === "prefill" || phase === "decode";
+          const isBusy = phase === "vision_encoding" || phase === "prefill" || phase === "decode";
     $("#dot").className = "dot" + (isBusy ? " busy" : "");
-    if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
+    if (phase === "vision_encoding") {
+      $("#phase").textContent = "VISION ENCODING";
+    } else if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
       $("#phase").textContent = `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%`;
     } else if (phase === "decode") {
-      $("#phase").textContent = isNum(s.decode_tok_s) ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "DECODE";
+      $("#phase").textContent = isNum(s.decode_tok_s) && s.decode_tok_s > 0 ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "DECODE";
     } else {
-      $("#phase").textContent = phase ? phase.toUpperCase() : "IDLE";
+      $("#phase").textContent = phaseLabel;
     }
     const modelName = typeof s.model === "string" && s.model ? s.model : "";
     const statsModelChanged = Boolean(modelName && modelName !== lastStatsModel);
@@ -5283,11 +5328,11 @@ function refreshStats({ fromTimer = false } = {}) {
     $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
 
     const l = s.last && typeof s.last === "object" ? s.last : {};
-    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n)
+    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2
       ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
 
     // 01 RUNTIME
-    $("#e-phase").textContent = phase ? phase.toUpperCase() : "—";
+    $("#e-phase").textContent = phase ? phaseLabel : "—";
     if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
       $("#e-prefill").textContent = `${fmtInt(s.prefill_done)} / ${fmtInt(s.prefill_total)}`;
     } else if (isNum(l.prompt_ms) && l.prompt_ms > 0 && isNum(l.prompt_n)) {
@@ -5296,10 +5341,14 @@ function refreshStats({ fromTimer = false } = {}) {
     } else {
       $("#e-prefill").textContent = "—";
     }
-    if (phase === "decode" && isNum(s.generated) && isNum(s.decode_tok_s)) {
-      $("#e-decode").textContent = `${Math.round(s.generated).toLocaleString()} TOK · ${s.decode_tok_s.toFixed(2)}/S`;
-    } else if (isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n)) {
+    if (phase === "decode" && isNum(s.generated)) {
+      $("#e-decode").textContent = isNum(s.decode_tok_s) && s.decode_tok_s > 0
+        ? `${Math.round(s.generated).toLocaleString()} TOK · ${s.decode_tok_s.toFixed(2)}/S`
+        : `${Math.round(s.generated).toLocaleString()} TOK`;
+    } else if (isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2) {
       $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S`;
+    } else if (isNum(l.predicted_n) && l.predicted_n > 0) {
+      $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK`;
     } else {
       $("#e-decode").textContent = "—";
     }
@@ -5308,6 +5357,28 @@ function refreshStats({ fromTimer = false } = {}) {
     $("#e-kv").textContent = isNum(l.prompt_n) && l.prompt_n > 0 && isNum(l.cache_n)
       ? `${((100 * l.cache_n) / l.prompt_n).toFixed(1)}% REUSED` : "—";
     $("#e-req").textContent = fmtInt(s.requests);
+    const vis = s.vision && typeof s.vision === "object" ? s.vision : null;
+    if (vis) {
+      const visEl = $("#e-vision");
+      if (vis.loaded === false) {
+        visEl.textContent = "OFF";
+        visEl.title = "";
+      } else if (phase === "vision_encoding") {
+        visEl.textContent = "ENCODING";
+        visEl.title = "";
+      } else if (isNum(vis.last_images) && vis.last_images > 0) {
+        const parts = [`${Math.round(vis.last_images).toLocaleString()} IMG`];
+        if (isNum(vis.last_tokens) && vis.last_tokens > 0) parts.push(`${Math.round(vis.last_tokens).toLocaleString()} TOK`);
+        if (isNum(vis.last_encode_ms) && vis.last_encode_ms > 0) parts.push(fmtMs(vis.last_encode_ms));
+        visEl.textContent = parts.join(" · ");
+        visEl.title = isNum(vis.total_images) && vis.total_images > 0
+          ? `TOTAL ${Math.round(vis.total_images).toLocaleString()} IMG · ${fmtMs(vis.total_encode_ms)}` : "";
+      } else if (vis.loaded === true) {
+        const lim = serverProps && serverProps.vision_limits;
+        visEl.textContent = lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON";
+        visEl.title = "";
+      }
+    }
 
     // 02 EXPERT CACHE
     const c = s.cache && typeof s.cache === "object" ? s.cache : {};

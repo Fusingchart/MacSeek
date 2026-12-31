@@ -33,9 +33,9 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
   for (int32_t i = 0; i < tok_.n_vocab(); i++)
     if (tok_.is_eog(i)) eog_.push_back(i);
   sampler_ = sample::CpuSampler(m_->config().vocab, eog_);
-  m_->set_progress([this](int done, int total) {
+  m_->set_progress([this](int done, int /*total*/) {
     std::lock_guard<std::mutex> g(smu_);
-    pf_done_ = done; pf_total_ = total;
+    pf_done_ = std::clamp(pf_base_offset_ + done, 0, pf_total_);
   });
 }
 
@@ -60,6 +60,7 @@ std::string ModelBackend::status_json() const {
   MemStatus mem_cur{};
   MemStatus mem_base{};
   bool mem_press = false;
+  ds41::VisionStats vst{};
   if (m_) {
     const ExpertCache& ec = m_->experts();
     cs = ec.total_stats();
@@ -70,6 +71,11 @@ std::string ModelBackend::status_json() const {
     if (const EngramFetcher* ef = m_->engram()) {
       est = ef->stats();
       has_engram = true;
+    }
+    if (const ds41::VisionEncoder* ve = m_->vision()) {
+      vst.loaded = true;
+      vst.proj_dim = ve->proj_dim();
+      vst.max_image_tokens = ve->max_image_tokens();
     }
     {
       std::lock_guard<std::mutex> mg(mem_mu_);
@@ -92,7 +98,7 @@ std::string ModelBackend::status_json() const {
   r.set("prefill_done", json::Value((long long)pf_done_));
   r.set("prefill_total", json::Value((long long)pf_total_));
   r.set("generated", json::Value((long long)gen_n_));
-  r.set("decode_tok_s", json::Value(gen_ms_ > 0 ? gen_n_ / (gen_ms_ / 1e3) : 0.0));
+  r.set("decode_tok_s", json::Value(ds41::compute_decode_tok_s(gen_n_, gen_ms_)));
   r.set("context_used", json::Value((long long)context_used_.load(std::memory_order_relaxed)));
   r.set("context_max", json::Value((long long)max_ctx_));
   r.set("requests", json::Value(requests_));
@@ -131,6 +137,12 @@ std::string ModelBackend::status_json() const {
   sp.set("drafts_accepted", json::Value((long long)drafts_acc_));
   sp.set("drafts_proposed", json::Value((long long)drafts_prop_));
   r.set("spec", std::move(sp));
+  vst.last_images = vision_last_images_;
+  vst.last_tokens = vision_last_tokens_;
+  vst.last_encode_ms = vision_last_encode_ms_;
+  vst.total_images = vision_total_images_;
+  vst.total_encode_ms = vision_total_encode_ms_;
+  r.set("vision", ds41::build_vision_stats_json(vst));
   if (has_engram) r.set("engram", ds41::build_engram_stats_json(est));
   if (has_mem) r.set("memory", ds41::build_memory_stats_json(mem_cur, mem_base, mem_press));
   return r.dump();
@@ -199,8 +211,42 @@ bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                   std::vector<server::ImageAttachment>& out_atts,
                                   std::string* err,
                                   int* http_status) {
-  return server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
-                                           out_atts, err, http_status);
+  if (image_blocks.empty()) {
+    expanded_ids = raw_ids;
+    out_atts.clear();
+    return true;
+  }
+  struct PhaseGuard {
+    std::mutex& mu;
+    std::string& phase;
+    int& inflight;
+    ~PhaseGuard() {
+      std::lock_guard<std::mutex> g(mu);
+      if (inflight > 0) inflight--;
+      if (inflight == 0 && phase == "vision_encoding") phase = "idle";
+    }
+  };
+  {
+    std::lock_guard<std::mutex> g(smu_);
+    vision_inflight_++;
+    if (phase_ == "idle") phase_ = "vision_encoding";
+  }
+  PhaseGuard guard{smu_, phase_, vision_inflight_};
+  Timer tv;
+  const bool ok = server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
+                                                    out_atts, err, http_status);
+  if (ok) {
+    const double enc_ms = tv.ms();
+    int total_toks = 0;
+    for (const auto& att : out_atts) total_toks += att.n_tokens;
+    std::lock_guard<std::mutex> g(smu_);
+    vision_last_images_ = (int)out_atts.size();
+    vision_last_tokens_ = total_toks;
+    vision_last_encode_ms_ = enc_ms;
+    vision_total_images_ += (long long)out_atts.size();
+    vision_total_encode_ms_ += enc_ms;
+  }
+  return ok;
 }
 
 bool ModelBackend::inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
@@ -265,7 +311,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
                               const std::function<bool(int32_t)>& emit) {
   {
     std::lock_guard<std::mutex> g(smu_);
-    requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; gen_n_ = 0; gen_ms_ = 0;
+    requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; pf_base_offset_ = 0; gen_n_ = 0; gen_ms_ = 0;
     spec_active_ = false; spec_steps_ = 0; drafts_acc_ = 0; drafts_prop_ = 0;
     last_ = server::GenStats{};
     last_.prompt_n = (int)prompt.size();
@@ -273,7 +319,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   }
   auto set_error = [&](int status, const char* type, std::string msg, std::string code = "") {
     std::lock_guard<std::mutex> g(smu_);
-    phase_ = "idle";
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     last_err_.http_status = status;
     last_err_.type = type;
     last_err_.code = std::move(code);
@@ -281,7 +327,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   };
   auto set_error_if_empty = [&](int status, const char* type, std::string msg, std::string code = "") {
     std::lock_guard<std::mutex> g(smu_);
-    phase_ = "idle";
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     if (last_err_.message.empty()) {
       last_err_.http_status = status;
       last_err_.type = type;
@@ -358,6 +404,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   } else {
     reset_kv_state();
   }
+  {
+    std::lock_guard<std::mutex> g(smu_);
+    pf_done_ = 0;
+    pf_total_ = (int)(prompt.size() - cached);
+    pf_base_offset_ = 0;
+  }
   const int V = m_->config().vocab;
   const bool gpu_sampling = env_int("MACSEEK_GPU_SAMPLING", 1) != 0;
   const sample::SamplingPlan splan = sample::plan_sampling(p, gpu_sampling);
@@ -422,6 +474,11 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     ckpt_ = m_->checkpoint();
     ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
     ckpt_imgs_ = to_img_meta(cut);
+    {
+      std::lock_guard<std::mutex> g(smu_);
+      pf_base_offset_ += (int)(cut - cached);
+      pf_done_ = std::min(pf_total_, pf_base_offset_);
+    }
     if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) {
       reset_kv_state();
       set_error_if_empty(500, "server_error", "prefill failed");
@@ -462,6 +519,8 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     spec_active_ = use_spec;
   }
   Timer td;
+  bool decode_started = false;
+  int decode_steps_done = 0;
   float last_m = -1.f;
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
@@ -472,15 +531,19 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     const bool eog = tok_.is_eog(t);
     {
       std::lock_guard<std::mutex> g(smu_);
-      gen_n_ = (int)gen.size(); gen_ms_ = td.ms();
-      last_.predicted_n = gen_n_; last_.predicted_ms = gen_ms_;
+      gen_n_ = (int)gen.size();
+      gen_ms_ = decode_steps_done > 0 ? td.ms() : 0.0;
+      last_.predicted_n = gen_n_;
+      last_.predicted_ms = gen_ms_;
     }
     if (!emit(t)) { fin = Finish::Cancelled; break; }
     if (eog) { fin = Finish::Stop; break; }
     if ((int)hist_.size() + 1 >= max_ctx_) { fin = Finish::Length; break; }
     if ((int)gen.size() >= max_tokens) { fin = Finish::Length; break; }
+    if (!decode_started) { td.reset(); decode_started = true; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
+      decode_steps_done++;
       int32_t evicted_rep_tok = -1;
       if (p.repeat_last_n > 0 && hist_.size() >= (size_t)p.repeat_last_n) {
         evicted_rep_tok = hist_[hist_.size() - (size_t)p.repeat_last_n];
@@ -500,6 +563,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       Timer tstep;
       if (k <= 1) {
         next_gpu_tok = m_->decode(t);
+        decode_steps_done++;
         hist_.push_back(t);
         context_used_.store(hist_.size(), std::memory_order_relaxed);
         last_m = m_->last_margin();
@@ -509,6 +573,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         reach[0] = 1.0f;
         for (int j = 1; j < k; j++) reach[j] = reach[j - 1] * pred_p[j];
         int keep = m_->verify_step(in_buf, k, out_buf, out_m, reach);
+        decode_steps_done++;
         drafter_->record_step(k, keep, tstep.ms(), tier, pred_p);
         spec_steps++;
         drafts_prop += (k - 1);
@@ -542,31 +607,37 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       }
     } else if (gpu_greedy) {
       next_gpu_tok = m_->decode(t);
+      decode_steps_done++;
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else if (gpu_gumbel) {
       next_gpu_tok = m_->decode(t, nullptr, (float)p.temperature, rng_());
+      decode_steps_done++;
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
     } else {
       m_->decode_topk(t, gpu_k, (float)p.temperature, tk_out);
+      decode_steps_done++;
       next_gpu_tok = sample_from_topk(tk_out);
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
     }
   }
+  const double dec_ms = decode_steps_done > 0 ? td.ms() : 0.0;
   {
     std::lock_guard<std::mutex> g(smu_);
-    last_.predicted_ms = td.ms();
-    phase_ = "idle";
+    gen_ms_ = dec_ms;
+    last_.predicted_ms = dec_ms;
+    phase_ = vision_inflight_ > 0 ? "vision_encoding" : "idle";
     spec_active_ = false;
   }
+  const double dec_tok_s = ds41::compute_decode_tok_s((int)gen.size(), dec_ms);
   if (spec_steps > 0)
     fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s | spec %d steps, drafts %ld/%ld = %.1f%%)\n",
-            gen.size(), td.ms(), gen.size() / (td.ms() / 1e3), spec_steps, drafts_acc, drafts_prop,
+            gen.size(), dec_ms, dec_tok_s, spec_steps, drafts_acc, drafts_prop,
             drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0);
   else
-    fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s)\n", gen.size(), td.ms(), gen.size() / (td.ms() / 1e3));
+    fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s)\n", gen.size(), dec_ms, dec_tok_s);
   return fin;
 }
 

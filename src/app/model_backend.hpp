@@ -68,13 +68,19 @@ class ModelBackend : public server::Backend {
   mutable std::mutex smu_;
   server::GenStats last_;
   server::GenError last_err_;
-  std::string phase_ = "idle";               // idle | prefill | decode
-  int pf_done_ = 0, pf_total_ = 0, gen_n_ = 0;
+  std::string phase_ = "idle";               // idle | vision_encoding | prefill | decode
+  int pf_done_ = 0, pf_total_ = 0, pf_base_offset_ = 0, gen_n_ = 0;
   double gen_ms_ = 0;
   long long requests_ = 0;
   bool spec_active_ = false;
   int spec_steps_ = 0;
   long drafts_acc_ = 0, drafts_prop_ = 0;
+  int vision_inflight_ = 0;
+  int vision_last_images_ = 0;
+  int vision_last_tokens_ = 0;
+  double vision_last_encode_ms_ = 0.0;
+  long long vision_total_images_ = 0;
+  double vision_total_encode_ms_ = 0.0;
 
   // Guarded separately from smu_ so /v1/stats mem_status() syscalls never stall decode steps.
   mutable std::mutex mem_mu_;
