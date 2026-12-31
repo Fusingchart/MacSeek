@@ -104,11 +104,11 @@ static void test_valid_requests() {
 
   // Content-Length: 0 and multi-digit zero values.
   {
-    auto r0 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    auto r0 = parse_raw("POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
     CHECK(r0.ok);
     CHECK(r0.rq.body.empty());
 
-    auto r000 = parse_raw("POST /health HTTP/1.1\r\nContent-Length: 0000\r\n\r\n");
+    auto r000 = parse_raw("POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0000\r\n\r\n");
     CHECK(r000.ok);
     CHECK(r000.rq.body.empty());
   }
@@ -119,6 +119,81 @@ static void test_valid_requests() {
     CHECK(r.ok);
     CHECK_EQ(r.rq.path, std::string("/health"));
     CHECK(r.rq.headers.empty());
+  }
+
+  // RFC 9112 §3.2.2 absolute-form targets (http://, https://, mixed-case, IPv6, missing path, queries).
+  {
+    auto r = parse_raw("GET http://127.0.0.1:8080/v1/models?foo=bar&baz=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.status, 0);
+    CHECK_EQ(r.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r.rq.query, std::string("foo=bar&baz=1"));
+    CHECK_EQ(r.rq.header("host"), std::string("127.0.0.1:8080"));
+  }
+  {
+    auto r = parse_raw("POST https://example.com:8443/v1/chat/completions HTTP/1.1\r\nHost: example.com:8443\r\nContent-Length: 2\r\n\r\n{}");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.method, std::string("POST"));
+    CHECK_EQ(r.rq.path, std::string("/v1/chat/completions"));
+    CHECK(r.rq.query.empty());
+    CHECK_EQ(r.rq.body, std::string("{}"));
+  }
+  {
+    auto r1 = parse_raw("GET HTTP://localhost:8080/health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/health"));
+    CHECK(r1.rq.query.empty());
+
+    auto r2 = parse_raw("GET HtTpS://localhost:8080/v1/health?x=1 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/v1/health"));
+    CHECK_EQ(r2.rq.query, std::string("x=1"));
+  }
+  {
+    auto r = parse_raw("GET http://[::1]:8080/v1/models?a=1 HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r.rq.query, std::string("a=1"));
+  }
+  {
+    auto r1 = parse_raw("GET http://127.0.0.1:8080 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/"));
+    CHECK(r1.rq.query.empty());
+
+    auto r2 = parse_raw("GET http://127.0.0.1:8080?a=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/"));
+    CHECK_EQ(r2.rq.query, std::string("a=1"));
+  }
+  {
+    auto r = parse_raw("OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.method, std::string("OPTIONS"));
+    CHECK_EQ(r.rq.path, std::string("*"));
+    CHECK(r.rq.query.empty());
+  }
+  // RFC 9112 §3.2.2: absolute-form target authority overrides or populates Host header.
+  {
+    auto r1 = parse_raw("GET http://target.example:8080/health HTTP/1.1\r\nHost: ignored.example:9999\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/health"));
+    CHECK_EQ(r1.rq.header("host"), std::string("target.example:8080"));
+
+    auto r2 = parse_raw("GET http://target.example:8080/health HTTP/1.0\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/health"));
+    CHECK_EQ(r2.rq.header("host"), std::string("target.example:8080"));
+
+    auto r3 = parse_raw("GET http://[::1]:8080/v1/models HTTP/1.1\r\nHost: other.example\r\n\r\n");
+    CHECK(r3.ok);
+    CHECK_EQ(r3.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r3.rq.header("host"), std::string("[::1]:8080"));
+
+    auto r4 = parse_raw("GET http://[::1]/health HTTP/1.1\r\nHost: other.example\r\n\r\n");
+    CHECK(r4.ok);
+    CHECK_EQ(r4.rq.path, std::string("/health"));
+    CHECK_EQ(r4.rq.header("host"), std::string("[::1]"));
   }
 }
 
@@ -210,6 +285,27 @@ static void test_framing_smuggling_and_te() {
     CHECK_EQ(r2.status, 400);
   }
 
+  // Duplicate Host header (same or mixed case) -> 400.
+  {
+    auto r1 = parse_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nhost: evil.example\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Missing Host header on HTTP/1.1 -> 400 (HTTP/1.0 remains allowed by parser).
+  {
+    auto r1 = parse_raw("GET /health HTTP/1.1\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET /health HTTP/1.0\r\n\r\n");
+    CHECK(r2.ok);
+  }
+
   // Single Transfer-Encoding (chunked or any other coding) -> 501.
   {
     auto r1 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
@@ -244,7 +340,7 @@ static void test_content_length_validation() {
 
   // Oversized body -> 413.
   {
-    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: 101\r\n\r\n", /*max_body=*/100);
+    auto r = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 101\r\n\r\n", /*max_body=*/100);
     CHECK(!r.ok);
     CHECK_EQ(r.status, 413);
   }
@@ -252,7 +348,7 @@ static void test_content_length_validation() {
   // Overflow guard on body_start + clen when max_body == SIZE_MAX -> 413.
   {
     std::string huge = std::to_string(std::numeric_limits<size_t>::max());
-    auto r = parse_raw("POST / HTTP/1.1\r\nContent-Length: " + huge + "\r\n\r\n",
+    auto r = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + huge + "\r\n\r\n",
                        /*max_body=*/std::numeric_limits<size_t>::max());
     CHECK(!r.ok);
     CHECK_EQ(r.status, 413);
@@ -276,6 +372,36 @@ static void test_request_line_validation() {
       "GET / HTTP/1.1\r",            // bare CR
       "GET / HTTP/1.1\n",            // bare LF
       std::string("GET /\0foo HTTP/1.1", 18),  // embedded NUL
+      "GET http:// HTTP/1.1",                    // empty authority
+      "GET http:///health HTTP/1.1",             // empty authority with path
+      "GET https:///v1/models HTTP/1.1",         // empty authority (https)
+      "GET http://?a=1 HTTP/1.1",                // empty authority with query
+      "GET http://#frag HTTP/1.1",               // fragment in authority
+      "GET ftp://127.0.0.1:8080/health HTTP/1.1",  // unsupported scheme
+      "GET ws://127.0.0.1:8080/health HTTP/1.1",   // unsupported scheme
+      "GET http:/health HTTP/1.1",               // malformed scheme
+      "GET http:health HTTP/1.1",                // malformed scheme
+      "GET health HTTP/1.1",                     // non-origin relative target
+      "GET ?a=1 HTTP/1.1",                       // query without path
+      "OPTIONS *?a=1 HTTP/1.1",                  // asterisk-form with query
+      "GET http://user@127.0.0.1:8080/health HTTP/1.1",        // userinfo rejected
+      "GET http://user:pass@127.0.0.1:8080/health HTTP/1.1",   // user:pass rejected
+      "GET http://@127.0.0.1/health HTTP/1.1",                 // bare @ userinfo rejected
+      "GET http://:8080/health HTTP/1.1",                      // empty host with port
+      "GET http://127.0.0.1:/health HTTP/1.1",                 // empty port
+      "GET http://127.0.0.1:abc/health HTTP/1.1",              // non-numeric port
+      "GET http://127.0.0.1:0/health HTTP/1.1",                // port 0 out of range
+      "GET http://127.0.0.1:65536/health HTTP/1.1",            // port > 65535 out of range
+      "GET http://127.0.0.1:999999/health HTTP/1.1",           // huge port
+      "GET http://[::1/health HTTP/1.1",                       // unclosed IPv6 bracket
+      "GET http://::1]/health HTTP/1.1",                       // unopened IPv6 bracket
+      "GET http://[]/health HTTP/1.1",                         // empty IPv6 literal
+      "GET http://[::1]extra/health HTTP/1.1",                 // trailing junk after IPv6
+      "GET http://[::1]:abc/health HTTP/1.1",                  // bad IPv6 port
+      "GET http://[::1]:65536/health HTTP/1.1",                // IPv6 port out of range
+      "GET http://[not-ipv6]/health HTTP/1.1",                 // invalid IPv6 address
+      "GET http://::1/health HTTP/1.1",                        // unbracketed IPv6
+      "GET http://host[1]/health HTTP/1.1",                    // stray bracket in host
   };
   for (const auto& line : bad_lines) {
     auto r = parse_raw(line + "\r\nHost: x\r\n\r\n");
@@ -309,19 +435,19 @@ static void test_header_caps() {
   // Exact max_request_line_bytes accepted; +1 rejected with 431.
   {
     const std::string line = "GET /1234 HTTP/1.1";  // 18 bytes
-    auto ok = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size());
+    auto ok = parse_raw(line + "\r\nHost: 127.0.0.1\r\n\r\n", 1024, 1024, 16, line.size());
     CHECK(ok.ok);
-    auto fail = parse_raw(line + "\r\n\r\n", 1024, 1024, 16, line.size() - 1);
+    auto fail = parse_raw(line + "\r\nHost: 127.0.0.1\r\n\r\n", 1024, 1024, 16, line.size() - 1);
     CHECK(!fail.ok);
     CHECK_EQ(fail.status, 431);
   }
 
   // Exact max_header_count accepted; +1 rejected with 431.
   {
-    const std::string req2 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\n\r\n";
+    const std::string req2 = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nH2: b\r\n\r\n";
     auto ok = parse_raw(req2, 1024, 1024, 2, 1024);
     CHECK(ok.ok);
-    const std::string req3 = "GET / HTTP/1.1\r\nH1: a\r\nH2: b\r\nH3: c\r\n\r\n";
+    const std::string req3 = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nH2: b\r\nH3: c\r\n\r\n";
     auto fail = parse_raw(req3, 1024, 1024, 2, 1024);
     CHECK(!fail.ok);
     CHECK_EQ(fail.status, 431);
@@ -412,7 +538,7 @@ static void test_server_status_mapping() {
 
   // Valid request -> 200 OK
   {
-    std::string resp = send_raw_and_read_resp(port, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    std::string resp = send_raw_and_read_resp(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
   }
 
@@ -424,7 +550,8 @@ static void test_server_status_mapping() {
 
   // Oversized body -> 413 Payload Too Large
   {
-    std::string resp = send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nContent-Length: 64\r\n\r\n");
+    std::string resp =
+        send_raw_and_read_resp(port, "POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n");
     CHECK(resp.find("HTTP/1.1 413 Payload Too Large\r\n") == 0);
   }
 
@@ -451,6 +578,126 @@ static void test_server_status_mapping() {
   srv.stop();
 }
 
+static void test_read_headers_and_body_buffer_reclaim() {
+  // 1. Split read_headers + read_body preserves pipelined requests and clean idle EOF.
+  {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const std::string wire =
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+        "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    server::send_all(fds[1], wire.data(), wire.size());
+    ::close(fds[1]);
+
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)3);
+    CHECK_EQ(rq.method, std::string("POST"));
+    CHECK_EQ(rq.path, std::string("/a"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, 1024, &err, &status));
+    CHECK_EQ(rq.body, std::string("abc"));
+
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)0);
+    CHECK_EQ(rq.method, std::string("GET"));
+    CHECK_EQ(rq.path, std::string("/b"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, 1024, &err, &status));
+    CHECK(rq.body.empty());
+
+    CHECK(!server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(status, 0);
+    CHECK(err.empty());
+    ::close(fds[0]);
+  }
+
+  // 2. When buf holds the exact body with no pipelined bytes, read_body moves buf without copying
+  //    and resets buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;  // 128 KiB (> kMaxRetainedBuf)
+    std::string buf(body_len, 'M');
+    const char* prev_ptr = buf.data();
+    CHECK(buf.capacity() > server::kMaxRetainedBuf);
+
+    server::HttpRequest rq;
+    std::string err;
+    int status = -1;
+    CHECK(server::read_body(-1, buf, rq, body_len, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body.size(), body_len);
+    CHECK_EQ(rq.body.data(), prev_ptr);  // zero-copy move
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+  }
+
+  // 3. Socket-streamed >64 KiB body with no pipelined bytes drops buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;
+    const std::string payload(body_len, 'Z');
+    const std::string wire =
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+        std::to_string(body_len) + "\r\n\r\n" + payload;
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::thread writer([wfd = fds[1], wire]() {
+      server::send_all(wfd, wire.data(), wire.size());
+      ::close(wfd);
+    });
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, body_len);
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body, payload);
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+    ::close(fds[0]);
+    writer.join();
+  }
+
+  // 4. Socket-streamed >64 KiB body followed by pipelined bytes preserves the pipelined request
+  //    and compacts buf.capacity() <= kMaxRetainedBuf.
+  {
+    const size_t body_len = 128u << 10;
+    const std::string payload(body_len, 'P');
+    const std::string next_req = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+    const std::string wire =
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+        std::to_string(body_len) + "\r\n\r\n" + payload + next_req;
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::thread writer([wfd = fds[1], wire]() {
+      server::send_all(wfd, wire.data(), wire.size());
+      ::close(wfd);
+    });
+    std::string buf, err;
+    server::HttpRequest rq;
+    size_t clen = 0;
+    int status = -1;
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, body_len);
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK_EQ(rq.body, payload);
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+
+    // Second pipelined request must parse cleanly from the compacted buffer.
+    CHECK(server::read_headers(fds[0], buf, rq, clen, &err, &status));
+    CHECK_EQ(clen, (size_t)0);
+    CHECK_EQ(rq.method, std::string("GET"));
+    CHECK_EQ(rq.path, std::string("/next"));
+    CHECK(server::read_body(fds[0], buf, rq, clen, body_len * 2, &err, &status));
+    CHECK(rq.body.empty());
+    CHECK(buf.empty());
+    CHECK(buf.capacity() <= server::kMaxRetainedBuf);
+    ::close(fds[0]);
+    writer.join();
+  }
+}
+
 int main() {
   test_valid_requests();
   test_keepalive_pipelining_and_eof();
@@ -460,6 +707,7 @@ int main() {
   test_header_validation();
   test_header_caps();
   test_server_status_mapping();
+  test_read_headers_and_body_buffer_reclaim();
   fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

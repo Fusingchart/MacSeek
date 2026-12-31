@@ -26,14 +26,18 @@ via a split hit/miss cost-model DP against calibrated verify costs `C[k]`, falli
 
 Online per-position `tier_of[8]` calibration continuously updates acceptance probabilities (accumulating raw
 pre-calibration probabilities by default via `MACSEEK_SPEC_RAW_CAL=1`) so novel prose falls back to `K=1` cleanly with
-zero regression.
+zero regression. Under normalized curve scaling (`MACSEEK_SPEC_NORM_CURVE=1`), `MACSEEK_SPEC_WARMUP_STEPS=4` defers
+locking per-`K` (`K=2..8`) verify cost EMA entries until 4 `K=1` steps have been observed and rescales locked `K=2..8`
+priors whenever `K=1` latency drifts by more than 25%.
 
 For multi-turn serving, `SpecDrafter::sync_prompt(toks, n, ckpt_pos)` and `SpecDrafter::rollback_to(target_len)` reuse
 drafter state across turns without rebuilding history from scratch: when the incoming prompt extends the current history
 it ingests only the new suffix (`SyncMode::Incremental`); when a new turn diverges at or after a saved checkpoint it
 rolls back post-checkpoint suffix chains, byte-index links, Top-4 tables, unigram counts, and indentation state (bounded
 by `max_undo_tokens`, default `8192`) via `rollback_to` (`SyncMode::RolledBack`); otherwise it falls back to a full
-reset (`SyncMode::FullReset`).
+reset (`SyncMode::FullReset`). On `Incremental` and `RolledBack` turns, `sync_prompt` also resets per-tier acceptance
+calibration priors by default (`MACSEEK_SPEC_RESET_TIER_ON_SYNC=1`, preserving cost EMA) so prior-turn acceptance rates
+do not bias a new prompt domain.
 
 ### 2. 0-ULP Bit-Exact Multi-Token Verification (`Model::verify_step`)
 

@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **207** runtime `MACSEEK_*` variables read under `src/` plus **1** test-only variable read in `tests/test_vision.mm`, organized into three tiers:
+- **Scope**: this document covers all **227** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -36,7 +36,7 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 | `MACSEEK_VERBOSE` | `1` (`ds41.mm`) / `0` (`main.cpp`, `experts.mm`) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/store/experts.mm` | Unified diagnostic logging switch (`0` disables everywhere, `1` enables everywhere; unset defaults to on for model load/stats and off for CLI tokenizer load and expert cache pinning). |
 | `MACSEEK_MAX_POS` | `262144` | `src/kernels/attn.mm` | Maximum sequence length supported for RoPE tables and compressed KV caches. |
 | `MACSEEK_CHUNK` | `4096` | `src/model/ds41.mm` | Maximum prefill chunk size in tokens. |
-| `MACSEEK_ARENA_GB` | `0` (auto via memguard) | `src/model/ds41.mm`, `src/store/experts.mm` | Explicit expert cache arena size in GiB (`0` = auto-size within GPU budget and cap). |
+| `MACSEEK_ARENA_GB` | `0` (auto via memguard) | `src/model/ds41.mm`, `src/store/experts.mm`, `src/store/memguard.cpp` | Explicit expert cache arena size in GiB (`0` = auto-size within GPU budget and cap). |
 | `MACSEEK_SNAP_PIECE` | `32768` | `src/app/model_cmds.mm` | Prefill piece size in tokens when building state snapshots via `macseek snapshot`. |
 
 ### Vision request limits
@@ -55,6 +55,7 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 |---|---|---|---|
 | `MACSEEK_API_KEY` | `""` (auth disabled) | `src/app/main.cpp` | Bearer API key required on `macseek serve` API routes (`Authorization: Bearer <KEY>`; overridden by `--api-key`). |
 | `MACSEEK_CORS_ORIGINS` | `""` (CORS disabled) | `src/app/main.cpp` | Comma-separated CORS origin allowlist for `macseek serve` (overridden by `--cors-origin`). |
+| `MACSEEK_ALLOWED_HOSTS` | `""` (loopback / bound host only) | `src/app/main.cpp` | Comma-separated extra allowed `Host` header values (`host` or `host:port`) for `macseek serve` DNS-rebinding protection (overridden by `--allowed-hosts`). |
 
 ---
 
@@ -66,14 +67,16 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_AUTO_ARENA` | `0` | `src/model/ds41.mm` | Enable portable startup arena sizing from `recommendedMaxWorkingSetSize` and model working set (`0` = legacy `60.0` GiB GPU budget and `45.5` GiB arena cap). |
-| `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
-| `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by auto arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
-| `MACSEEK_ARENA_CAP_GB` | `45.5` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation (`0.0` = uncapped beyond model working set when `MACSEEK_AUTO_ARENA=1`). |
-| `MACSEEK_HEADROOM_GB` | `3.0` | `src/model/ds41.mm` | Host/OS memory headroom in GiB reserved by `recommend_arena_bytes`. |
-| `MACSEEK_PLANNED_GB` | `2.0` | `src/model/ds41.mm` | Planned transient/scratch memory allowance in GiB for arena sizing. |
-| `MACSEEK_SETTLE_ADAPTIVE` | `0` | `src/model/ds41.mm` | Use adaptive startup memory-settle polling instead of the legacy fixed 250 ms loop when host RAM clamps the arena (`1` = enabled). |
+| `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing). |
+| `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
+| `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
+| `MACSEEK_ARENA_CAP_GB` | `45.5` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation (`0.0` = uncapped beyond model working set when `MACSEEK_AUTO_ARENA=1`). |
+| `MACSEEK_HEADROOM_GB` | `3.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Host/OS memory headroom in GiB reserved by `recommend_arena_bytes`. |
+| `MACSEEK_PLANNED_GB` | `2.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Planned transient/scratch memory allowance in GiB for arena sizing. |
+| `MACSEEK_ARENA_REMAINDER` | `1` | `src/store/experts.mm`, `src/store/experts.hpp` | Distribute `arena_bytes % per_layer_bytes` remainder slots across size classes when routing stats are absent (`0` = legacy floor division). |
+| `MACSEEK_SETTLE_ADAPTIVE` | `1` | `src/model/ds41.mm` | Use adaptive startup memory-settle polling instead of the legacy fixed 250 ms loop when host RAM clamps the arena (`1` = enabled, `0` = legacy fixed polling). |
 | `MACSEEK_PARALLEL_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Parallelize startup router BF16 validation/packing and predictor router quantization across layers (`0` = sequential). |
+| `MACSEEK_FUSED_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Fuse startup router F32→BF16 validation/packing with predictor (`Q4_0`/`Q8_0`) quantization in a single pass (`0` = separate passes). |
 | `MACSEEK_ARENA_PREFAULT` | `1` | `src/store/experts.mm` | Prefault anonymous expert arena pages at allocation time. |
 | `MACSEEK_ARENA_MLOCK` | `0` | `src/store/experts.mm` | Wire (`mlock`) the expert arena pages (`1` = on). |
 | `MACSEEK_CLASS_SLACK_PCT` | `9.0` | `src/store/experts.mm` | Per-size-class slot allocation slack percentage. |
@@ -92,7 +95,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
-| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Enable slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults). |
+| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable). |
+| `MACSEEK_PF_COUNT_INFLIGHT` | `0` | `src/store/prefetch_policy.hpp`, `src/store/experts.mm` | Opt-in tracking of both queued and active worker-executing prefetch requests against `qdepth_cap` (`0` = queued-only legacy count; `1` = include active in-flight requests). |
 | `MACSEEK_PF_LARGE_SLOT_MB` | `12.0` | `src/store/prefetch_policy.hpp` | Expert slot size threshold in MiB above which `MACSEEK_PF_SLOT_AUTO=1` enables large-slot prefetch caps. |
 | `MACSEEK_EMBD_RESIDENT` | `0` | `src/store/weights.cpp` | Keep `token_embd.weight` resident on GPU (`0` = `pread` on demand). |
 | `MACSEEK_WEIGHTS_THREADS` | `8` | `src/store/weights.cpp` | Parallel `pread` threads for loading resident dense weights. |
@@ -109,6 +113,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ENGRAM_THREADS` | `32` | `src/store/engram.cpp` | `IoPool` worker thread count / queue depth for Engram row fetches. |
 | `MACSEEK_ENGRAM_MODE` | `"exact"` | `src/store/engram.cpp` | Engram SSD read granularity: `exact` (exact row byte length, format-dependent), `4k`, or `16k`. |
 | `MACSEEK_ENGRAM_CACHE_MB` | `-1` (uses struct default `512` MiB) | `src/store/engram.cpp` | Engram RAM row cache size in MiB (`0` disables cache). |
+| `MACSEEK_ENGRAM_CACHE_OPT` | `1` | `src/store/engram.cpp`, `src/store/engram.hpp` | Use exact set counts and fast range reduction in the Engram RAM row cache (`0` = legacy power-of-2 modulo indexing). |
 | `MACSEEK_ENGRAM_AHEAD` | `1` | `src/model/ds41.mm` | Overlap next-chunk Engram row prefetch during chunked prefill. |
 | `MACSEEK_ENGRAM_SPLIT_SYNC` | `0` | `src/model/ds41.mm` | Split Engram row-fetch synchronization independently per Engram layer (`1` = per-layer sync; `0` = combined wait). |
 
@@ -176,6 +181,11 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_GROUP_SMALL_MAX` | `0` | `src/model/ds41.mm` | Maximum prefill chunk token count for `MACSEEK_MOE_GROUP_SMALL`. |
 | `MACSEEK_MATVEC_N_MAX` | `16` | `src/model/ds41.mm` | Maximum batch size `n` using the small-`n` `matvec_n` path instead of GEMM. |
 | `MACSEEK_PF_X16` | `1` | `src/model/ds41.mm` | Convert `P.x`/`P.qrn` to F16 once per prefill layer for reuse across projections. |
+| `MACSEEK_PF_FUSE` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Master switch for prefill (`n > mvn_max`) DRAM-reduction fusions (`wo_a` strided F16, HC/RMSNorm F16, shared router F16, MoE group-0 overwrite). |
+| `MACSEEK_PF_FUSE_WOA` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Write `wo_a` directly to strided F16 `oa_use`, skipping `P.otmp`, `m_ungroup`, and `L.o_b` F32→F16 conversion. |
+| `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
+| `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
+| `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`0`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
 | `MACSEEK_PF_CANCEL` | `1` | `src/model/ds41.mm` | Cancel stale pending prefetches when moving to the next layer. |
 | `MACSEEK_PF_GPU_WAIT` | `0` (CPU waits) | `src/model/ds41.mm` | Use GPU `MTLSharedEvent` waits for prefill expert I/O (`0` = CPU waits before commit). |
@@ -220,10 +230,13 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
+| `MACSEEK_LAZY_KV_ALLOC` | `0` | `src/kernels/attn.mm` | Skip eager startup zero-fill of compressed KV (`ckv`) and indexer key (`ikey`) buffers (`0` = eager zero-fill, `1` = opt-in lazy allocation). |
+| `MACSEEK_BATCH_LAYOUT_PROBES` | `0` | `src/kernels/attn.mm` | Batch startup `attn_pf2`, `attn_idx`, and prefill MoE cooperative-tensor layout probes into a single command buffer (`0` = separate probes, `1` = batched). |
 | `MACSEEK_ATTN_KCHUNK` | `16384` | `src/kernels/attn.mm` | Prefill indexer key chunk size (multiple of 64). |
 | `MACSEEK_ATTN_DEC_SPLIT` | `64` | `src/kernels/attn.mm` | Decode split-K rows per threadgroup (multiple of 16). |
 | `MACSEEK_ATTN_DEC_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in decode (`8` or `16`). |
 | `MACSEEK_ATTN_DEC_FAST` | `1` | `src/kernels/attn.mm` | Tensor-op decode indexer scorer + histogram/compaction top-k (`0` = simdgroup fallback). |
+| `MACSEEK_IDX_DEC_LIST_OPT` | `0` | `src/kernels/attn.mm` | Opt-in 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, `0` = 64-key baseline, `1` = opt-in). |
 | `MACSEEK_ATTN_DEC_MPP` | `0` | `src/kernels/attn.mm` | Route decode sparse attention through the two-pass tensor path (`1` = enabled). |
 | `MACSEEK_ATTN_PF_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in prefill (`8` or `16`). |
 | `MACSEEK_ATTN_PF_UNION` | `1` | `src/kernels/attn.mm` | Score only the per-tile union of candidate blocks on prefill layers 24..36. |
@@ -231,9 +244,13 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_PF_QBLOCK` | `512` | `src/kernels/attn.mm` | Queries per unfolded two-pass prefill attention block. |
 | `MACSEEK_ATTN_PF_SCORE_REG` | `1` | `src/kernels/attn.mm` | Keep prefill indexer head sum in registers (`0` = threadgroup-memory epilogue). |
 | `MACSEEK_ATTN_PF_FOLD` | `1` | `src/kernels/attn.mm` | Fold softmax into both passes of prefill sparse attention. |
-| `MACSEEK_ATTN_PF_MFILTER` | `1` | `src/kernels/attn.mm` | Filter chunk elements below running top-k minimum before merging. |
-| `MACSEEK_ATTN_PF2_QBLOCK` | `64` | `src/kernels/attn.mm` | Queries per pipelined block in folded two-pass prefill attention. |
-| `MACSEEK_ATTN_PF_IDX_QBLOCK` | `256` | `src/kernels/attn.mm` | Queries per pipelined block in prefill candidate-union indexer (`0` = whole chunk). |
+| `MACSEEK_ATTN_PF_MFILTER` | `1` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Filter chunk elements below running top-k minimum before merging. |
+| `MACSEEK_ATTN_PF2_QBLOCK` | `64` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Queries per pipelined block in folded two-pass prefill attention. |
+| `MACSEEK_ATTN_PF2_PACKED` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in `<= 16 KiB` packed threadgroup-SRAM folded two-pass prefill attention kernels (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`; `0` = baseline, `1` = packed). |
+| `MACSEEK_ATTN_PF_IDX_QBLOCK` | `256` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Queries per pipelined block in prefill candidate-union indexer (`0` = whole chunk). |
+| `MACSEEK_ATTN_PF_IDX_OPT` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (`0` = baseline, `1` = opt-in). |
+| `MACSEEK_ATTN_PF_DENSE_QBLOCK` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in dense prefill index layers (L2/8/14/20) query block size (e.g. `128`; `0` = whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT=1`). |
+| `MACSEEK_ATTN_PF_MFILTER_2048` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in Layer 20 `BS` running top-2048 threshold-filtered merge in `attn_topk_merge_f` (`0` = baseline, `1` = opt-in; gated by `MACSEEK_ATTN_PF_IDX_OPT=1` and `MACSEEK_ATTN_PF_MFILTER=1`). |
 
 ### Architecture kernels (hyper-connections and router)
 
@@ -258,6 +275,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MVN_SG` | `0` (auto) | `src/kernels/quant.mm` | `matvec_n` simdgroups per threadgroup override (`0` = auto). |
 | `MACSEEK_MVB_NR` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` rows per thread override (`0` = auto). |
 | `MACSEEK_MVB_NSG` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` simdgroups per threadgroup override (`0` = auto). |
+| `MACSEEK_MVB_KQUANT_EXACT` | `1` | `src/kernels/quant.mm` | Enable single-unpack `dot_b` reuse in `q_mv_b` for `Q4_K`, `Q3_K`, and `Q2_K` (`0` = fall back to per-token `Q::dot`). |
+| `MACSEEK_QUANT_ALU_LUT` | `0` | `src/kernels/quant.mm`, `src/kernels/quant_blocks.h` | Opt-in branchless ALU sign/grid computation for `Q1_0`, `IQ2_XXS`, and `IQ2_XS` (`0` = baseline constant-memory LUTs, `1` = branchless ALU). |
 | `MACSEEK_MM_TILE` | `""` (auto by `n`) | `src/kernels/quant.mm` | Fused matmul tile override (`TMxTN_bNB[_sNSG]`, e.g. `128x64_b2_s4`). |
 | `MACSEEK_MM_PREDEQ_N` | `512` | `src/kernels/quant.mm` | Minimum `n` to pre-dequantize weights to F16 for dense GEMM (`0` = never). |
 | `MACSEEK_MOE_GU_NR` | `2` | `src/kernels/quant.mm` | Decode routed MoE gate+up rows per thread. |
@@ -278,14 +297,15 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
+| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations) and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline kernels and `TK=32` down shapes, `1` = optimized). |
 | `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
 | `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD64` | `64x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD48` | `48x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD` | `32x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD16` | `16x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
 
 ---
 
@@ -312,4 +332,5 @@ Diagnostic dumps, profiling overrides (some intentionally produce wrong outputs 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
+| `MACSEEK_TEST_MODEL` | `0` | `tests/test_rollback_checkpoint.mm` | Enable optional end-to-end `ds41::Model` checkpoint/rollback test with real GGUF weights (equivalent to `--model`). |
 | `MACSEEK_VISION_GOLDEN_DIR` | `""` | `tests/test_vision.mm` | Directory containing `golden_patches.bin`, `golden_embeds.bin`, and `test_card.png` for optional real 32-layer `mmproj` parity verification in `test_vision`. |

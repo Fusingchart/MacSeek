@@ -6,21 +6,33 @@
 //   - Clean teardown (Server::stop() and ~Server()) unblocking active sockets and joining all threads
 //   - Async-signal-safe wait() wakeup on SIGINT / SIGTERM
 //   - Latency / throughput check on healthy streaming and non-streaming requests
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "server/http.hpp"
@@ -55,6 +67,78 @@ static int g_fail = 0;
   } while (0)
 
 namespace {
+
+enum class Send503Fault : int {
+  Off = 0,
+  EagainAll = 1,
+  ShortWriteOnce = 2,
+};
+
+std::atomic<int> g_send_503_fault{0};
+std::atomic<int> g_send_503_hits{0};
+std::mutex g_short_write_mu;
+std::unordered_set<int> g_short_written_fds;
+
+using RealSendFn = ssize_t (*)(int, const void*, size_t, int);
+RealSendFn get_real_send() {
+  static RealSendFn fn = reinterpret_cast<RealSendFn>(::dlsym(RTLD_NEXT, "send"));
+  return fn;
+}
+
+struct ScopedSend503Fault {
+  explicit ScopedSend503Fault(Send503Fault mode) {
+    {
+      std::lock_guard<std::mutex> lk(g_short_write_mu);
+      g_short_written_fds.clear();
+    }
+    g_send_503_hits.store(0, std::memory_order_relaxed);
+    g_send_503_fault.store((int)mode, std::memory_order_release);
+  }
+  ~ScopedSend503Fault() {
+    g_send_503_fault.store((int)Send503Fault::Off, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_short_write_mu);
+    g_short_written_fds.clear();
+  }
+};
+
+int count_open_fds() {
+#if defined(__APPLE__)
+  const char* dir_path = "/dev/fd";
+#else
+  const char* dir_path = "/proc/self/fd";
+#endif
+  DIR* d = ::opendir(dir_path);
+  if (!d) return -1;
+  int n = 0;
+  while (struct dirent* e = ::readdir(d)) {
+    if (e->d_name[0] != '.') n++;
+  }
+  ::closedir(d);
+  return n;
+}
+
+bool peer_closed_within(int fd, int timeout_ms) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (true) {
+    auto now = std::chrono::steady_clock::now();
+    int rem = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (rem < 0) rem = 0;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, rem);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (rc == 0) return false;
+    char tmp[64];
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
+    if (k == 0) return true;
+    if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    if (rem == 0) return false;
+  }
+}
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -97,6 +181,8 @@ std::unique_ptr<tok::Tokenizer> make_test_tokenizer() {
   v.types.push_back(tok::kTokUserDefined);
   v.tokens.push_back("</think>");
   v.types.push_back(tok::kTokUserDefined);
+  v.tokens.push_back("<｜deepseek_image｜>");
+  v.types.push_back(tok::kTokControl);
 
   v.bos = 0;
   v.eos = 1;
@@ -133,7 +219,7 @@ int connect_to(int port, int rcvbuf = 0) {
   return fd;
 }
 
-bool read_resp_timeout(int fd, std::string& buf, Resp& r, int timeout_ms = 5000) {
+bool read_resp_timeout(int fd, std::string& buf, Resp& r, int timeout_ms = 5000, bool read_body = true) {
   auto deadline = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
   auto fill = [&]() {
     while (true) {
@@ -181,6 +267,10 @@ bool read_resp_timeout(int fd, std::string& buf, Resp& r, int timeout_ms = 5000)
       buf.erase(0, le + 2 + n + 2);
       if (n == 0) return true;
     }
+  }
+  if (!read_body) {
+    r.body.clear();
+    return true;
   }
   size_t cl = 0;
   size_t p = lh.find("content-length:");
@@ -274,6 +364,8 @@ void test_connection_cap_503(const tok::Tokenizer& tk) {
     if (r.status == 503) {
       got_503++;
       CHECK(r.headers.find("Connection: close") != std::string::npos);
+      CHECK(r.body.find("server busy: max connections reached") != std::string::npos);
+      CHECK(r.body.find("server_error") != std::string::npos);
     }
   }
   CHECK_EQ(got_503, 8);
@@ -653,7 +745,1474 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// Backend that blocks in generate() until release() is called, counting total generate() invocations.
+class GateBackend : public server::Backend {
+ public:
+  explicit GateBackend(const tok::Tokenizer& tk) : tk_(tk), tok_a_(tk.find_token("A")) {}
+  std::string model_id() const override { return "gate-test"; }
+  server::Finish generate(const std::vector<int32_t>&, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      entered_ = true;
+      cv_.notify_all();
+      cv_.wait(lk, [&] { return released_; });
+    }
+    if (!emit(tok_a_)) return server::Finish::Cancelled;
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  void wait_entered() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(2000), [&] { return entered_; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void reset_gate() {
+    std::lock_guard<std::mutex> lk(mu_);
+    entered_ = false;
+    released_ = false;
+    generate_calls_.store(0, std::memory_order_relaxed);
+  }
+
+  std::atomic<int> generate_calls_{0};
+
+ private:
+  const tok::Tokenizer& tk_;
+  int32_t tok_a_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool released_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8a: Queued requests skip be_.generate() when server is stopping
+// ---------------------------------------------------------------------------------------------------------------
+void test_skip_prefill_on_shutdown(const tok::Tokenizer& tk) {
+  auto run_case = [&](const std::string& path, const std::string& body) {
+    GateBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 8;
+    cfg.worker_threads = 4;
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::thread t1([&] { (void)http_req(port, "POST", path, body, 3000); });
+    be.wait_entered();
+    CHECK_EQ(be.generate_calls_.load(), 1);
+
+    // Queue a second request behind gen_mu_.
+    std::thread t2([&] { (void)http_req(port, "POST", path, body, 3000); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    // Trigger shutdown while request 2 is waiting on gen_mu_, then release request 1.
+    std::thread stopper([&] { srv.stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    be.release();
+
+    stopper.join();
+    t1.join();
+    t2.join();
+
+    // Request 2 must have observed stopping_ after acquiring gen_mu_ and skipped be_.generate().
+    CHECK_EQ(be.generate_calls_.load(), 1);
+  };
+
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":false,"max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":true,"max_tokens":4})");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8b: Queued streaming requests skip be_.generate() if the SSE client disconnects while waiting on gen_mu_
+// ---------------------------------------------------------------------------------------------------------------
+void test_skip_prefill_on_sse_disconnect(const tok::Tokenizer& tk) {
+  auto run_case = [&](const std::string& path, const std::string& first_body, const std::string& stream_body) {
+    GateBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 8;
+    cfg.worker_threads = 4;
+    cfg.sse_keepalive_ms = 20;
+    cfg.sse_write_timeout_ms = 100;
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::thread t1([&] {
+      Resp r = http_req(port, "POST", path, first_body, 3000);
+      CHECK_EQ(r.status, 200);
+    });
+    be.wait_entered();
+    CHECK_EQ(be.generate_calls_.load(), 1);
+
+    // Connect a second streaming client, wait until SSE headers arrive (so it is queued on gen_mu_), then close.
+    int fd2 = connect_to(port);
+    CHECK(fd2 >= 0);
+    std::string req2 = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                       "Content-Type: application/json\r\nContent-Length: " +
+                       std::to_string(stream_body.size()) + "\r\n\r\n" + stream_body;
+    CHECK(server::send_all(fd2, req2.data(), req2.size(), 1000));
+    std::string hdr_buf;
+    auto deadline = SteadyClock::now() + std::chrono::milliseconds(2000);
+    while (hdr_buf.find("\r\n\r\n") == std::string::npos && SteadyClock::now() < deadline) {
+      struct pollfd pfd{};
+      pfd.fd = fd2;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 50) > 0) {
+        char tmp[1024];
+        ssize_t k = ::recv(fd2, tmp, sizeof tmp, 0);
+        if (k <= 0) break;
+        hdr_buf.append(tmp, (size_t)k);
+      }
+    }
+    CHECK(hdr_buf.find("200 OK") != std::string::npos);
+    ::close(fd2);
+
+    // Give SseWriter keepalive loop time to detect the closed peer socket and mark failed_.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    be.release();
+    t1.join();
+    // Wait briefly so worker 2 acquires gen_mu_ and exits via the !sse.ok() guard.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    CHECK_EQ(be.generate_calls_.load(), 1);
+    srv.stop();
+  };
+
+  run_case("/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})",
+           R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"thinking_mode":"chat","max_tokens":4})");
+  run_case("/v1/completions", R"({"prompt":"hi","stream":false,"max_tokens":4})",
+           R"({"prompt":"hi","stream":true,"max_tokens":4})");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8c: Non-blocking 503 rejection does not stall accept_loop() against stalled peers
+// ---------------------------------------------------------------------------------------------------------------
+void test_nonblocking_503_stalled_peers(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 2;
+  cfg.worker_threads = 2;
+  cfg.header_timeout_ms = 5000;
+  cfg.body_timeout_ms = 5000;
+  cfg.keep_alive_timeout_ms = 5000;
+  cfg.write_timeout_ms = 2000;
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  // Saturate max_connections.
+  std::vector<int> held;
+  for (int i = 0; i < 2; i++) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    held.push_back(fd);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // Connect stalled peers (tiny rcvbuf, never read) interleaved with normal excess requests.
+  auto t0 = SteadyClock::now();
+  std::vector<int> stalled;
+  for (int i = 0; i < 12; i++) {
+    int fd = connect_to(port, 4096);
+    CHECK(fd >= 0);
+    stalled.push_back(fd);
+  }
+  int got_503 = 0;
+  for (int i = 0; i < 8; i++) {
+    Resp r = http_req(port, "GET", "/health", "", 1000);
+    if (r.status == 503) {
+      got_503++;
+      CHECK(r.headers.find("Connection: close") != std::string::npos);
+      CHECK(r.body.find("server busy") != std::string::npos);
+    }
+  }
+  double ms = elapsed_ms(t0);
+  CHECK_EQ(got_503, 8);
+  CHECK(ms < 1000.0);
+
+  for (int fd : stalled) ::close(fd);
+  for (int fd : held) ::close(fd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  Resp ok = http_req(port, "GET", "/health", "", 2000);
+  CHECK_EQ(ok.status, 200);
+  srv.stop();
+}
+
+// Backend that throws std::runtime_error on call 1, an int on call 2, and succeeds thereafter.
+class ThrowingBackend : public server::Backend {
+ public:
+  explicit ThrowingBackend(const tok::Tokenizer& tk) : tk_(tk) {}
+  std::string model_id() const override { return "throwing-test"; }
+  server::Finish generate(const std::vector<int32_t>&, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    int n = calls_.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) throw std::runtime_error("simulated backend failure");
+    if (n == 1) throw 42;
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  std::atomic<int> calls_{0};
+
+ private:
+  const tok::Tokenizer& tk_;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8d: Worker exception containment prevents std::terminate() and keeps server healthy
+// ---------------------------------------------------------------------------------------------------------------
+void test_worker_exception_containment(const tok::Tokenizer& tk) {
+  ThrowingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 2;
+  cfg.worker_threads = 1;  // single worker so we also verify the worker thread survives exceptions
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  const std::string body =
+      R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"thinking_mode":"chat","max_tokens":4})";
+
+  // Call 1 throws std::runtime_error; call 2 throws int (caught by catch (...)).
+  (void)http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  (void)http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  CHECK_EQ(be.calls_.load(), 2);
+
+  // Worker must still be alive, active_fds_ cleaned up, and subsequent requests succeed.
+  Resp r_ok = http_req(port, "POST", "/v1/chat/completions", body, 2000);
+  CHECK_EQ(r_ok.status, 200);
+  Resp h_ok = http_req(port, "GET", "/health", "", 2000);
+  CHECK_EQ(h_ok.status, 200);
+
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: /v1/tokenize vision token expansion (dimensions + raw base64 header), response_format parity, unloaded rejection
+// ---------------------------------------------------------------------------------------------------------------
+class VisionTestBackend : public server::Backend {
+ public:
+  explicit VisionTestBackend(const tok::Tokenizer& tk)
+      : tk_(tk), img_tok_id_(tk.find_token("<｜deepseek_image｜>")), tok_a_(tk.find_token("A")) {}
+
+  std::string model_id() const override { return "vision-test"; }
+  int max_context() const override { return 4096; }
+
+  server::BackendCapabilities capabilities() const override {
+    server::BackendCapabilities c;
+    c.vision_loaded = true;
+    c.max_images_per_request = 4;
+    c.max_image_edge = 4096;
+    c.max_image_pixels = 4000000ull;
+    c.max_request_pixels = 6000000ull;
+    c.max_image_bytes = 1048576ull;
+    return c;
+  }
+
+  static int siglip2_tokens(int width, int height) {
+    const int p = 14, r = 3, min_pixels = 295936, max_n_token = 1024;
+    int w = width, h = height;
+    if (w > 0 && h > 0 && (int64_t)w * (int64_t)h < (int64_t)min_pixels) {
+      const double ratio = std::sqrt((double)min_pixels / ((double)w * (double)h));
+      w = (int)(w * ratio);
+      h = (int)(h * ratio);
+    }
+    int best_w = ((w + p - 1) / p) * p;
+    int best_h = ((h + p - 1) / p) * p;
+    auto llm_grid = [&](int bh, int bw, int& lh, int& lw) {
+      lh = ((bh / p) + r - 1) / r;
+      lw = ((bw / p) + r - 1) / r;
+    };
+    auto num_tok = [](int lh, int lw) { return lh * (lw + 1) + 2; };
+    int lh = 0, lw = 0;
+    llm_grid(best_h, best_w, lh, lw);
+    if (num_tok(lh, lw) > max_n_token) {
+      const double asp = (double)h / (double)w;
+      const double max_w_f = std::sqrt((double)(max_n_token - 2) / asp + 0.25) - 0.5;
+      const double max_h_f = max_w_f * asp;
+      const int cell = p * r;
+      if (max_w_f < 1.0) {
+        best_h = ((max_n_token - 2) / 2) * cell;
+        best_w = cell;
+      } else if (max_h_f < 1.0) {
+        best_h = cell;
+        best_w = (max_n_token - 3) * cell;
+      } else {
+        const double beta = std::min(std::floor(max_w_f) * cell / (double)w, std::floor(max_h_f) * cell / (double)h);
+        best_h = (int)std::floor((double)h * beta / p) * p;
+        best_w = (int)std::floor((double)w * beta / p) * p;
+      }
+      llm_grid(best_h, best_w, lh, lw);
+    }
+    return num_tok(lh, lw);
+  }
+
+  bool inspect_image_header(const uint8_t* bytes, size_t len, int& width, int& height,
+                            std::string* err, int* http_status = nullptr) const override {
+    if (http_status) *http_status = 400;
+    width = 0;
+    height = 0;
+    if (len >= 24 && memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(bytes + 12, "IHDR", 4) == 0) {
+      auto be32 = [](const uint8_t* p) -> uint32_t {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+      };
+      width = (int)be32(bytes + 16);
+      height = (int)be32(bytes + 20);
+      if (width > 0 && height > 0) return true;
+    }
+    if (err) *err = "unsupported or corrupted image header";
+    return false;
+  }
+
+  bool count_image_tokens(int width, int height, int& out_tokens,
+                          std::string* err, int* http_status = nullptr) const override {
+    if (http_status) *http_status = 400;
+    if (width <= 0 || height <= 0) {
+      if (err) *err = "image dimensions must be positive";
+      return false;
+    }
+    out_tokens = siglip2_tokens(width, height);
+    return true;
+  }
+
+  bool prepare_images(const std::vector<json::Value>& image_blocks,
+                      const std::vector<int32_t>& raw_ids,
+                      std::vector<int32_t>& expanded_ids,
+                      std::vector<server::ImageAttachment>& out_atts,
+                      std::string* err,
+                      int* http_status = nullptr) override {
+    prepare_calls_++;
+    expanded_ids.clear();
+    out_atts.clear();
+    size_t idx = 0;
+    for (int32_t id : raw_ids) {
+      if (id != img_tok_id_) {
+        expanded_ids.push_back(id);
+        continue;
+      }
+      if (idx >= image_blocks.size()) {
+        if (http_status) *http_status = 400;
+        if (err) *err = "image placeholder mismatch";
+        return false;
+      }
+      idx++;
+      int n_tokens = siglip2_tokens(64, 64);
+      expanded_ids.insert(expanded_ids.end(), (size_t)n_tokens, img_tok_id_);
+    }
+    return true;
+  }
+
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams&,
+                          const std::function<bool(int32_t)>& emit) override {
+    last_prompt_tokens_ = (int)prompt.size();
+    emit(tok_a_);
+    emit(tk_.eos());
+    return server::Finish::Stop;
+  }
+
+  int prepare_calls_ = 0;
+  int last_prompt_tokens_ = 0;
+
+ private:
+  const tok::Tokenizer& tk_;
+  int32_t img_tok_id_ = -1;
+  int32_t tok_a_ = 0;
+};
+
+void test_tokenize_vision_and_schema(const tok::Tokenizer& tk) {
+  // Minimal valid 64x64 PNG header (24 bytes: PNG signature + IHDR length/type/width=64/height=64) in base64:
+  // 89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52 00 00 00 40 00 00 00 40
+  const std::string png64_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+  const std::string png64_data_url = "data:image/png;base64," + png64_b64;
+
+  // 1. Unloaded vision backend rejects images in /v1/tokenize with HTTP 400.
+  {
+    server::EchoBackend echo_be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, echo_be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const std::string req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"hi"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r = http_req(srv.port(), "POST", "/v1/tokenize", req, 2000);
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("vision projector") != std::string::npos);
+    srv.stop();
+  }
+
+  // 2. Vision-enabled backend: dimension metadata, raw base64 header, response_format parity, and limits.
+  {
+    VisionTestBackend vbe(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // Baseline text-only count.
+    const std::string text_req =
+        R"({"messages":[{"role":"user","content":"describe this"}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_text = http_req(port, "POST", "/v1/tokenize", text_req, 2000);
+    CHECK_EQ(r_text.status, 200);
+    json::Value j_text;
+    CHECK(json::parse(r_text.body, j_text));
+    const long long text_count = j_text["count"].as_int();
+    CHECK(text_count > 0);
+    CHECK(j_text["image_tokens"].is_null());
+
+    // Dimension-only multimodal request (64x64 -> 184 SigLIP2 tokens).
+    const std::string dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_dim = http_req(port, "POST", "/v1/tokenize", dim_req, 2000);
+    CHECK_EQ(r_dim.status, 200);
+    json::Value j_dim;
+    CHECK(json::parse(r_dim.body, j_dim));
+    const long long dim_count = j_dim["count"].as_int();
+    CHECK_EQ(j_dim["image_tokens"].as_int(), 184);
+    CHECK_EQ(j_dim["context_max"].as_int(), 4096);
+    CHECK_EQ(j_dim["remaining"].as_int(), 4096 - dim_count);
+    CHECK_EQ(vbe.prepare_calls_, 0);  // must NOT call prepare_images / GPU path
+
+    // Raw base64 PNG header inspection matches dimension metadata count exactly.
+    const std::string b64_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")") +
+        png64_data_url +
+        R"("}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_b64 = http_req(port, "POST", "/v1/tokenize", b64_req, 2000);
+    CHECK_EQ(r_b64.status, 200);
+    json::Value j_b64;
+    CHECK(json::parse(r_b64.body, j_b64));
+    CHECK_EQ(j_b64["count"].as_int(), dim_count);
+    CHECK_EQ(j_b64["image_tokens"].as_int(), 184);
+    CHECK_EQ(vbe.prepare_calls_, 0);
+
+    // Parity with Server::handle_chat for identical multimodal + json_schema request.
+    const std::string schema_str =
+        R"("response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}})";
+    const std::string mm_schema_tok_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"describe this"}]}],"chat_template_kwargs":{"thinking_mode":"chat"},)") +
+        schema_str + "}";
+    Resp r_mm_schema_tok = http_req(port, "POST", "/v1/tokenize", mm_schema_tok_req, 2000);
+    CHECK_EQ(r_mm_schema_tok.status, 200);
+    json::Value j_mm_schema_tok;
+    CHECK(json::parse(r_mm_schema_tok.body, j_mm_schema_tok));
+    CHECK(j_mm_schema_tok["count"].as_int() > dim_count);
+
+    const std::string mm_schema_chat_req =
+        std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")") +
+        png64_data_url +
+        R"("}},{"type":"text","text":"describe this"}]}],"stream":false,"chat_template_kwargs":{"thinking_mode":"chat"},)" +
+        schema_str + "}";
+    Resp r_chat = http_req(port, "POST", "/v1/chat/completions", mm_schema_chat_req, 2000);
+    CHECK_EQ(r_chat.status, 200);
+    json::Value j_chat;
+    CHECK(json::parse(r_chat.body, j_chat));
+    CHECK_EQ(j_mm_schema_tok["count"].as_int(), j_chat["usage"]["prompt_tokens"].as_int());
+    CHECK_EQ(j_mm_schema_tok["count"].as_int(), (long long)vbe.last_prompt_tokens_);
+
+    // Invalid explicit dimensions return 400.
+    const std::string bad_dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":-1,"height":64}}]}]})";
+    Resp r_bad_dim = http_req(port, "POST", "/v1/tokenize", bad_dim_req, 2000);
+    CHECK_EQ(r_bad_dim.status, 400);
+
+    // Oversized dimensions exceed max_image_edge -> 413.
+    const std::string big_dim_req =
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":5000,"height":64}}]}]})";
+    Resp r_big_dim = http_req(port, "POST", "/v1/tokenize", big_dim_req, 2000);
+    CHECK_EQ(r_big_dim.status, 413);
+
+    // return_tokens=true expands image placeholder tokens so tokens.size() == count.
+    const std::string ret_tok_req =
+        R"({"return_tokens":true,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"image_url","image_url":{"width":120,"height":80}},{"type":"text","text":"compare"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_ret_tok = http_req(port, "POST", "/v1/tokenize", ret_tok_req, 2000);
+    CHECK_EQ(r_ret_tok.status, 200);
+    json::Value j_ret_tok;
+    CHECK(json::parse(r_ret_tok.body, j_ret_tok));
+    const long long expected_img_toks = (long long)VisionTestBackend::siglip2_tokens(64, 64) +
+                                        (long long)VisionTestBackend::siglip2_tokens(120, 80);
+    CHECK_EQ(j_ret_tok["image_tokens"].as_int(), expected_img_toks);
+    CHECK(j_ret_tok["tokens"].is_array());
+    CHECK_EQ(j_ret_tok["tokens"].size(), (size_t)j_ret_tok["count"].as_int());
+    const int32_t img_tok_id = tk.find_token("<｜deepseek_image｜>");
+    long long expanded_img_count = 0;
+    for (const auto& tv : j_ret_tok["tokens"].arr()) {
+      if (tv.as_int() == (long long)img_tok_id) expanded_img_count++;
+    }
+    CHECK_EQ(expanded_img_count, expected_img_toks);
+
+    // Strict base64 rejection matches VisionEncoder (non-zero trailing padding bits, bad padding, 1-char remainder).
+    const std::vector<std::string> bad_b64 = {
+        "AB==", "AAB=", "AAAA=", "AA=", "AAA==", "AA=A", "AA==xyz", "A",
+    };
+    for (const auto& bad : bad_b64) {
+      const std::string bad_req =
+          std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+          bad + R"("}}]}]})";
+      Resp r_bad = http_req(port, "POST", "/v1/tokenize", bad_req, 2000);
+      CHECK_EQ(r_bad.status, 400);
+    }
+
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Auth, bodyless routes, and method/path checks reject before reading body bytes and close connection
+// ---------------------------------------------------------------------------------------------------------------
+void test_header_validation_before_body_read(const tok::Tokenizer& tk) {
+  std::string ui_file = "/tmp/macseek_http_srv_ui_" + std::to_string((long)getpid()) + ".html";
+  const std::string ui_html = "<!doctype html><html><body>UI</body></html>";
+  if (FILE* f = std::fopen(ui_file.c_str(), "wb")) {
+    std::fwrite(ui_html.data(), 1, ui_html.size(), f);
+    std::fclose(f);
+  }
+  struct UiGuard {
+    std::string p;
+    ~UiGuard() { std::remove(p.c_str()); }
+  } ui_guard{ui_file};
+
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.api_key = "test-secret-key";
+  cfg.ui_path = ui_file;
+  cfg.header_timeout_ms = 2000;
+  cfg.body_timeout_ms = 2000;
+  cfg.keep_alive_timeout_ms = 2000;
+  cfg.write_timeout_ms = 2000;
+  cfg.max_body_bytes = 64u << 20;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+
+  auto send_headers_only_expect = [&](const std::string& raw_headers, int expected_status,
+                                      bool expect_www_auth = false,
+                                      const std::string& expected_allow = "",
+                                      bool is_head = false) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    auto t0 = SteadyClock::now();
+    CHECK(server::send_all(fd, raw_headers.data(), raw_headers.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000, !is_head));
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(r.status, expected_status);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    if (expect_www_auth) {
+      CHECK(r.headers.find("WWW-Authenticate: Bearer") != std::string::npos);
+    }
+    if (!expected_allow.empty()) {
+      CHECK(r.headers.find("Allow: " + expected_allow) != std::string::npos);
+    }
+    // Must reject immediately without waiting for body_timeout_ms (2000 ms).
+    CHECK(ms < 1000.0);
+    // Server must close the connection immediately after sending the rejection;
+    // for HEAD, zero body bytes may arrive after \r\n\r\n.
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, 1000);
+    CHECK(rc > 0);
+    char tmp[64];
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, 0);
+    CHECK_EQ(k, (ssize_t)0);
+    if (is_head) CHECK(buf.empty());
+    ::close(fd);
+  };
+
+  // 8a. Unauthenticated requests with large Content-Length receive 401 + Connection: close immediately.
+  send_headers_only_expect(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Content-Length: 67108864\r\n\r\n",
+      401, /*expect_www_auth=*/true);
+
+  send_headers_only_expect(
+      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Authorization: Bearer wrong-key\r\n"
+      "Content-Length: 100000000\r\n\r\n",
+      401, /*expect_www_auth=*/true);
+
+  // HEAD unauthenticated with Content-Length > 0 returns 401 with zero body bytes.
+  send_headers_only_expect(
+      "HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      401, /*expect_www_auth=*/true, "", /*is_head=*/true);
+
+  // 8b. Bodyless public and protected routes with Content-Length > 0 receive 413 + Connection: close immediately.
+  const std::string auth_hdr = "Authorization: Bearer test-secret-key\r\n";
+  send_headers_only_expect(
+      "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413, false, "", /*is_head=*/true);
+  send_headers_only_expect(
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      413, false, "", /*is_head=*/true);
+  send_headers_only_expect(
+      "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+  send_headers_only_expect(
+      "GET /v1/props HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      413);
+
+  // 8c. Unknown paths (404) and disallowed methods (405 with Allow) with Content-Length > 0 reject immediately.
+  send_headers_only_expect(
+      "POST /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      404);
+  send_headers_only_expect(
+      "HEAD /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      404, false, "", /*is_head=*/true);
+  send_headers_only_expect(
+      "POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      405, false, "GET, HEAD, OPTIONS");
+  send_headers_only_expect(
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      405, false, "GET, HEAD, OPTIONS");
+  send_headers_only_expect(
+      "POST /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n",
+      405, false, "GET, HEAD, OPTIONS");
+  send_headers_only_expect(
+      "POST /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      405, false, "GET, HEAD, OPTIONS");
+  send_headers_only_expect(
+      "PUT /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      405, false, "POST, OPTIONS");
+  send_headers_only_expect(
+      "HEAD /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      405, false, "POST, OPTIONS", /*is_head=*/true);
+
+  // 8c-2. HEAD / and HEAD /index.html are public bodyless routes -> 200 with empty body (even with api_key set);
+  // POST / and POST /index.html (bodyless) -> 405 with Allow: GET, HEAD, OPTIONS.
+  for (const char* path : {"/", "/index.html"}) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string req = std::string("HEAD ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, req.data(), req.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000, /*read_body=*/false));
+    char tmp[64];
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, 0);
+    CHECK_EQ(k, (ssize_t)0);
+    ::close(fd);
+    CHECK_EQ(r.status, 200);
+    CHECK(buf.empty());
+    CHECK(r.headers.find("Content-Length: " + std::to_string(ui_html.size())) != std::string::npos);
+
+    Resp pr = http_req(port, "POST", path);
+    CHECK_EQ(pr.status, 405);
+    CHECK(pr.headers.find("Allow: GET, HEAD, OPTIONS") != std::string::npos);
+  }
+
+  // 8d. Valid keep-alive requests (including Content-Length: 0 on GET and >64 KiB authenticated POST) stay fast.
+  {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+    auto t0 = SteadyClock::now();
+
+    const std::string get_cl0 =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, get_cl0.data(), get_cl0.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 2000));
+    CHECK_EQ(r1.status, 200);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    // >64 KiB body on authenticated POST /v1/tokenize exercises buffer move/reclamation on keep-alive.
+    std::string big_text(70u << 10, 'a');
+    std::string big_body = R"({"content":")" + big_text + R"("})";
+    std::string post_big =
+        "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr +
+        "Content-Type: application/json\r\nContent-Length: " +
+        std::to_string(big_body.size()) + "\r\n\r\n" + big_body;
+    CHECK(server::send_all(fd, post_big.data(), post_big.size(), 2000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 2000));
+    CHECK_EQ(r2.status, 200);
+    CHECK(r2.headers.find("Connection: keep-alive") != std::string::npos);
+
+    CHECK(server::send_all(fd, get_cl0.data(), get_cl0.size(), 1000));
+    Resp r3;
+    CHECK(read_resp_timeout(fd, buf, r3, 2000));
+    CHECK_EQ(r3.status, 200);
+    CHECK(r3.headers.find("Connection: keep-alive") != std::string::npos);
+
+    double ms = elapsed_ms(t0);
+    CHECK(ms < 1500.0);
+    ::close(fd);
+  }
+
+  // 8e. Disallowed Host on unknown path with large Content-Length rejects with 403 before body read (not 404).
+  send_headers_only_expect(
+      "POST /nonexistent HTTP/1.1\r\nHost: evil.example\r\n" + auth_hdr + "Content-Length: 1048576\r\n\r\n",
+      403);
+  send_headers_only_expect(
+      "PUT /nonexistent HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 1048576\r\n\r\n",
+      403);
+
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Non-blocking 503 rejections under send-buffer pressure (short writes + EAGAIN backpressure)
+// ---------------------------------------------------------------------------------------------------------------
+void test_nonblocking_503_backpressure(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 8;
+  cfg.worker_threads = 8;
+  cfg.write_timeout_ms = 250;
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  // Fill all max_connections slots.
+  std::vector<int> held;
+  for (int i = 0; i < cfg.max_connections; i++) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    held.push_back(fd);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  // 8a. Short write on initial 503 ::send() must complete via POLLOUT multiplexing with exact payload.
+  {
+    ScopedSend503Fault fault(Send503Fault::ShortWriteOnce);
+    Resp r = http_req(port, "GET", "/health", "", 2000);
+    CHECK_EQ(r.status, 503);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    CHECK(r.headers.find("Content-Type: application/json") != std::string::npos);
+    CHECK(r.body.find("server busy: max connections reached") != std::string::npos);
+    CHECK(r.body.find("server_error") != std::string::npos);
+    CHECK(g_send_503_hits.load(std::memory_order_relaxed) >= 1);
+  }
+
+  // 8b. 8 excess connections hitting EAGAIN on 503 writes must not stall accept_loop for GET /health.
+  {
+    ScopedSend503Fault fault(Send503Fault::EagainAll);
+    std::vector<int> excess;
+    for (int i = 0; i < 8; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      excess.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Free one slot and verify GET /health is accepted promptly (well under reject_to = 250 ms).
+    ::close(held.back());
+    held.pop_back();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    auto t0 = SteadyClock::now();
+    Resp ok = http_req(port, "GET", "/health", "", 2000);
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(ok.status, 200);
+    CHECK(ms < 50.0);
+    CHECK(g_send_503_hits.load(std::memory_order_relaxed) >= 8);
+
+    for (int fd : excess) ::close(fd);
+  }
+
+  for (int fd : held) ::close(fd);
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Bounded pending_rejects cap and descriptor leak cleanup under excess connection floods
+// ---------------------------------------------------------------------------------------------------------------
+void test_pending_rejects_bounded_no_fd_leak(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 4;
+    cfg.write_timeout_ms = 120;
+
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    constexpr int kFlood = 16;
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault fault(Send503Fault::EagainAll);
+      for (int i = 0; i < kFlood; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      // Give accept_loop time to accept all 16 excess connections; at most max_connections (4)
+      // may remain in pending_rejects while the other 12 overflow sockets close immediately.
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      int closed_early = 0;
+      for (int fd : excess) {
+        if (peer_closed_within(fd, 0)) closed_early++;
+      }
+      CHECK(closed_early >= kFlood - cfg.max_connections);
+
+      // After reject_to (120 ms) elapses, all remaining pending_rejects entries must expire and close.
+      int closed_after_expiry = 0;
+      for (int fd : excess) {
+        if (peer_closed_within(fd, 350)) closed_after_expiry++;
+      }
+      CHECK_EQ(closed_after_expiry, kFlood);
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 10: Server::stop() completes in < 50 ms during active 503 backpressure and closes pending rejects
+// ---------------------------------------------------------------------------------------------------------------
+void test_stop_fast_during_503_backpressure(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 4;
+    cfg.write_timeout_ms = 250;
+
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault fault(Send503Fault::EagainAll);
+      for (int i = 0; i < cfg.max_connections; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+      auto t0 = SteadyClock::now();
+      srv.stop();
+      double stop_ms = elapsed_ms(t0);
+      CHECK(stop_ms < 50.0);
+
+      // Every pending rejected socket must have been closed immediately by accept_loop's exit guard.
+      for (int fd : excess) {
+        CHECK(peer_closed_within(fd, 50));
+      }
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 11: /v1/tokenize & /tokenize prompt byte limits and direct token ID serialization
+// ---------------------------------------------------------------------------------------------------------------
+class FixedContextBackend : public server::EchoBackend {
+ public:
+  FixedContextBackend(const tok::Tokenizer& tk, int max_ctx) : server::EchoBackend(tk), max_ctx_(max_ctx) {}
+  int max_context() const override { return max_ctx_; }
+
+ private:
+  int max_ctx_ = 0;
+};
+
+void test_tokenize_limits_and_serialization(const tok::Tokenizer& tk) {
+  // Part A: max_context() > 0 -> prompt_byte_limit() = min(max_body_bytes, max_ctx * 32)
+  {
+    constexpr int kMaxCtx = 16;  // limit = 512 bytes
+    constexpr size_t kLimit = (size_t)kMaxCtx * 32;
+    FixedContextBackend be(tk, kMaxCtx);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 4u << 20;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // Preserved HTTP 400 validation errors
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{bad").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{}").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", R"({"content":123})").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize",
+                      R"({"content":"a","messages":[{"role":"user","content":"a"}]})")
+                 .status,
+             400);
+
+    // Oversized content -> HTTP 413 with standard error_json format on both /v1/tokenize and /tokenize
+    {
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(std::string(kLimit + 1, 'a')));
+      req.set("return_tokens", json::Value(true));
+      for (const char* path : {"/v1/tokenize", "/tokenize"}) {
+        Resp r = http_req(port, "POST", path, req.dump());
+        CHECK_EQ(r.status, 413);
+        json::Value j;
+        std::string jerr;
+        CHECK(json::parse(r.body, j, &jerr));
+        CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+        CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+      }
+    }
+
+    // Content exactly at prompt_byte_limit() -> HTTP 200 with exact token ID parity
+    {
+      const std::string exact(kLimit, 'b');
+      const auto expected = tk.encode(exact, true, false);
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(exact));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), 0LL);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // Oversized messages (formatted prompt > max_prompt) -> HTTP 413
+    {
+      json::Value msg = json::Value::object();
+      msg.set("role", json::Value("user"));
+      msg.set("content", json::Value(std::string(kLimit + 1, 'c')));
+      json::Value msgs = json::Value::array();
+      msgs.push_back(std::move(msg));
+      json::Value req = json::Value::object();
+      req.set("messages", std::move(msgs));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 413);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+    }
+
+    // return_tokens: true with mixed text & special token -> exact JSON & token ID parity
+    {
+      const std::string text = "hello <think> world!";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/tokenize",
+                        R"({"content":"hello <think> world!","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(),
+               std::max<long long>(0, (long long)kMaxCtx - (long long)expected.size()));
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // return_tokens: false omits "tokens" key
+    {
+      const std::string text = "hello";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"hello","return_tokens":false})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx - (long long)expected.size());
+      CHECK(j.find("tokens") == nullptr);
+    }
+
+    // Empty input with return_tokens: true emits "tokens": []
+    {
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      CHECK(r.body.find("\"tokens\": []") != std::string::npos);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), 0LL);
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), (size_t)0);
+    }
+
+    srv.stop();
+  }
+
+  // Part B: max_context() <= 0 falls back to cfg_.max_prompt_bytes
+  {
+    server::EchoBackend be(tk);  // max_context() == 0
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 128;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // 129 bytes > cfg.max_prompt_bytes (128) -> HTTP 413
+    json::Value over = json::Value::object();
+    over.set("content", json::Value(std::string(129, 'x')));
+    Resp r_over = http_req(port, "POST", "/v1/tokenize", over.dump());
+    CHECK_EQ(r_over.status, 413);
+
+    // 128 bytes == cfg.max_prompt_bytes -> HTTP 200, context_max == 0, remaining == 0
+    json::Value ok = json::Value::object();
+    ok.set("content", json::Value(std::string(128, 'x')));
+    ok.set("return_tokens", json::Value(true));
+    Resp r_ok = http_req(port, "POST", "/v1/tokenize", ok.dump());
+    CHECK_EQ(r_ok.status, 200);
+    json::Value j;
+    std::string jerr;
+    CHECK(json::parse(r_ok.body, j, &jerr));
+    CHECK_EQ(j["count"].as_int(), 128LL);
+    CHECK_EQ(j["context_max"].as_int(), 0LL);
+    CHECK_EQ(j["remaining"].as_int(), 0LL);
+    CHECK(j["tokens"].is_array());
+    CHECK_EQ(j["tokens"].size(), (size_t)128);
+
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 13: HTTP security hardening (Host, Origin, LAN 0.0.0.0, Content-Type, security headers, sanitized UI errors)
+// ---------------------------------------------------------------------------------------------------------------
+Resp send_raw_http(int port, const std::string& raw, int timeout_ms = 5000) {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  if (server::send_all(fd, raw.data(), raw.size(), timeout_ms)) {
+    std::string buf;
+    read_resp_timeout(fd, buf, r, timeout_ms);
+  }
+  ::close(fd);
+  return r;
+}
+
+std::string lower_hdrs(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) c = (char)tolower((unsigned char)c);
+  return out;
+}
+
+class CountingBackend : public server::EchoBackend {
+ public:
+  explicit CountingBackend(const tok::Tokenizer& tk) : EchoBackend(tk) {}
+  server::Finish generate(const std::vector<int32_t>& prompt, const server::GenParams& p,
+                          const std::function<bool(int32_t)>& emit) override {
+    generate_calls.fetch_add(1, std::memory_order_relaxed);
+    return EchoBackend::generate(prompt, p, emit);
+  }
+  std::atomic<int> generate_calls{0};
+};
+
+void test_http_security_hardening(const tok::Tokenizer& tk) {
+  const std::string ui_path = "/tmp/macseek_sec_ui_" + std::to_string((long)getpid()) + ".html";
+  const std::string ui_html = "<!doctype html><html><body>MacSeek UI</body></html>";
+  {
+    std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+    out << ui_html;
+  }
+
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = ui_path;
+  cfg.max_ui_bytes = 512;
+  cfg.cors_origins = {"https://allowed.example"};
+  server::append_allowed_hosts(cfg.allowed_hosts, "proxy.internal, edge.example:8443");
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto check_baseline = [&](const std::string& hdrs) {
+    std::string lh = lower_hdrs(hdrs);
+    CHECK(lh.find("x-content-type-options: nosniff\r\n") != std::string::npos);
+    CHECK(lh.find("x-frame-options: deny\r\n") != std::string::npos);
+    CHECK(lh.find("referrer-policy: no-referrer\r\n") != std::string::npos);
+    CHECK(lh.find("content-security-policy:") != std::string::npos);
+  };
+
+  // 1. Host header validation (DNS rebinding protection + duplicate/missing Host + allowed_hosts)
+  {
+    Resp evil = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(evil.status, 403);
+
+    Resp wrong_port = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(wrong_port.status, 403);
+
+    Resp dup = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup.status, 400);
+
+    Resp missing_11 = send_raw_http(port, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(missing_11.status, 400);
+
+    Resp ok_ip = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_ip.status, 200);
+
+    Resp ok_lh = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_lh.status, 200);
+
+    Resp ok_v6 = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: [::1]:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_v6.status, 200);
+
+    Resp ok_allowed = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_allowed.status, 200);
+
+    // Reverse proxy Host without port and explicit host:port entry in allowed_hosts
+    Resp ok_proxy_noport = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: proxy.internal\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_proxy_noport.status, 200);
+
+    Resp ok_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:8443\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(ok_edge_port.status, 200);
+
+    Resp bad_edge_port = send_raw_http(
+        port, "GET /health HTTP/1.1\r\nHost: edge.example:9999\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(bad_edge_port.status, 403);
+  }
+
+  // 2. Content-Type validation on /v1/tokenize, /v1/chat/completions, /v1/completions
+  {
+    const std::pair<std::string, std::string> endpoints[] = {
+        {"/v1/tokenize", R"({"content":"hello"})"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})"},
+        {"/v1/completions", R"({"prompt":"hi","stream":false})"},
+    };
+    for (const auto& [path, body] : endpoints) {
+      int calls_before = be.generate_calls.load();
+      std::string req_plain = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                              "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_plain = send_raw_http(port, req_plain);
+      CHECK_EQ(r_plain.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_missing = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                                "\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_missing = send_raw_http(port, req_missing);
+      CHECK_EQ(r_missing.status, 415);
+      CHECK_EQ(be.generate_calls.load(), calls_before);
+
+      std::string req_ok = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                           "\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n\r\n" + body;
+      Resp r_ok = send_raw_http(port, req_ok);
+      CHECK_EQ(r_ok.status, 200);
+    }
+  }
+
+  // 3. Origin validation on JSON POST routes (never invokes Backend::generate() on rejection)
+  {
+    const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":false})";
+    auto post_with_origin = [&](const std::string& path, const std::string& body, const std::string& origin_hdr,
+                                const std::string& host_hdr = "") {
+      std::string host = host_hdr.empty() ? ("127.0.0.1:" + std::to_string(port)) : host_hdr;
+      std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + host +
+                        "\r\nContent-Type: application/json\r\n";
+      if (!origin_hdr.empty()) req += "Origin: " + origin_hdr + "\r\n";
+      req += "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      return send_raw_http(port, req);
+    };
+
+    int calls_before = be.generate_calls.load();
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/completions", R"({"prompt":"hi","stream":false})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/tokenize", R"({"content":"hi"})", "https://evil.example").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "null").status, 403);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://evil.example", "proxy.internal").status, 403);
+    CHECK_EQ(be.generate_calls.load(), calls_before);
+
+    // Same-origin (loopback, reverse-proxy Host) and allowlisted origins succeed
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://127.0.0.1:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "http://localhost:" + std::to_string(port)).status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://allowed.example").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://proxy.internal", "proxy.internal").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "https://edge.example:8443", "edge.example:8443").status, 200);
+    CHECK_EQ(post_with_origin("/v1/chat/completions", chat_body, "").status, 200);
+  }
+
+  // 4. Security headers on HTML, JSON, SSE, and 204 OPTIONS (omitting Content-Length + preserving ACRH reflection)
+  {
+    Resp r_html = http_req(port, "GET", "/");
+    CHECK_EQ(r_html.status, 200);
+    check_baseline(r_html.headers);
+    {
+      std::string lh = lower_hdrs(r_html.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("script-src 'self' 'unsafe-inline'") != std::string::npos);
+      CHECK(lh.find("img-src 'self' data: blob:") != std::string::npos);
+      CHECK(lh.find("frame-ancestors 'none'") != std::string::npos);
+    }
+
+    Resp r_json = http_req(port, "GET", "/health");
+    CHECK_EQ(r_json.status, 200);
+    check_baseline(r_json.headers);
+    {
+      std::string lh = lower_hdrs(r_json.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    Resp r_sse = http_req(
+        port, "POST", "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_mode":"chat","stream":true})");
+    CHECK_EQ(r_sse.status, 200);
+    check_baseline(r_sse.headers);
+    {
+      std::string lh = lower_hdrs(r_sse.headers);
+      CHECK(lh.find("cache-control: no-cache, no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    // 204 OPTIONS must omit Content-Length and preserve ACRH reflection + Vary
+    Resp r_opt = send_raw_http(
+        port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: https://allowed.example\r\n"
+                  "Access-Control-Request-Headers: X-Custom-Header, Authorization\r\n"
+                  "Connection: close\r\n\r\n");
+    CHECK_EQ(r_opt.status, 204);
+    check_baseline(r_opt.headers);
+    {
+      std::string lh = lower_hdrs(r_opt.headers);
+      CHECK(lh.find("content-length:") == std::string::npos);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-origin: https://allowed.example\r\n") != std::string::npos);
+      CHECK(lh.find("vary: origin, access-control-request-headers\r\n") != std::string::npos);
+      CHECK(lh.find("access-control-allow-headers: x-custom-header, authorization\r\n") != std::string::npos);
+    }
+  }
+
+  // 5. Sanitized UI error responses never leak ui_path or strerror(errno)
+  {
+    auto check_no_leak = [&](const Resp& r, int expected_status, const std::string& expected_msg) {
+      CHECK_EQ(r.status, expected_status);
+      CHECK(r.body.find(ui_path) == std::string::npos);
+      CHECK(r.body.find(strerror(ENOENT)) == std::string::npos);
+      CHECK(r.body.find(strerror(EACCES)) == std::string::npos);
+      CHECK(r.body.find(expected_msg) != std::string::npos);
+    };
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << std::string(1024, 'X');
+    }
+    check_no_leak(http_req(port, "GET", "/"), 413, "UI file exceeds maximum size");
+
+    {
+      std::ofstream out(ui_path, std::ios::binary | std::ios::trunc);
+      out << "<html>ok</html>";
+    }
+    if (::chmod(ui_path.c_str(), 0000) == 0 && ::geteuid() != 0) {
+      check_no_leak(http_req(port, "GET", "/"), 500, "failed to load UI file");
+      ::chmod(ui_path.c_str(), 0600);
+    }
+
+    ::unlink(ui_path.c_str());
+    check_no_leak(http_req(port, "GET", "/"), 404, "UI file not available");
+
+    CHECK(::mkdir(ui_path.c_str(), 0700) == 0);
+    check_no_leak(http_req(port, "GET", "/index.html"), 500, "failed to load UI file");
+    ::rmdir(ui_path.c_str());
+  }
+
+  srv.stop();
+
+  // 6. Wildcard LAN bind (0.0.0.0): allow same-origin LAN Origin matching Host, block cross-origin Origin
+  {
+    server::EchoBackend lan_be(tk);
+    server::ServerConfig lan_cfg;
+    lan_cfg.host = "0.0.0.0";
+    lan_cfg.port = 0;
+    server::Server lan_srv(tk, lan_be, lan_cfg);
+    CHECK(lan_srv.start(&err));
+    const int lan_port = lan_srv.port();
+    CHECK(lan_port > 0);
+    CHECK(!lan_srv.is_loopback());
+
+    const std::string body = R"({"content":"lan test"})";
+    const std::string lan_host = "192.168.1.50:" + std::to_string(lan_port);
+
+    // Same-origin LAN browser request -> 200
+    Resp ok_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://" + lan_host +
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(ok_lan.status, 200);
+
+    // Cross-origin request on wildcard bind -> 403
+    Resp evil_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://evil.example"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(evil_lan.status, 403);
+
+    // Different-port Origin on same LAN IP -> 403
+    Resp wrong_port_lan = send_raw_http(
+        lan_port, "POST /v1/tokenize HTTP/1.1\r\nHost: " + lan_host +
+                      "\r\nOrigin: http://192.168.1.50:1"
+                      "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK_EQ(wrong_port_lan.status, 403);
+
+    lan_srv.stop();
+  }
+
+  // 7. Preformatted 503 rejection response includes baseline security headers + CSP + Cache-Control
+  {
+    server::EchoBackend cap_be(tk);
+    server::ServerConfig cap_cfg;
+    cap_cfg.port = 0;
+    cap_cfg.max_connections = 1;
+    cap_cfg.worker_threads = 1;
+    cap_cfg.header_timeout_ms = 5000;
+    server::Server cap_srv(tk, cap_be, cap_cfg);
+    CHECK(cap_srv.start(&err));
+    const int cap_port = cap_srv.port();
+
+    int hold_fd = connect_to(cap_port);
+    CHECK(hold_fd >= 0);
+    std::string partial = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    CHECK(server::send_all(hold_fd, partial.data(), partial.size(), 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    Resp r503 = http_req(cap_port, "GET", "/health", "", 2000);
+    CHECK_EQ(r503.status, 503);
+    check_baseline(r503.headers);
+    {
+      std::string lh = lower_hdrs(r503.headers);
+      CHECK(lh.find("cache-control: no-store\r\n") != std::string::npos);
+      CHECK(lh.find("content-security-policy: default-src 'none'; frame-ancestors 'none'\r\n") != std::string::npos);
+    }
+
+    ::close(hold_fd);
+    cap_srv.stop();
+  }
+}
 }  // namespace
+
+extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
+  const int mode = g_send_503_fault.load(std::memory_order_acquire);
+  if (mode != (int)Send503Fault::Off && buf && len >= 12 &&
+      std::memcmp(buf, "HTTP/1.1 503", 12) == 0) {
+    g_send_503_hits.fetch_add(1, std::memory_order_relaxed);
+    if (mode == (int)Send503Fault::EagainAll) {
+      errno = EAGAIN;
+      return -1;
+    }
+    if (mode == (int)Send503Fault::ShortWriteOnce) {
+      bool do_short = false;
+      {
+        std::lock_guard<std::mutex> lk(g_short_write_mu);
+        do_short = g_short_written_fds.insert(fd).second;
+      }
+      if (do_short && len > 16) {
+        return get_real_send()(fd, buf, 16, flags);
+      }
+    }
+  }
+  return get_real_send()(fd, buf, len, flags);
+}
 
 int main() {
   auto tk = make_test_tokenizer();
@@ -666,6 +2225,17 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_tokenize_vision_and_schema(*tk);
+  test_skip_prefill_on_shutdown(*tk);
+  test_skip_prefill_on_sse_disconnect(*tk);
+  test_nonblocking_503_stalled_peers(*tk);
+  test_worker_exception_containment(*tk);
+  test_header_validation_before_body_read(*tk);
+  test_nonblocking_503_backpressure(*tk);
+  test_pending_rejects_bounded_no_fd_leak(*tk);
+  test_stop_fast_during_503_backpressure(*tk);
+  test_tokenize_limits_and_serialization(*tk);
+  test_http_security_hardening(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

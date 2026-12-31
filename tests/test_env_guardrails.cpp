@@ -2,6 +2,7 @@
 #include "core/env.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
+#include "store/prefetch_policy.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -216,10 +217,158 @@ void test_core_roofline_flags() {
     ScopedEnv o4("MACSEEK_ENGRAM_MODE", "16k");
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
-}
 
-bool is_ident_char(char c) {
-  return std::isalnum((unsigned char)c) || c == '_';
+  // MACSEEK_AUTO_ARENA (default 0, opt-in 1), MACSEEK_PF_SLOT_AUTO (default 0, opt-in 1),
+  // MACSEEK_PF_COUNT_INFLIGHT (default 0, opt-in 1), MACSEEK_ARENA_REMAINDER (default 1, rollback 0),
+  // and explicit MACSEEK_ARENA_GB / MACSEEK_GPU_BUDGET_GB overrides.
+  {
+    ScopedEnv g_auto("MACSEEK_AUTO_ARENA", nullptr);
+    ScopedEnv g_gb("MACSEEK_ARENA_GB", nullptr);
+    ScopedEnv g_cap("MACSEEK_ARENA_CAP_GB", nullptr);
+    ScopedEnv g_gpu("MACSEEK_GPU_BUDGET_GB", nullptr);
+    ScopedEnv g_hr("MACSEEK_HEADROOM_GB", nullptr);
+    ScopedEnv g_pl("MACSEEK_PLANNED_GB", nullptr);
+    ScopedEnv g_gm("MACSEEK_GPU_MARGIN_GB", nullptr);
+    ScopedEnv g_rem("MACSEEK_ARENA_REMAINDER", nullptr);
+    ScopedEnv g_pfa("MACSEEK_PF_SLOT_AUTO", nullptr);
+    ScopedEnv g_pfi("MACSEEK_PF_COUNT_INFLIGHT", nullptr);
+
+    CHECK(ms::env_int("MACSEEK_ARENA_REMAINDER", 1) == 1, "MACSEEK_ARENA_REMAINDER default 1");
+    {
+      ScopedEnv o_rem("MACSEEK_ARENA_REMAINDER", "0");
+      CHECK(ms::env_int("MACSEEK_ARENA_REMAINDER", 1) == 0, "MACSEEK_ARENA_REMAINDER=0 rollback");
+    }
+
+    auto pf_def = ms::PrefetchEnvConfig::from_env();
+    CHECK(!pf_def.slot_auto, "MACSEEK_PF_SLOT_AUTO default 0");
+    CHECK(!pf_def.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT default 0");
+    {
+      ScopedEnv o_pfa("MACSEEK_PF_SLOT_AUTO", "1");
+      ScopedEnv o_pfi("MACSEEK_PF_COUNT_INFLIGHT", "1");
+      auto pf_on = ms::PrefetchEnvConfig::from_env();
+      CHECK(pf_on.slot_auto, "MACSEEK_PF_SLOT_AUTO=1 opt-in");
+      CHECK(pf_on.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=1 opt-in");
+    }
+
+    const uint64_t mxfp4_ws = (uint64_t)(269.30 * 1073741824.0);
+    ms::MemStatus m64;
+    m64.total = 64ull << 30;
+    m64.available = 50ull << 30;
+    m64.self_footprint = 9ull << 30;
+
+    ms::MemStatus m128;
+    m128.total = 128ull << 30;
+    m128.available = 110ull << 30;
+    m128.self_footprint = 9ull << 30;
+
+    // Default MACSEEK_AUTO_ARENA=0 preserves legacy 45.5 GiB cap and 60.0 GiB GPU budget
+    {
+      auto req_def = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+      CHECK(!req_def.auto_arena, "MACSEEK_AUTO_ARENA default must be false");
+      CHECK(req_def.explicit_cap == ms::kLegacyArenaCapBytes, "legacy default cap expected 45.5 GiB");
+      CHECK(req_def.explicit_gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
+      auto res_def = ms::compute_arena_budget(req_def);
+      CHECK(res_def.arena_bytes == ms::kLegacyArenaCapBytes, "legacy default arena expected 45.5 GiB");
+      CHECK(res_def.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
+    }
+
+    // Opt-in MACSEEK_AUTO_ARENA=1 respects Metal working set on 64 GB and scales on 128 GB
+    {
+      ScopedEnv o_auto("MACSEEK_AUTO_ARENA", "1");
+      auto req64 = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
+      CHECK(req64.auto_arena, "MACSEEK_AUTO_ARENA=1 opt-in must be true");
+      CHECK(req64.explicit_cap == 0 && req64.explicit_gpu_budget == 0, "auto mode leaves cap/gpu_budget automatic");
+      auto res64 = ms::compute_arena_budget(req64);
+      CHECK(res64.arena_bytes == (36ull << 30), "stock 64 GB auto arena expected 36 GiB, got %.2f GiB",
+            res64.arena_bytes / 1073741824.0);
+
+      auto req128 = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+      auto res128 = ms::compute_arena_budget(req128);
+      CHECK(res128.arena_bytes == (84ull << 30), "stock 128 GB auto arena expected 84 GiB, got %.2f GiB",
+            res128.arena_bytes / 1073741824.0);
+
+      // Explicit MACSEEK_GPU_BUDGET_GB override in opt-in auto mode
+      {
+        ScopedEnv o_gpu("MACSEEK_GPU_BUDGET_GB", "75.0");
+        auto req_gpu = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+        auto res_gpu = ms::compute_arena_budget(req_gpu);
+        CHECK(res_gpu.gpu_budget == (75ull << 30), "explicit GPU budget override expected 75 GiB");
+        CHECK(res_gpu.arena_bytes == (64ull << 30), "explicit GPU budget arena expected 64 GiB");
+      }
+
+      // Explicit MACSEEK_ARENA_GB override in opt-in auto mode
+      {
+        ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
+        auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
+        auto res_ov = ms::compute_arena_budget(req_ov);
+        CHECK(res_ov.explicit_override, "MACSEEK_ARENA_GB must set explicit_override");
+        CHECK(res_ov.arena_bytes == (30ull << 30), "MACSEEK_ARENA_GB=30 expected 30 GiB");
+      }
+    }
+
+    // Explicit MACSEEK_ARENA_GB override in default legacy mode
+    {
+      ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
+      auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
+      auto res_ov = ms::compute_arena_budget(req_ov);
+      CHECK(res_ov.explicit_override, "MACSEEK_ARENA_GB must set explicit_override in legacy mode");
+      CHECK(res_ov.arena_bytes == (30ull << 30), "MACSEEK_ARENA_GB=30 expected 30 GiB in legacy mode");
+    }
+  }
+
+  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 0 = 64-key baseline, 1 = opt-in 32-key aliased scorer)
+  {
+    ScopedEnv g("MACSEEK_IDX_DEC_LIST_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT default 0");
+
+    ScopedEnv o0("MACSEEK_IDX_DEC_LIST_OPT", "0");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 baseline");
+
+    ScopedEnv o1("MACSEEK_IDX_DEC_LIST_OPT", "1");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
+  }
+
+  // Startup optimization flags: MACSEEK_SETTLE_ADAPTIVE (default 1), MACSEEK_FUSED_ROUTER_INIT (default 1),
+  // MACSEEK_LAZY_KV_ALLOC (default 0), MACSEEK_BATCH_LAYOUT_PROBES (default 0) — all cleanly rollback to 0.
+  {
+    ScopedEnv g1("MACSEEK_SETTLE_ADAPTIVE", nullptr);
+    ScopedEnv g2("MACSEEK_FUSED_ROUTER_INIT", nullptr);
+    ScopedEnv g3("MACSEEK_LAZY_KV_ALLOC", nullptr);
+    ScopedEnv g4("MACSEEK_BATCH_LAYOUT_PROBES", nullptr);
+
+    CHECK(ms::env_int("MACSEEK_SETTLE_ADAPTIVE", 1) == 1, "MACSEEK_SETTLE_ADAPTIVE default 1");
+    CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 1, "MACSEEK_FUSED_ROUTER_INIT default 1");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 0, "MACSEEK_LAZY_KV_ALLOC default 0");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 0, "MACSEEK_BATCH_LAYOUT_PROBES default 0");
+
+    // Setting all four to 0 cleanly restores unmodified legacy startup behavior.
+    ScopedEnv r1("MACSEEK_SETTLE_ADAPTIVE", "0");
+    ScopedEnv r2("MACSEEK_FUSED_ROUTER_INIT", "0");
+    ScopedEnv r3("MACSEEK_LAZY_KV_ALLOC", "0");
+    ScopedEnv r4("MACSEEK_BATCH_LAYOUT_PROBES", "0");
+    CHECK(ms::env_int("MACSEEK_SETTLE_ADAPTIVE", 1) == 0, "MACSEEK_SETTLE_ADAPTIVE=0 rollback");
+    CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 0, "MACSEEK_FUSED_ROUTER_INIT=0 rollback");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 0, "MACSEEK_LAZY_KV_ALLOC=0 rollback");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
+
+    // Opt-in flags can be enabled explicitly.
+    ScopedEnv e3("MACSEEK_LAZY_KV_ALLOC", "1");
+    ScopedEnv e4("MACSEEK_BATCH_LAYOUT_PROBES", "1");
+    CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 0) == 1, "MACSEEK_LAZY_KV_ALLOC=1 opt-in");
+    CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) == 1, "MACSEEK_BATCH_LAYOUT_PROBES=1 opt-in");
+  }
+
+  // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
+  {
+    ScopedEnv g("MACSEEK_QUANT_ALU_LUT", nullptr);
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT default 0");
+
+    ScopedEnv o1("MACSEEK_QUANT_ALU_LUT", "1");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) != 0, "MACSEEK_QUANT_ALU_LUT=1 opt-in");
+
+    ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
+    CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
+  }
 }
 
 bool is_env_name_char(char c) {
@@ -263,51 +412,109 @@ std::string strip_c_comments(std::string_view src) {
   return out;
 }
 
-// Extract unique runtime MACSEEK_* env var names from env_int/env_bool/env_f/env_str/opt_env_*/getenv calls.
+// Extract unique runtime MACSEEK_* env var names from all exact "MACSEEK_[A-Z0-9_]+" string literals
+// after stripping comments. This catches direct env_*/opt_env_*/getenv calls as well as table-driven
+// string arrays (e.g., MACSEEK_MOEP_RGU* / MACSEEK_MOEP_RD* in src/kernels/quant.mm), while naturally
+// ignoring compile-time macros (unquoted identifiers), comments, and help/error prose strings.
 std::set<std::string> scan_runtime_env_vars(std::string_view raw_src) {
-  static constexpr std::string_view kFns[] = {
-      "env_int", "env_bool", "env_f", "env_str", "opt_env_int", "opt_env_bool", "getenv",
-  };
+  // Explicit allowlist for any non-env exact "MACSEEK_*" string literals in src/ (currently empty).
+  static const std::set<std::string_view> kNonEnvAllowlist = {};
   const std::string src = strip_c_comments(raw_src);
   std::set<std::string> found;
-  for (size_t i = 0; i < src.size(); i++) {
-    if (!is_ident_char(src[i])) continue;
-    if (i > 0 && is_ident_char(src[i - 1])) continue;
-    size_t matched_len = 0;
-    for (std::string_view fn : kFns) {
-      if (i + fn.size() <= src.size() && src.compare(i, fn.size(), fn) == 0 &&
-          (i + fn.size() == src.size() || !is_ident_char(src[i + fn.size()]))) {
-        matched_len = fn.size();
+  size_t i = 0;
+  while (i < src.size()) {
+    if (src[i] == '\'') {
+      // Skip character literal.
+      i++;
+      while (i < src.size()) {
+        if (src[i] == '\\' && i + 1 < src.size()) i += 2;
+        else if (src[i] == '\'') { i++; break; }
+        else i++;
+      }
+      continue;
+    }
+    if (src[i] != '"') {
+      i++;
+      continue;
+    }
+    // Parse C string literal content.
+    i++;
+    const size_t start = i;
+    bool has_escape = false;
+    while (i < src.size()) {
+      if (src[i] == '\\' && i + 1 < src.size()) {
+        has_escape = true;
+        i += 2;
+      } else if (src[i] == '"') {
         break;
+      } else {
+        i++;
       }
     }
-    if (matched_len == 0) continue;
-    size_t j = i + matched_len;
-    while (j < src.size() && std::isspace((unsigned char)src[j])) j++;
-    if (j >= src.size() || src[j] != '(') continue;
-    j++;
-    while (j < src.size() && std::isspace((unsigned char)src[j])) j++;
-    if (j >= src.size() || src[j] != '"') continue;
-    j++;
-    const size_t start = j;
-    while (j < src.size() && is_env_name_char(src[j])) j++;
-    if (j < src.size() && src[j] == '"') {
-      const std::string_view name(src.data() + start, j - start);
-      if (name.size() > 8 && name.substr(0, 8) == "MACSEEK_") {
-        found.emplace(name);
-      }
+    const size_t end = i;
+    if (i < src.size() && src[i] == '"') i++;
+    if (has_escape) continue;
+    const std::string_view lit(src.data() + start, end - start);
+    if (lit.size() <= 8 || lit.substr(0, 8) != "MACSEEK_") continue;
+    bool valid = true;
+    for (char c : lit) {
+      if (!is_env_name_char(c)) { valid = false; break; }
+    }
+    if (valid && kNonEnvAllowlist.count(lit) == 0) {
+      found.emplace(lit);
     }
   }
   return found;
 }
 
-std::set<std::string> scan_documented_env_vars(std::string_view doc_text) {
-  std::set<std::string> documented;
+struct EnvDocScan {
+  std::set<std::string> runtime_vars;
+  std::set<std::string> test_vars;
+  std::vector<std::string> duplicates;
+  std::optional<size_t> stated_runtime_count;
+  std::optional<size_t> stated_test_count;
+};
+
+std::optional<size_t> parse_bold_count_before(std::string_view line, std::string_view suffix) {
+  const size_t suf_pos = line.find(suffix);
+  if (suf_pos == std::string_view::npos || suf_pos < 5) return std::nullopt;
+  // Expect "...**<digits>**<suffix>"
+  if (line.substr(suf_pos - 2, 2) != "**") return std::nullopt;
+  size_t end = suf_pos - 2;
+  size_t start = end;
+  while (start > 0 && std::isdigit((unsigned char)line[start - 1])) start--;
+  if (start == end || start < 2 || line.substr(start - 2, 2) != "**") return std::nullopt;
+  size_t val = 0;
+  for (size_t k = start; k < end; k++) val = val * 10 + (size_t)(line[k] - '0');
+  return val;
+}
+
+EnvDocScan scan_documented_env_vars(std::string_view doc_text) {
+  EnvDocScan out;
+  std::set<std::string> all_seen;
+  bool in_test_only = false;
   size_t pos = 0;
   while (pos < doc_text.size()) {
     const size_t nl = doc_text.find('\n', pos);
     const std::string_view line = (nl == std::string_view::npos) ? doc_text.substr(pos) : doc_text.substr(pos, nl - pos);
     pos = (nl == std::string_view::npos) ? doc_text.size() : nl + 1;
+
+    if (!out.stated_runtime_count.has_value()) {
+      out.stated_runtime_count = parse_bold_count_before(line, " runtime `MACSEEK_*` variables");
+    }
+    if (!out.stated_test_count.has_value()) {
+      out.stated_test_count = parse_bold_count_before(line, " test-only variable");
+    }
+
+    if (line.size() >= 2 && line[0] == '#') {
+      if (line.rfind("### Test-only variables", 0) == 0) {
+        in_test_only = true;
+      } else if (line.rfind("## ", 0) == 0 || line.rfind("### ", 0) == 0) {
+        in_test_only = false;
+      }
+      continue;
+    }
+
     // Match markdown table rows beginning with: | `MACSEEK_...` |
     if (line.empty() || line[0] != '|') continue;
     size_t i = 1;
@@ -322,12 +529,17 @@ std::set<std::string> scan_documented_env_vars(std::string_view doc_text) {
         i++;
         while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
         if (i < line.size() && line[i] == '|') {
-          documented.emplace(name);
+          std::string var(name);
+          if (!all_seen.insert(var).second) {
+            out.duplicates.push_back(var);
+          }
+          if (in_test_only) out.test_vars.insert(std::move(var));
+          else out.runtime_vars.insert(std::move(var));
         }
       }
     }
   }
-  return documented;
+  return out;
 }
 
 std::string read_file_text(const std::filesystem::path& p) {
@@ -339,7 +551,7 @@ std::string read_file_text(const std::filesystem::path& p) {
 }
 
 void test_env_docs_parity() {
-  // Unit-check the scanner: ignores compile-time macros and comments, catches all runtime lookup helpers.
+  // Unit-check the scanner: ignores compile-time macros, comments, and prose; catches direct calls and string tables.
   {
     const char* sample = R"(
       #ifdef MACSEEK_HAS_METAL
@@ -347,6 +559,7 @@ void test_env_docs_parity() {
       #endif
       // getenv("MACSEEK_COMMENTED_OUT")
       /* env_int("MACSEEK_BLOCK_COMMENTED", 1) */
+      const char* help = "Pass --foo or set MACSEEK_PROSE_ONLY";
       int a = ms::env_int("MACSEEK_SAMPLE_INT", 1);
       bool b = env_bool("MACSEEK_SAMPLE_BOOL", false);
       double f = env_f("MACSEEK_SAMPLE_FLT", 1.0);
@@ -354,12 +567,14 @@ void test_env_docs_parity() {
       auto g = getenv("MACSEEK_SAMPLE_GETENV");
       auto oi = opt_env_int("MACSEEK_SAMPLE_OPT_INT");
       auto ob = opt_env_bool("MACSEEK_SAMPLE_OPT_BOOL");
+      static const char* table[2] = {"MACSEEK_SAMPLE_TABLE_A", "MACSEEK_SAMPLE_TABLE_B"};
     )";
     const auto vars = scan_runtime_env_vars(sample);
     CHECK(vars.count("MACSEEK_HAS_METAL") == 0, "scanner ignores compile-time MACSEEK_HAS_METAL");
     CHECK(vars.count("MACSEEK_METAL_SOURCE") == 0, "scanner ignores compile-time MACSEEK_METAL_SOURCE");
     CHECK(vars.count("MACSEEK_COMMENTED_OUT") == 0, "scanner ignores line-commented lookup");
     CHECK(vars.count("MACSEEK_BLOCK_COMMENTED") == 0, "scanner ignores block-commented lookup");
+    CHECK(vars.count("MACSEEK_PROSE_ONLY") == 0, "scanner ignores prose string containing MACSEEK_*");
     CHECK(vars.count("MACSEEK_SAMPLE_INT") == 1, "scanner catches env_int");
     CHECK(vars.count("MACSEEK_SAMPLE_BOOL") == 1, "scanner catches env_bool");
     CHECK(vars.count("MACSEEK_SAMPLE_FLT") == 1, "scanner catches env_f");
@@ -367,6 +582,8 @@ void test_env_docs_parity() {
     CHECK(vars.count("MACSEEK_SAMPLE_GETENV") == 1, "scanner catches getenv");
     CHECK(vars.count("MACSEEK_SAMPLE_OPT_INT") == 1, "scanner catches opt_env_int");
     CHECK(vars.count("MACSEEK_SAMPLE_OPT_BOOL") == 1, "scanner catches opt_env_bool");
+    CHECK(vars.count("MACSEEK_SAMPLE_TABLE_A") == 1, "scanner catches table-driven env var A");
+    CHECK(vars.count("MACSEEK_SAMPLE_TABLE_B") == 1, "scanner catches table-driven env var B");
   }
 
   namespace fs = std::filesystem;
@@ -390,18 +607,39 @@ void test_env_docs_parity() {
   }
 
   const std::string doc_text = read_file_text(env_doc);
-  const auto doc_vars = scan_documented_env_vars(doc_text);
-  CHECK(src_vars.size() >= 150, "expected >= 150 runtime MACSEEK_* vars in src/, found %zu", src_vars.size());
-  CHECK(doc_vars.size() >= 200, "expected >= 200 documented MACSEEK_* vars in docs/env.md, found %zu", doc_vars.size());
+  const EnvDocScan doc = scan_documented_env_vars(doc_text);
+  CHECK(!src_vars.empty(), "expected non-empty runtime MACSEEK_* vars in src/");
+  CHECK(!doc.runtime_vars.empty(), "expected non-empty documented runtime MACSEEK_* vars in docs/env.md");
+  CHECK(src_vars.count("MACSEEK_MOEP_RGU64") == 1, "scanner must detect table-driven MACSEEK_MOEP_RGU64 in quant.mm");
+  CHECK(src_vars.count("MACSEEK_MOEP_RD16") == 1, "scanner must detect table-driven MACSEEK_MOEP_RD16 in quant.mm");
+  CHECK(doc.duplicates.empty(), "docs/env.md must not list duplicate MACSEEK_* rows (found %zu)", doc.duplicates.size());
+
+  CHECK(doc.stated_runtime_count.has_value(), "docs/env.md must state exact runtime MACSEEK_* scope count");
+  if (doc.stated_runtime_count.has_value()) {
+    CHECK(*doc.stated_runtime_count == doc.runtime_vars.size(),
+          "docs/env.md states %zu runtime MACSEEK_* vars, but documents %zu",
+          *doc.stated_runtime_count, doc.runtime_vars.size());
+  }
+  CHECK(doc.stated_test_count.has_value(), "docs/env.md must state exact test-only MACSEEK_* scope count");
+  if (doc.stated_test_count.has_value()) {
+    CHECK(*doc.stated_test_count == doc.test_vars.size(),
+          "docs/env.md states %zu test-only MACSEEK_* vars, but documents %zu",
+          *doc.stated_test_count, doc.test_vars.size());
+  }
 
   for (const auto& [var, files] : src_vars) {
-    if (doc_vars.count(var) == 0) {
+    if (doc.runtime_vars.count(var) == 0) {
       std::string owners;
       for (size_t i = 0; i < files.size(); i++) {
         if (i > 0) owners += ", ";
         owners += files[i];
       }
       CHECK(false, "undocumented runtime env var %s read in %s (add to docs/env.md)", var.c_str(), owners.c_str());
+    }
+  }
+  for (const std::string& var : doc.runtime_vars) {
+    if (src_vars.count(var) == 0) {
+      CHECK(false, "stale documented runtime env var %s in docs/env.md not found in src/", var.c_str());
     }
   }
 }

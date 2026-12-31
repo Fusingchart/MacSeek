@@ -1,6 +1,7 @@
 #include "model/telemetry.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "gguf/gguf.hpp"
@@ -119,6 +120,25 @@ json::Value build_memory_stats_json(const MemStatus& cur, const MemStatus& base,
   mv.set("swap_delta", json::Value(swap_delta));
   mv.set("compressed_delta", json::Value(compressed_delta));
   return mv;
+}
+
+json::Value build_vision_stats_json(const VisionStats& st) {
+  json::Value vv = json::Value::object();
+  vv.set("loaded", json::Value(st.loaded));
+  vv.set("proj_dim", json::Value((long long)st.proj_dim));
+  vv.set("max_image_tokens", json::Value((long long)st.max_image_tokens));
+  vv.set("last_images", json::Value((long long)st.last_images));
+  vv.set("last_tokens", json::Value((long long)st.last_tokens));
+  vv.set("last_encode_ms", json::Value(st.last_encode_ms));
+  vv.set("total_images", json::Value(st.total_images));
+  vv.set("total_encode_ms", json::Value(st.total_encode_ms));
+  return vv;
+}
+
+double compute_decode_tok_s(int generated_n, double decode_ms) {
+  return (generated_n >= 2 && std::isfinite(decode_ms) && decode_ms >= 1.0)
+             ? (double)generated_n / (decode_ms / 1e3)
+             : 0.0;
 }
 
 }  // namespace ms::ds41

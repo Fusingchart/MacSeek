@@ -10,8 +10,9 @@
 // Generation is delegated to a Backend (integration implements it on top of the model; EchoBackend is a dummy
 // used by tests and `macseek serve --echo`). The server owns prompt formatting (ms::chat), tokenization,
 // incremental detokenization (UTF-8 safe), stop strings, EOG handling and reply parsing (reasoning / tool calls).
-// One generation at a time (the backend is guarded by a mutex); connections are served on their own threads,
-// keep-alive supported, streamed responses use chunked transfer encoding.
+// One generation at a time (the backend is guarded by a mutex); connections are served by a bounded fixed
+// worker pool (worker_threads / max_connections, returning HTTP 503 when full) with HTTP/1.1 keep-alive and
+// bounded async SseWriter chunked streaming.
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
@@ -114,6 +115,23 @@ class Backend {
     if (err) *err = "vision projector (mmproj) is not loaded on this backend";
     return false;
   }
+  // Read-only CPU helpers for /v1/tokenize: inspect compressed image headers and compute exact SigLIP2
+  // vision token counts without pixel decoding, Metal GPU execution, or acquiring execution locks.
+  virtual bool inspect_image_header(const uint8_t* /*bytes*/, size_t /*len*/, int& width, int& height,
+                                    std::string* err, int* http_status = nullptr) const {
+    width = 0;
+    height = 0;
+    if (http_status) *http_status = 400;
+    if (err) *err = "vision projector (mmproj) is not loaded on this backend";
+    return false;
+  }
+  virtual bool count_image_tokens(int /*width*/, int /*height*/, int& out_tokens,
+                                  std::string* err, int* http_status = nullptr) const {
+    out_tokens = 0;
+    if (http_status) *http_status = 400;
+    if (err) *err = "vision projector (mmproj) is not loaded on this backend";
+    return false;
+  }
   virtual GenStats last_stats() const { return {}; }
   virtual GenError last_error() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
@@ -156,7 +174,8 @@ struct ServerConfig {
   std::string ui_path;     // GET / serves this HTML file (read per request, bounded by max_ui_bytes); "" = no UI
   size_t max_body_bytes = 64u << 20;
   std::string api_key;  // empty = no auth; non-empty = require Authorization: Bearer <api_key>
-  std::vector<std::string> cors_origins;  // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> cors_origins;   // empty = omit Access-Control-Allow-Origin
+  std::vector<std::string> allowed_hosts;  // optional extra allowed Host values (host or host:port)
   size_t max_ui_bytes = 4u << 20;
   size_t max_prompt_bytes = 4u << 20;
   size_t max_header_bytes = 64u << 10;
@@ -207,10 +226,10 @@ class Server {
   void worker_loop();
   void serve_conn(int fd);
   void close_client_fd(int fd);
-  bool handle(int fd, const HttpRequest& rq, bool keep_alive);
+  bool handle(int fd, const HttpRequest& rq, bool& keep_alive);
   bool handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
+  bool handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
+  bool handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
   size_t prompt_byte_limit() const;
   std::string next_request_suffix();
 
@@ -238,6 +257,19 @@ class Server {
 };
 
 // Low-level helpers (exposed for tests and CLI).
+inline constexpr size_t kMaxRetainedBuf = 64u << 10;
+
+bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
+                  int* http_status = nullptr,
+                  size_t max_header_bytes = 64u << 10,
+                  size_t max_header_count = 128,
+                  size_t max_request_line_bytes = 8u << 10,
+                  ReadTimeouts timeouts = {},
+                  ReadError* err_kind = nullptr);
+bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length, size_t max_body,
+               std::string* err, int* http_status = nullptr,
+               ReadTimeouts timeouts = {},
+               ReadError* err_kind = nullptr);
 bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
                   int* http_status = nullptr,
                   size_t max_header_bytes = 64u << 10,
@@ -248,6 +280,7 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
 bool send_all(int fd, const void* p, size_t n, int timeout_ms = -1);
 bool constant_time_equals(std::string_view a, std::string_view b);
 void append_cors_origins(std::vector<std::string>& out, std::string_view raw);
+void append_allowed_hosts(std::vector<std::string>& out, std::string_view raw);
 
 // Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
 bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
