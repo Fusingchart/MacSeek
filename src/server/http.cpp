@@ -2262,6 +2262,12 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
                          keep_alive, cors_hdrs, wto);
   }
   const bool thinking = opt.thinking_mode == "thinking";
+  constexpr std::string_view kAssistantMarker = "<｜Assistant｜>";
+  const size_t last_assistant = prompt.rfind(kAssistantMarker);
+  const bool prompt_closed_think =
+      last_assistant != std::string::npos &&
+      prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
+  const bool expect_think_end = thinking && !prompt_closed_think;
   if (!params_ok)
     return send_response(fd, 400, error_json(params_err), keep_alive, cors_hdrs, wto);
   if (!stop_ok)
@@ -2295,7 +2301,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
-  int phase = thinking ? 0 : 1;
+  int phase = expect_think_end ? 0 : 1;
   bool has_think_end = false;
   size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
@@ -2395,7 +2401,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
         if (stopping_.load(std::memory_order_relaxed)) return false;
         if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
         n_gen++;
-        if (thinking && phase == 0 && tok == think_end_id) {
+        if (expect_think_end && phase == 0 && tok == think_end_id) {
           // close the reasoning part: everything before </think> is reasoning
           ts.text += ts.dec.flush();
           if (!ts.check()) {
@@ -2438,7 +2444,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
 
   // final parse of the whole reply (reasoning / content / tool calls)
-  chat::Reply rep = chat::parse_reply(ts.text, thinking);
+  chat::Reply rep = chat::parse_reply(ts.text, expect_think_end);
   const bool has_tc = rep.tool_calls.size() > 0;
 
   if (stream) {

@@ -4668,7 +4668,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   editingId = null;
   let a;
   let prevFinish = null;
-  const continuePostThink = Boolean(continueNode && continueNode.content);
+  const continuePostThink = Boolean(continueNode && (continueNode.content || (prefs.mode === "thinking" && continueNode.reasoning)));
   let appended = false;
   if (continueNode) {
     a = continueNode;

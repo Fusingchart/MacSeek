@@ -1636,8 +1636,9 @@ test("error responses parse JSON error.message, promote finish_reason=error, and
   assert.equal(h4.api.getMsgs()[1].errorOverflow, true);
 });
 
-test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
-  // 1) Mid-think continuation (!content && reasoning)
+test("CONTINUE preserves thinking_mode and prior reasoning and routes post-think continuations into content", async () => {
+  // 1) Empty-content thinking continuation (!content && reasoning):
+  //    Prompt already closed </think>, so both delta.content and fallback delta.reasoning_content route into a.content.
   const h1 = createHarness([
     { role: "user", content: "Solve puzzle" },
     { role: "assistant", content: "", reasoning: "Step 1...", meta: { finish: "length" } },
@@ -1648,9 +1649,10 @@ test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and po
     if (String(url).endsWith("/v1/chat/completions")) {
       sentBody1 = JSON.parse(opts.body);
       return makeSseResponse([
-        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: " Step 2." } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Fallback " } }] })}\n\n`,
         `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: 42" } }] })}\n\n`,
-        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1_0", type: "function", function: { name: "verify", arguments: "{\"n\":42}" } }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
         `data: [DONE]\n\n`,
       ]);
     }
@@ -1662,8 +1664,11 @@ test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and po
   assert.equal(sentBody1.chat_template_kwargs.add_generation_prompt, false);
   assert.equal(sentBody1.messages[1].wo_eos, true);
   assert.equal(sentBody1.messages[1].reasoning_content, "Step 1...");
-  assert.equal(a1.reasoning, "Step 1... Step 2.");
-  assert.equal(a1.content, "Answer: 42");
+  assert.equal(a1.reasoning, "Step 1...");
+  assert.equal(a1.content, "Fallback Answer: 42");
+  assert.equal(a1.tool_calls.length, 1);
+  assert.equal(a1.tool_calls[0].function.name, "verify");
+  assert.equal(a1.meta.finish, "tool_calls");
 
   // 2) Post-think continuation (content non-empty && reasoning present)
   const h2 = createHarness([
