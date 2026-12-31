@@ -48,7 +48,7 @@ Device::Device() : p(std::make_unique<Impl>()) {
   p->dev = MTLCreateSystemDefaultDevice();
   if (!p->dev) { fprintf(stderr, "macseek: no Metal device\n"); abort(); }
   p->q = [p->dev newCommandQueueWithMaxCommandBufferCount:64];
-  if (getenv("MACSEEK_RESIDENCY_SET") && atoi(getenv("MACSEEK_RESIDENCY_SET")) != 0) {
+  if (env_bool("MACSEEK_RESIDENCY_SET", false)) {
     MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
     rd.initialCapacity = 64;
     NSError* rerr = nil;

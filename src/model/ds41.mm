@@ -338,7 +338,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
      // Only widen BF16 router weights to F32 if the user explicitly disables BF16 routing (MACSEEK_ROUTER_BF16=0).
     const int R = 384, C = 5120, nb = C / 32;
     const size_t n_el = (size_t)R * (size_t)C;
-    const bool router_bf16_en = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    const bool router_bf16_en = env_bool("MACSEEK_ROUTER_BF16", true);
     int n_bf16 = 0;
     std::vector<int> f32_layers;
     std::vector<const uint32_t*> f32_srcs;
@@ -1975,7 +1975,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   vtb += cfg_.n_layers;
   static const std::vector<Buffer> no_arena;
   const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
-  static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+  static const bool use_bf16_router = env_bool("MACSEEK_ROUTER_BF16", true);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
   static const PrefetchEnvConfig v_pf_env = PrefetchEnvConfig::from_env();
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);

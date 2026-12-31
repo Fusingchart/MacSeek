@@ -144,7 +144,11 @@ std::string py_float_repr(double v) {
   if (neg) sci.erase(0, 1);
   size_t epos = sci.find('e');
   std::string mant = sci.substr(0, epos);
-  int exp10 = atoi(sci.c_str() + epos + 1);
+  const char* exp_begin = sci.data() + epos + 1;
+  const char* exp_end = sci.data() + sci.size();
+  if (exp_begin < exp_end && *exp_begin == '+') ++exp_begin;
+  int exp10 = 0;
+  std::from_chars(exp_begin, exp_end, exp10);
   std::string digits;
   for (char c : mant)
     if (c != '.') digits += c;
