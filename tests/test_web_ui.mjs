@@ -531,12 +531,12 @@ function createHarness(initialMsgs = [], opts = {}) {
   for (const el of byId.values()) el._ownerDocument = document;
   byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
 
-  let fetchImpl = async () => ({
+  let fetchImpl = opts.fetch || (async () => ({
     ok: true,
     json: async () => ({
       phase: "idle", model: "test", context_used: 0, context_max: 4096, requests: 0, last: {},
     }),
-  });
+  }));
 
   const copied = [];
   const downloads = [];
@@ -3268,6 +3268,314 @@ test("composer uses rem container query to stack actions and wraps #text-attachm
   // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
   assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("legacy migration QuotaExceededError leaves persistQueue healthy so #warn-trim recovers to IDB", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // Two-turn legacy chat whose serialized tree exceeds maxPutBytes, while one turn fits.
+    const legacyMsgs = [
+      { role: "user", content: "Turn 1 " + "a".repeat(220) },
+      { role: "assistant", content: "Reply 1 " + "b".repeat(220) },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2" },
+    ];
+    const idb = makeMockIndexedDB({ maxPutBytes: 500 });
+    const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // Migration hit QuotaExceededError -> fallback mode, legacy localStorage preserved.
+    assert.equal(h.api.getStorageState().mode, "fallback");
+    assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+    assert.equal(h.byId.get("storage-warn").hidden, false);
+    assert.equal(h.storage.has("macseek.chat"), true, "Legacy chat must not be cleared before IDB write succeeds");
+
+    // Clicking #warn-trim removes the oldest turn, writes smaller transcript to IDB, and recovers.
+    h.byId.get("warn-trim").click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(h.api.getStorageState().mode, "idb");
+    assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+    assert.equal(h.byId.get("storage-warn").hidden, true);
+    assert.equal(h.byId.get("storage-bar").hidden, true);
+    assert.equal(h.storage.has("macseek.chat"), false, "Legacy chat should be cleared after successful IDB recovery");
+    assert.equal(h.api.getMsgs().length, 2);
+    assert.ok(idb.stores.get("transcripts")?.get("active"), "Trimmed transcript must be written to IndexedDB");
+    assert.equal(unhandled.length, 0, `Expected no unhandled rejections, got: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("legacy migration compacts oversized attachment text on QuotaExceededError without entering fallback", async () => {
+  const bigText = "z".repeat(4000);
+  const legacyMsgs = [
+    {
+      role: "user",
+      content: "Inspect attachment",
+      attachments: [{ name: "huge.log", size: 4000, text: bigText, tokens: 1000, exact: true }],
+    },
+  ];
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.storage.has("macseek.chat"), false);
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
+  assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
+
+  const stored = idb.stores.get("transcripts")?.get("active");
+  assert.ok(stored, "Compacted legacy transcript must be persisted in IndexedDB");
+  const storedNode = Object.values(stored.nodes)[0];
+  assert.equal(storedNode.attachments[0].name, "huge.log");
+  assert.equal(storedNode.attachments[0].text, undefined);
+  assert.equal(storedNode.attachments[0].textOmitted, true);
+});
+
+test("delayed IndexedDB hydration past loadProps() triggers /v1/tokenize and updates #budget-text from PROMPT 0", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: ["n2"], lastChildId: "n2", role: "user", content: "Hello saved history" },
+      n2: { id: "n2", parentId: "n1", children: [], lastChildId: null, role: "assistant", content: "Saved reply" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+  };
+  let tokenizeCalls = 0;
+  const idb = makeMockIndexedDB({ deferOpen: true, initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 42, context_max: 8192, remaining: 8150 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // loadProps() finishes while IndexedDB open is still pending -> empty tree -> PROMPT 0, 0 tokenize calls.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 0);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 0"));
+
+  // Now IndexedDB open resolves and hydrates the saved transcript -> triggers /v1/tokenize once.
+  idb.flushOpen();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 42"), `Expected PROMPT 42, got: ${h.byId.get("budget-text").textContent}`);
+});
+
+test("fast startup deduplicates /v1/tokenize when initStorage() finishes before loadProps() and for empty chats", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: [], lastChildId: null, role: "user", content: "Fast startup prompt" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n1",
+  };
+  let tokenizeCalls = 0;
+  let resolveProps;
+  const propsPromise = new Promise((r) => { resolveProps = r; });
+
+  const idb = makeMockIndexedDB({ initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return propsPromise;
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 17, context_max: 8192, remaining: 8175 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // initStorage() completes before /props resolves -> sends 1 /v1/tokenize call.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 17"));
+
+  // Now /props resolves with tokenize: true -> scheduleBudget(true) skips duplicate /v1/tokenize.
+  resolveProps({ ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1, "loadProps() must not send a duplicate /v1/tokenize for unchanged draft and mode");
+
+  // Empty chat startup sends 0 /v1/tokenize calls.
+  let emptyTokenizeCalls = 0;
+  const emptyIdb = makeMockIndexedDB();
+  createHarness([], {
+    indexedDB: emptyIdb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        emptyTokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 0, context_max: 8192, remaining: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(emptyTokenizeCalls, 0);
+});
+
+test("same-length edits to system prompt, tools JSON, schema, and input invalidate budget freshness and re-tokenize", async () => {
+  let tokenizeCalls = 0;
+  const h = createHarness([{ role: "user", content: "Hello" }], {
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 10 + tokenizeCalls, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const baseline = tokenizeCalls;
+  assert.ok(baseline >= 1);
+
+  // Same-length edit to system prompt must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.system = "Be helpful.";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 1);
+  h.api.prefs.system = "Be concise."; // exact same length (11 chars)
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 2, "Same-length system prompt edit must trigger /v1/tokenize");
+
+  // Same-length edit to tools JSON must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"foo"}}]';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 3);
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"bar"}}]'; // exact same length
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 4, "Same-length tools JSON edit must trigger /v1/tokenize");
+
+  // Same-length middle edit to input (> 64 chars so prefix & suffix match) must trigger /v1/tokenize.
+  const pad = "a".repeat(40);
+  h.byId.get("input").value = `${pad}XXXX${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 5);
+  h.byId.get("input").value = `${pad}YYYY${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 6, "Same-length middle edit to #input must trigger /v1/tokenize");
+
+  // Same-length edit to schema_body must also invalidate freshness.
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 7);
+  h.api.prefs.schema_body = '{"type":"object","properties":{"b":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 8, "Same-length schema_body edit must trigger /v1/tokenize");
+});
+
+test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
+  const puts = [];
+  const customIdb = {
+    open() {
+      const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get() {
+                    const gr = { result: undefined, onsuccess: null, onerror: null };
+                    queueMicrotask(() => { if (gr.onsuccess) gr.onsuccess(); });
+                    return gr;
+                  },
+                  put(val) {
+                    const pr = { onsuccess: null, onerror: null };
+                    puts.push({ val, finish: () => { if (pr.onsuccess) pr.onsuccess(); if (tx.oncomplete) tx.oncomplete(); } });
+                    return pr;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+
+  const h = createHarness([], { indexedDB: customIdb });
+  await new Promise((r) => setImmediate(r));
+
+  // First save with large payload.
+  h.api.addNode(null, { role: "user", content: "x".repeat(4000) });
+  const p1 = h.api.save();
+  const largeBytes = h.api.getStorageState().bytes;
+  assert.ok(largeBytes > 4000);
+
+  // Before save #1 finishes, replace with a much smaller chat and trigger save #2.
+  h.api.setMsgs([{ role: "user", content: "tiny" }]);
+  const p2 = h.api.save();
+  const smallBytes = h.api.getStorageState().bytes;
+  assert.ok(smallBytes < 500);
+
+  // Let save #1 complete while save #2 is still pending.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 1);
+  puts[0].finish();
+  await p1;
+  assert.equal(h.api.getStorageState().bytes, smallBytes, "Stale save #1 must not overwrite newer storageState.bytes");
+
+  // Now let save #2 complete.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 2);
+  puts[1].finish();
+  await p2;
+  assert.equal(h.api.getStorageState().bytes, smallBytes);
 });
 
 test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
