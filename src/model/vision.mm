@@ -9,6 +9,7 @@
 #include "model/vision.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -29,9 +30,7 @@ namespace {
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
 inline float f16_to_f32(uint16_t h) {
-  __fp16 fp;
-  memcpy(&fp, &h, 2);
-  return (float)fp;
+  return static_cast<float>(std::bit_cast<_Float16>(h));
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
@@ -387,6 +386,26 @@ bool read_bf16_into(const Gguf& g, const std::string& name, size_t expected_nel,
       return false;
     }
     for (size_t i = 0; i < expected_nel; i++) dst[i] = f32_to_bf16_bits(f16_to_f32(tmp[i]));
+  } else if (ti->type == GType::Q8_0) {
+    // Q8_0: blocks of 32 elements, fp16 scale + 32 signed quants (34 bytes per block).
+    if (expected_nel % 32 != 0) {
+      if (err) *err = "mmproj Q8_0 tensor size not block-aligned on " + name;
+      return false;
+    }
+    const size_t nblocks = expected_nel / 32;
+    std::vector<uint8_t> tmp(nblocks * 34);
+    if (pread_full(g.fd(ti->split), tmp.data(), tmp.size(), ti->offset) != (long long)tmp.size()) {
+      if (err) *err = "mmproj read failed on " + name;
+      return false;
+    }
+    const uint8_t* p = tmp.data();
+    for (size_t b = 0; b < nblocks; b++, p += 34) {
+      uint16_t d_bits;
+      memcpy(&d_bits, p, 2);
+      const float d = f16_to_f32(d_bits);
+      const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
+      for (int i = 0; i < 32; i++) dst[b * 32 + (size_t)i] = f32_to_bf16_bits(d * (float)qs[i]);
+    }
   } else {
     if (err) *err = "mmproj unsupported tensor type on " + name;
     return false;

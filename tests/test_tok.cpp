@@ -787,6 +787,49 @@ static void test_server(const tok::Tokenizer& tk) {
   for (auto& e : ev) ctext += e["choices"][0]["text"].as_string();
   CHECK(done && ctext == "raw prompt text");
 
+  // n parameter validation on both /v1/chat/completions and /v1/completions
+  {
+    json::Value chat_base = json::Value::object();
+    chat_base.set("messages", msgs);
+    chat_base.set("thinking_mode", json::Value("chat"));
+    json::Value comp_base = json::Value::object();
+    comp_base.set("prompt", json::Value("raw prompt text"));
+
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      const json::Value& base = (std::string(path) == "/v1/chat/completions") ? chat_base : comp_base;
+
+      // omitted n, n: null, n: 1 -> HTTP 200
+      CHECK_EQ(http(port, "POST", path, base.dump()).status, 200);
+      {
+        json::Value r = base;
+        r.set("n", json::Value());
+        CHECK_EQ(http(port, "POST", path, r.dump()).status, 200);
+      }
+      {
+        json::Value r = base;
+        r.set("n", json::Value(1));
+        CHECK_EQ(http(port, "POST", path, r.dump()).status, 200);
+      }
+
+      // invalid n values -> HTTP 400 invalid_request_error
+      std::vector<json::Value> bad_ns;
+      bad_ns.push_back(json::Value(0));
+      bad_ns.push_back(json::Value(-1));
+      bad_ns.push_back(json::Value(2));
+      bad_ns.push_back(json::Value(1.5));
+      bad_ns.push_back(json::Value("two"));
+      bad_ns.push_back(json::Value(true));
+      for (const json::Value& bn : bad_ns) {
+        json::Value r = base;
+        r.set("n", bn);
+        Resp resp = http(port, "POST", path, r.dump());
+        CHECK_EQ(resp.status, 400);
+        json::Value err_j = json::parse_or_null(resp.body);
+        CHECK(err_j["error"]["type"].str() == "invalid_request_error");
+      }
+    }
+  }
+
   // keep-alive: two requests on one connection
   int fd = connect_to(port);
   std::string req = "GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -1890,8 +1933,10 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": 2.1})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": NaN})");
   check_400("/v1/completions", R"({"prompt": "hi", "temperature": Infinity})");
-  check_400("/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_p": 1.1})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": NaN})");
+  check_400("/v1/completions", R"({"prompt": "hi", "top_p": Infinity})");
   check_400("/v1/completions", R"({"prompt": "hi", "top_k": -1})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": -0.01})");
   check_400("/v1/completions", R"({"prompt": "hi", "min_p": 1.01})");
@@ -1905,6 +1950,15 @@ static void test_server_validation() {
   check_400("/v1/completions", R"({"prompt": "hi", "frequency_penalty": 2.1})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"temperature":3.0})");
   check_400("/v1/chat/completions", "{" + chat_base + R"(,"max_tokens":0})");
+  check_400("/v1/chat/completions", "{" + chat_base + R"(,"top_p":-0.01})");
+
+  // top_p == 0.0 is accepted on both completion endpoints
+  {
+    Resp r = http(port, "POST", "/v1/completions", R"({"prompt": "hi", "top_p": 0.0})");
+    CHECK_EQ(r.status, 200);
+    Resp r2 = http(port, "POST", "/v1/chat/completions", "{" + chat_base + R"(,"top_p":0.0})");
+    CHECK_EQ(r2.status, 200);
+  }
 
   // repeat_last_n == -1 (full-context penalty) is accepted
   {

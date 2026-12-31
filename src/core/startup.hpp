@@ -39,7 +39,7 @@ void router_f32_to_bf16(const uint32_t* const* layer_srcs, uint16_t* dst_all, in
                         bool parallel = true, int max_threads = 0);
 void bf16_to_f32_layer(const uint16_t* src, uint32_t* dst, size_t n_el);
 
-// IEEE-754 binary32 -> binary16 bit conversion (hardware __fp16 on Apple Silicon, bit-exact RNE fallback elsewhere).
+// IEEE-754 binary32 -> binary16 bit conversion (ISO _Float16 when supported, bit-exact RNE fallback elsewhere).
 uint16_t f32_to_f16_bits(float v);
 
 // Quantize one [rows x cols] F32 or BF16 router matrix into Q4_0 (18 B / 32 elems) or Q8_0 (34 B / 32 elems) blocks.
