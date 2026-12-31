@@ -250,7 +250,7 @@ Q_MVN_INST(QB_Q1_0, "q1_0")
 // Virtual-ks + F32 threadgroup x-staging: each simdgroup owns NR rows, replays all a.ksplit splits in exact q_mv
 // order, and all nsg simdgroups cooperatively stage x as exact float4 into TG SRAM once per BPI blocks (8x fewer
 // device x loads, zero L1 contention with weights, 0-ULP bit-identical to q_mv).
-template <typename Q, int NR, int NT>
+template <typename Q, int NR, int NT, bool USE_DOT_B = Q::EXACT_DOT_B>
 kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]], device float* y [[buffer(2)]],
                    constant QMvArgs& a [[buffer(3)]], threadgroup float* xs [[threadgroup(0)]],
                    uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -282,7 +282,7 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
     if (ib < nb) {
       const ulong boff = (ulong)ib * Q::BB;
       threadgroup const float* xb = xs + (uint)slot * Q::QK;
-      if constexpr (Q::EXACT_DOT_B) {
+      if constexpr (USE_DOT_B) {
         typename Q::Block ub[NR];
         _Pragma("unroll") for (int r = 0; r < NR; r++) ub[r] = Q::unpack(wr[r] + boff, sub);
         _Pragma("unroll") for (int t = 0; t < NT; t++) {
@@ -341,7 +341,7 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
 }
 
 #define Q_MVB_INST1(Q, name, NR, NT)                                                                          \
-  template [[host_name("q_mv_b_" name "_r" #NR "_n" #NT)]] kernel void q_mv_b<Q, NR, NT>(                     \
+  template [[host_name("q_mv_b_" name "_r" #NR "_n" #NT)]] kernel void q_mv_b<Q, NR, NT, Q::EXACT_DOT_B>(     \
       device const uchar*, device const float*, device float*, constant QMvArgs&, threadgroup float*, uint,   \
       ushort, ushort, ushort, ushort);
 #define Q_MVB_INST(Q, name) \
@@ -349,6 +349,16 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
   Q_MVB_INST1(Q, name, 1, 4) Q_MVB_INST1(Q, name, 2, 4) \
   Q_MVB_INST1(Q, name, 1, 6) Q_MVB_INST1(Q, name, 2, 6) \
   Q_MVB_INST1(Q, name, 1, 8)
+
+#define Q_MVB_DOT_INST1(Q, name, NR, NT)                                                                      \
+  template [[host_name("q_mv_b_" name "_dot_r" #NR "_n" #NT)]] kernel void q_mv_b<Q, NR, NT, false>(          \
+      device const uchar*, device const float*, device float*, constant QMvArgs&, threadgroup float*, uint,   \
+      ushort, ushort, ushort, ushort);
+#define Q_MVB_DOT_INST(Q, name) \
+  Q_MVB_DOT_INST1(Q, name, 1, 2) Q_MVB_DOT_INST1(Q, name, 2, 2) \
+  Q_MVB_DOT_INST1(Q, name, 1, 4) Q_MVB_DOT_INST1(Q, name, 2, 4) \
+  Q_MVB_DOT_INST1(Q, name, 1, 6) Q_MVB_DOT_INST1(Q, name, 2, 6) \
+  Q_MVB_DOT_INST1(Q, name, 1, 8)
 
 Q_MVB_INST(QB_F32, "f32")
 Q_MVB_INST(QB_F16, "f16")
@@ -360,3 +370,7 @@ Q_MVB_INST(QB_Q4K, "q4_k")
 Q_MVB_INST(QB_Q5K, "q5_k")
 Q_MVB_INST(QB_Q6K, "q6_k")
 Q_MVB_INST(QB_MXFP4, "mxfp4")
+
+Q_MVB_DOT_INST(QB_Q2K, "q2_k")
+Q_MVB_DOT_INST(QB_Q3K, "q3_k")
+Q_MVB_DOT_INST(QB_Q4K, "q4_k")

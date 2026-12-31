@@ -120,6 +120,81 @@ static void test_valid_requests() {
     CHECK_EQ(r.rq.path, std::string("/health"));
     CHECK(r.rq.headers.empty());
   }
+
+  // RFC 9112 §3.2.2 absolute-form targets (http://, https://, mixed-case, IPv6, missing path, queries).
+  {
+    auto r = parse_raw("GET http://127.0.0.1:8080/v1/models?foo=bar&baz=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.status, 0);
+    CHECK_EQ(r.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r.rq.query, std::string("foo=bar&baz=1"));
+    CHECK_EQ(r.rq.header("host"), std::string("127.0.0.1:8080"));
+  }
+  {
+    auto r = parse_raw("POST https://example.com:8443/v1/chat/completions HTTP/1.1\r\nHost: example.com:8443\r\nContent-Length: 2\r\n\r\n{}");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.method, std::string("POST"));
+    CHECK_EQ(r.rq.path, std::string("/v1/chat/completions"));
+    CHECK(r.rq.query.empty());
+    CHECK_EQ(r.rq.body, std::string("{}"));
+  }
+  {
+    auto r1 = parse_raw("GET HTTP://localhost:8080/health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/health"));
+    CHECK(r1.rq.query.empty());
+
+    auto r2 = parse_raw("GET HtTpS://localhost:8080/v1/health?x=1 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/v1/health"));
+    CHECK_EQ(r2.rq.query, std::string("x=1"));
+  }
+  {
+    auto r = parse_raw("GET http://[::1]:8080/v1/models?a=1 HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r.rq.query, std::string("a=1"));
+  }
+  {
+    auto r1 = parse_raw("GET http://127.0.0.1:8080 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/"));
+    CHECK(r1.rq.query.empty());
+
+    auto r2 = parse_raw("GET http://127.0.0.1:8080?a=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/"));
+    CHECK_EQ(r2.rq.query, std::string("a=1"));
+  }
+  {
+    auto r = parse_raw("OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.method, std::string("OPTIONS"));
+    CHECK_EQ(r.rq.path, std::string("*"));
+    CHECK(r.rq.query.empty());
+  }
+  // RFC 9112 §3.2.2: absolute-form target authority overrides or populates Host header.
+  {
+    auto r1 = parse_raw("GET http://target.example:8080/health HTTP/1.1\r\nHost: ignored.example:9999\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.path, std::string("/health"));
+    CHECK_EQ(r1.rq.header("host"), std::string("target.example:8080"));
+
+    auto r2 = parse_raw("GET http://target.example:8080/health HTTP/1.0\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.path, std::string("/health"));
+    CHECK_EQ(r2.rq.header("host"), std::string("target.example:8080"));
+
+    auto r3 = parse_raw("GET http://[::1]:8080/v1/models HTTP/1.1\r\nHost: other.example\r\n\r\n");
+    CHECK(r3.ok);
+    CHECK_EQ(r3.rq.path, std::string("/v1/models"));
+    CHECK_EQ(r3.rq.header("host"), std::string("[::1]:8080"));
+
+    auto r4 = parse_raw("GET http://[::1]/health HTTP/1.1\r\nHost: other.example\r\n\r\n");
+    CHECK(r4.ok);
+    CHECK_EQ(r4.rq.path, std::string("/health"));
+    CHECK_EQ(r4.rq.header("host"), std::string("[::1]"));
+  }
 }
 
 static void test_keepalive_pipelining_and_eof() {
@@ -276,6 +351,36 @@ static void test_request_line_validation() {
       "GET / HTTP/1.1\r",            // bare CR
       "GET / HTTP/1.1\n",            // bare LF
       std::string("GET /\0foo HTTP/1.1", 18),  // embedded NUL
+      "GET http:// HTTP/1.1",                    // empty authority
+      "GET http:///health HTTP/1.1",             // empty authority with path
+      "GET https:///v1/models HTTP/1.1",         // empty authority (https)
+      "GET http://?a=1 HTTP/1.1",                // empty authority with query
+      "GET http://#frag HTTP/1.1",               // fragment in authority
+      "GET ftp://127.0.0.1:8080/health HTTP/1.1",  // unsupported scheme
+      "GET ws://127.0.0.1:8080/health HTTP/1.1",   // unsupported scheme
+      "GET http:/health HTTP/1.1",               // malformed scheme
+      "GET http:health HTTP/1.1",                // malformed scheme
+      "GET health HTTP/1.1",                     // non-origin relative target
+      "GET ?a=1 HTTP/1.1",                       // query without path
+      "OPTIONS *?a=1 HTTP/1.1",                  // asterisk-form with query
+      "GET http://user@127.0.0.1:8080/health HTTP/1.1",        // userinfo rejected
+      "GET http://user:pass@127.0.0.1:8080/health HTTP/1.1",   // user:pass rejected
+      "GET http://@127.0.0.1/health HTTP/1.1",                 // bare @ userinfo rejected
+      "GET http://:8080/health HTTP/1.1",                      // empty host with port
+      "GET http://127.0.0.1:/health HTTP/1.1",                 // empty port
+      "GET http://127.0.0.1:abc/health HTTP/1.1",              // non-numeric port
+      "GET http://127.0.0.1:0/health HTTP/1.1",                // port 0 out of range
+      "GET http://127.0.0.1:65536/health HTTP/1.1",            // port > 65535 out of range
+      "GET http://127.0.0.1:999999/health HTTP/1.1",           // huge port
+      "GET http://[::1/health HTTP/1.1",                       // unclosed IPv6 bracket
+      "GET http://::1]/health HTTP/1.1",                       // unopened IPv6 bracket
+      "GET http://[]/health HTTP/1.1",                         // empty IPv6 literal
+      "GET http://[::1]extra/health HTTP/1.1",                 // trailing junk after IPv6
+      "GET http://[::1]:abc/health HTTP/1.1",                  // bad IPv6 port
+      "GET http://[::1]:65536/health HTTP/1.1",                // IPv6 port out of range
+      "GET http://[not-ipv6]/health HTTP/1.1",                 // invalid IPv6 address
+      "GET http://::1/health HTTP/1.1",                        // unbracketed IPv6
+      "GET http://host[1]/health HTTP/1.1",                    // stray bracket in host
   };
   for (const auto& line : bad_lines) {
     auto r = parse_raw(line + "\r\nHost: x\r\n\r\n");
