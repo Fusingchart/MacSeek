@@ -522,8 +522,8 @@ static int effective_sse_timeout_ms(const ServerConfig& cfg) {
   return -1;
 }
 
-// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding.
-// Producers enqueue formatted chunked frames in O(1) without blocking on ::send(); a per-request writer thread
+// Asynchronous bounded SSE writer over HTTP/1.1 chunked transfer encoding (or unchunked HTTP/1.0).
+// Producers enqueue formatted frames in O(1) without blocking on ::send(); a per-request writer thread
 // drains frames via send_all() with the configured SSE write deadline. Queue overflow or socket write error/timeout
 // sets `failed_` immediately so the generation loop can cancel and release `gen_mu_`. ~SseWriter() always joins
 // the writer thread before `fd` closes.
@@ -553,10 +553,14 @@ class SseWriter {
 
   bool ok() const { return !failed_.load(std::memory_order_acquire); }
 
-  bool begin(bool keep_alive, const std::string& cors_hdrs = "") {
+  bool begin(bool keep_alive, const std::string& cors_hdrs = "", bool chunked = true) {
+    chunked_ = chunked;
+    if (!chunked_) keep_alive = false;
     std::string h =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
-        cors_hdrs + "Transfer-Encoding: chunked\r\n";
+        std::string(chunked_ ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.0 200 OK\r\n") +
+        "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n" +
+        cors_hdrs;
+    if (chunked_) h += "Transfer-Encoding: chunked\r\n";
     h += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
     if (!send_str(fd_, h, timeout_ms_)) {
       failed_.store(true, std::memory_order_release);
@@ -568,7 +572,7 @@ class SseWriter {
 
   bool chunk(const std::string& data) {
     if (!ok()) return false;
-    return enqueue(chunked(data));
+    return enqueue(chunked_ ? chunked(data) : data);
   }
 
   static std::string chunked(const std::string& data) {
@@ -586,7 +590,7 @@ class SseWriter {
 
   bool end() {
     if (ok()) {
-      if (chunk("data: [DONE]\n\n")) enqueue("0\r\n\r\n");
+      if (chunk("data: [DONE]\n\n") && chunked_) enqueue("0\r\n\r\n");
     }
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -666,7 +670,7 @@ class SseWriter {
         }
       }
       if (!keepalive) cv_.notify_all();
-      if (keepalive) payload = chunked(": keepalive\n\n");
+      if (keepalive) payload = chunked_ ? chunked(": keepalive\n\n") : ": keepalive\n\n";
       if (!send_all(fd_, payload.data(), payload.size(), timeout_ms_)) {
         failed_.store(true, std::memory_order_release);
         {
@@ -694,6 +698,7 @@ class SseWriter {
   size_t queued_bytes_ = 0;
   bool eof_ = false;
   bool abort_ = false;
+  bool chunked_ = true;
   std::atomic<bool> failed_{false};
   std::thread writer_thr_;
 };
@@ -1123,7 +1128,7 @@ void Server::serve_conn(int fd) {
   }
 }
 
-bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
+bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
   const int wto = cfg_.write_timeout_ms;
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
@@ -1534,7 +1539,7 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   return send_response(fd, 200, resp, keep_alive, cors_hdrs, wto);
 }
 
-bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
+bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs) {
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
@@ -1643,7 +1648,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   };
 
   if (stream) {
-    if (!sse.begin(keep_alive, cors_hdrs)) return false;
+    const bool chunked = (rq.version == "HTTP/1.1");
+    if (!chunked) keep_alive = false;
+    if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
     Value d = Value::object();
     d.set("role", Value("assistant"));
     d.set("content", Value(""));
@@ -1784,7 +1791,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
 }
 
-bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
+bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs) {
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
@@ -1869,7 +1876,11 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
       ts.emitted = end;
     }
   };
-  if (stream && !sse.begin(keep_alive, cors_hdrs)) return false;
+  if (stream) {
+    const bool chunked = (rq.version == "HTTP/1.1");
+    if (!chunked) keep_alive = false;
+    if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
+  }
   Finish fin;
   GenStats stats;
   GenError gen_err;
