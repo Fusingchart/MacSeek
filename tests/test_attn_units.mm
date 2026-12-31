@@ -208,11 +208,139 @@ static void test_index_decode() {
   check(ok, "pos=100: all 101 visible rows selected, rest -1");
 }
 
+// Verify path must reproduce token 0 of a batched sparse-attention verification exactly like n=1 decode.
+static void test_sparse_verify_vs_decode() {
+  auto& d = Device::get();
+  Rng r(29);
+  for (int L : {0, 3, 20, 24}) {
+    A::Options o; o.max_pos = 8192; o.max_chunk = 64;
+    A::State st; A::init(st, o);
+    uint16_t* ring = (uint16_t*)st.win[L].cpu();
+    for (int i = 0; i < 128 * 512; i++) ring[i] = R::f32_to_f16(r.normal(1));
+    const int rk = (A::ratio_of(L) > 0) ? A::src_slot(A::kv_source_of(L)) : 0;
+    uint16_t* ckv = (uint16_t*)st.ckv[rk].cpu();
+    const int crow = 3000;
+    for (int i = 0; i < crow * 512; i++) ckv[i] = R::f32_to_f16(r.normal(1));
+    const int nver = 4, start = 1000;
+    Buffer q = d.alloc((size_t)nver * 64 * 512 * 4), sinks = d.alloc(64 * 4);
+    Buffer out_dec = d.alloc(64 * 512 * 4), out_ver = d.alloc((size_t)nver * 64 * 512 * 4);
+    for (int i = 0; i < nver * 64 * 512; i++) ((float*)q.cpu())[i] = r.normal(0.1f);
+    for (int i = 0; i < 64; i++) ((float*)sinks.cpu())[i] = r.normal(1);
+    int* tk = (int*)st.topk.cpu();
+    for (int t = 0; t < nver; t++) for (int i = 0; i < 512; i++) tk[t * 512 + i] = (int)r.uni(0, crow - 1);
+    Buffer ck = d.alloc((size_t)nver * 512 * 2);
+    uint16_t* ckp = (uint16_t*)ck.cpu();
+    for (int i = 0; i < nver * 512; i++) ckp[i] = R::f32_to_f16(r.normal(1));
+    // Decode path writes the current token's KV into the ring before attention.
+    memcpy(ring + (size_t)(start % 128) * 512, ckp, 512 * 2);
+    { Enc e; A::encode_sparse(e, st, L, q, sinks, out_dec, start, 1, false); e.wait(); }
+    { Enc e; A::encode_sparse_verify(e, st, L, q, ck, sinks, out_ver, start, nver, false); e.wait(); }
+    const bool ok = memcmp(out_dec.cpu(), out_ver.cpu(), 64 * 512 * 4) == 0;
+    printf("verify sparse L=%d n=%d token0 vs decode n=1 bit-identical: %s\n", L, nver, ok ? "ok" : "FAIL");
+    check(ok, "verify sparse token0 vs decode");
+    // Default model path: split-K with the fused combine (batch 3D dispatch when n >= 2).
+    { Enc e; A::encode_sparse(e, st, L, q, sinks, out_dec, start, 1, true); e.wait(); }
+    { Enc e; A::encode_sparse_verify(e, st, L, q, ck, sinks, out_ver, start, nver, true); e.wait(); }
+    const bool okf = memcmp(out_dec.cpu(), out_ver.cpu(), 64 * 512 * 4) == 0;
+    printf("verify sparse L=%d n=%d fused-combine token0 vs decode n=1 bit-identical: %s\n", L, nver,
+           okf ? "ok" : "FAIL");
+    check(okf, "verify sparse token0 vs decode (fused combine)");
+    for (Buffer* b : {&q, &sinks, &out_dec, &out_ver, &ck}) d.release(*b);
+  }
+}
+
+static void test_index_verify_vs_decode() {
+  A::Options o; o.max_pos = 65536; o.max_chunk = 16;
+  A::State st; A::init(st, o);
+  auto& d = Device::get();
+  Rng r(31);
+  const int pos = 40000, len = pos + 1, nver = 4, start = pos - (nver - 1);
+  uint16_t* ik = (uint16_t*)st.ikey[3].cpu();
+  for (int t = 0; t < len; t++) {
+    float k[128];
+    for (int i = 0; i < 128; i++) k[i] = r.normal(1);
+    R::fp4_sim_e8m0(k, 128);
+    for (int i = 0; i < 128; i++) ik[(size_t)t * 128 + i] = R::f32_to_f16(k[i]);
+  }
+  Buffer iq = d.alloc((size_t)nver * 32 * 128 * 4), iw = d.alloc((size_t)nver * 32 * 4);
+  for (int i = 0; i < nver * 32 * 128; i++) ((float*)iq.cpu())[i] = r.normal(1);
+  for (int i = 0; i < nver * 32; i++) ((float*)iw.cpu())[i] = r.normal(1);
+  { Enc e; A::encode_index_verify(e, st, 20, iq, iw, start, nver); e.wait(); }
+  std::vector<int> vtop((int*)st.topk.cpu(), (int*)st.topk.cpu() + 512);
+  { Enc e; A::encode_index_decode(e, st, 20, iq, iw, start); e.wait(); }
+  std::vector<int> dtop((int*)st.topk.cpu(), (int*)st.topk.cpu() + 512);
+  const bool ok = vtop == dtop;
+  printf("verify index n=%d token0 vs decode n=1 topk bit-identical: %s\n", nver, ok ? "ok" : "FAIL");
+  check(ok, "verify index token0 vs decode");
+  // Candidate-list layer 24 uses the candidate list produced by source layer 20.
+  { Enc e; A::encode_index_verify(e, st, 20, iq, iw, start, nver); e.wait(); }
+  { Enc e; A::encode_index_verify(e, st, 24, iq, iw, start, nver); e.wait(); }
+  std::vector<int> v24((int*)st.topk.cpu(), (int*)st.topk.cpu() + 512);
+  { Enc e; A::encode_index_decode(e, st, 20, iq, iw, start); e.wait(); }
+  { Enc e; A::encode_index_decode(e, st, 24, iq, iw, start); e.wait(); }
+  std::vector<int> d24((int*)st.topk.cpu(), (int*)st.topk.cpu() + 512);
+  const bool ok24 = v24 == d24;
+  printf("verify index layer24 candidate-list n=%d token0 vs decode topk bit-identical: %s\n", nver,
+         ok24 ? "ok" : "FAIL");
+  check(ok24, "verify index layer24 token0 vs decode");
+}
+
+static void test_compress_verify_vs_decode() {
+  auto& d = Device::get();
+  Rng r(37);
+  for (int L : {2, 20}) {
+    for (int start : {1000, 1001}) {
+      A::Options o; o.max_pos = 8192; o.max_chunk = 64;
+      A::State sa, sb; A::init(sa, o); A::init(sb, o);
+      const int n = 4, sl = A::src_slot(A::kv_source_of(L));
+      Buffer ck = d.alloc((size_t)n * 512 * 4), cg = d.alloc((size_t)n * 512 * 4);
+      Buffer cn = d.alloc(512 * 4), iw = d.alloc(128 * 512 * 2), ik = d.alloc(128 * 4);
+      for (int i = 0; i < n * 512; i++) ((float*)ck.cpu())[i] = r.normal(0.5f);
+      for (int i = 0; i < n * 512; i++) ((float*)cg.cpu())[i] = r.normal(0.5f);
+      for (int i = 0; i < 512; i++) ((float*)cn.cpu())[i] = 1.0f + 0.2f * r.normal(1);
+      memset(iw.cpu(), 0, 128 * 512 * 2);
+      for (int i = 0; i < 128; i++) ((float*)ik.cpu())[i] = 1.0f + 0.2f * r.normal(1);
+      A::LayerIO io; io.layer = L; io.c_kv = ck; io.c_gate = cg; io.c_norm = cn; io.idx_wk = iw; io.idx_knorm = ik;
+      { Enc e; A::encode_compress(e, sa, L, io, start, n, false); e.wait(); }
+      for (int t = 0; t < n; t++) {
+        A::LayerIO iot = io;
+        iot.c_kv = ck.sub((size_t)t * 512 * 4, 512 * 4);
+        iot.c_gate = cg.sub((size_t)t * 512 * 4, 512 * 4);
+        Enc e; A::encode_compress(e, sb, L, iot, start + t, 1, false); e.wait();
+      }
+      const bool okc = memcmp(sa.ckv[sl].cpu(), sb.ckv[sl].cpu(), sa.ckv[sl].size) == 0;
+      const bool oki = memcmp(sa.ikey[sl].cpu(), sb.ikey[sl].cpu(), sa.ikey[sl].size) == 0;
+      // cst holds only the trailing partial group. When the batch ends exactly at a group boundary there is no live
+      // partial state; the group kernel leaves stale bytes in the unused slots, which the next pending token
+      // overwrites before any full group can read them. Only compare cst when a partial group is live.
+      const int ratio = A::ratio_of(L);
+      const bool live_cst = ratio > 1 && (start + n) % ratio != 0;
+      const bool oks = !live_cst || memcmp(sa.cst[sl].cpu(), sb.cst[sl].cpu(), sa.cst[sl].size) == 0;
+      const bool ok = okc && oki && oks;
+      auto first_diff = [](const Buffer& a, const Buffer& b) -> long {
+        const uint8_t* pa = (const uint8_t*)a.cpu(), *pb = (const uint8_t*)b.cpu();
+        for (size_t i = 0; i < a.size; i++) if (pa[i] != pb[i]) return (long)i;
+        return -1;
+      };
+      if (!ok)
+        printf("    ckv=%s (first byte %ld) ikey=%s (first byte %ld) cst=%s (first byte %ld)\n",
+               okc ? "ok" : "DIFF", first_diff(sa.ckv[sl], sb.ckv[sl]), oki ? "ok" : "DIFF",
+               first_diff(sa.ikey[sl], sb.ikey[sl]), oks ? "ok" : "DIFF", first_diff(sa.cst[sl], sb.cst[sl]));
+      printf("verify compress L=%d start=%d n=%d vs sequential bit-identical: %s\n", L, start, n, ok ? "ok" : "FAIL");
+      check(ok, "verify compress batch vs sequential");
+      for (Buffer* b : {&ck, &cg, &cn, &iw, &ik}) d.release(*b);
+    }
+  }
+}
+
 int main() {
   test_quant();
   test_topk();
   test_index_decode();
   test_sparse();
+  test_sparse_verify_vs_decode();
+  test_index_verify_vs_decode();
+  test_compress_verify_vs_decode();
   printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

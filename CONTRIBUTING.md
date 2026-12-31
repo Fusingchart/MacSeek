@@ -9,7 +9,14 @@ Build and test on Apple Silicon (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcod
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
-(cd build && ctest)          # kernel and module tests (most need no model files)
+(cd build && ctest)          # kernel, module, and Node web UI tests (when `node` is installed)
+```
+
+To run the web UI test suites directly (no build or GPU required):
+
+```sh
+node tests/test_web_markdown.mjs
+node --test tests/test_web_ui.mjs
 ```
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
