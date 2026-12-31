@@ -4,6 +4,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(MACSEEK_BUILD_METAL "Build macOS Metal kernels, engine, and GPU tests" ${APPLE})
+option(MACSEEK_REQUIRE_NODE_TESTS "Fail configure if node is unavailable for web UI tests" OFF)
 
 find_program(CCACHE ccache)
 if(CCACHE)
@@ -76,6 +77,7 @@ endif()
 file(GLOB_RECURSE CORE_SRCS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/core/*.cpp
   ${CMAKE_SOURCE_DIR}/src/gguf/*.cpp
+  ${CMAKE_SOURCE_DIR}/src/kernels/*.cpp
   ${CMAKE_SOURCE_DIR}/src/model/*.cpp
   ${CMAKE_SOURCE_DIR}/src/sample/*.cpp
   ${CMAKE_SOURCE_DIR}/src/tok/*.cpp
@@ -124,7 +126,6 @@ if(REF_SRCS)
 endif()
 
 file(GLOB CPU_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
-list(REMOVE_ITEM CPU_TEST_SRCS ${CMAKE_SOURCE_DIR}/tests/test_model_types.cpp)
 foreach(t ${CPU_TEST_SRCS})
   get_filename_component(n ${t} NAME_WE)
   add_executable(${n} ${t})
@@ -136,11 +137,22 @@ foreach(t ${CPU_TEST_SRCS})
   set_tests_properties(${n} PROPERTIES LABELS "cpu")
 endforeach()
 
+find_program(NODE_EXECUTABLE node)
+if(NODE_EXECUTABLE)
+  add_test(NAME test_web_markdown
+           COMMAND ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_web_markdown.mjs)
+  set_tests_properties(test_web_markdown PROPERTIES LABELS "cpu")
+  add_test(NAME test_web_ui
+           COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/test_web_ui.mjs)
+  set_tests_properties(test_web_ui PROPERTIES LABELS "cpu")
+elseif(MACSEEK_REQUIRE_NODE_TESTS)
+  message(FATAL_ERROR "MACSEEK_REQUIRE_NODE_TESTS=ON but `node` was not found in PATH")
+else()
+  message(STATUS "MacSeek: `node` not found; skipping test_web_markdown and test_web_ui")
+endif()
+
 if(MACSEEK_BUILD_METAL)
   file(GLOB METAL_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.mm)
-  if(EXISTS ${CMAKE_SOURCE_DIR}/tests/test_model_types.cpp)
-    list(APPEND METAL_TEST_SRCS ${CMAKE_SOURCE_DIR}/tests/test_model_types.cpp)
-  endif()
   foreach(t ${METAL_TEST_SRCS})
     get_filename_component(n ${t} NAME_WE)
     add_executable(${n} ${t})

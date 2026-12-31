@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -191,11 +192,8 @@ void bf16_to_f32_layer(const uint16_t* src, uint32_t* dst, size_t n_el) {
 }
 
 uint16_t f32_to_f16_bits(float v) {
-#if defined(__aarch64__) && defined(__clang__)
-  __fp16 h = (__fp16)v;
-  uint16_t bits = 0;
-  std::memcpy(&bits, &h, 2);
-  return bits;
+#if defined(__FLT16_MANT_DIG__)
+  return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
 #else
   // IEEE-754 binary32 -> binary16 round-to-nearest-even.
   uint32_t f = 0;
