@@ -562,7 +562,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     location: { origin: "http://127.0.0.1:8080" },
     innerHeight: opts.innerHeight ?? 900,
     Blob,
-    URL: {
+    URL: opts.URL || {
       createObjectURL: (blob) => {
         const u = `blob:mock/${nextBlobId++}`;
         blobUrls.set(u, blob);
@@ -602,7 +602,8 @@ function createHarness(initialMsgs = [], opts = {}) {
     performance,
     AbortController,
     TextDecoder,
-    TextEncoder,
+    TextEncoder: "TextEncoder" in opts ? opts.TextEncoder : TextEncoder,
+    Blob: opts.Blob || Blob,
     FileReader: opts.FileReader || class MockFileReader {
       readAsDataURL(file) {
         this.result = (file && file.dataUrl) || `data:${(file && file.type) || "application/octet-stream"};base64,AA==`;
@@ -631,13 +632,14 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
     log: byId.get("log"),
     byId,
     document,
+    vmJSON: vm.runInContext("JSON", context),
     copied,
     downloads,
     setClipboard: (fn) => { clipboardImpl = fn; },
@@ -2190,6 +2192,238 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("serializeTree() byte cache stays exact across add, edit, generate, dismiss, branch switch, delete, trim, and clear", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const enc = new TextEncoder();
+  const assertExactBytes = (label) => {
+    const { data, bytes } = h.api.serializeTree();
+    const expected = enc.encode(JSON.stringify(data)).length;
+    assert.equal(bytes, expected, `serializeTree().bytes mismatch at ${label}`);
+    assert.equal(h.api.getStorageState().bytes, expected, `storageState.bytes mismatch at ${label}`);
+  };
+
+  // 1. Add user node with multi-byte UTF-8 + attachment
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Hello 世界 🚀 café",
+    attachments: [{ name: "notes.txt", size: 24, text: "line 1\n日本語テスト", tokens: 8, exact: true }],
+  });
+  await h.api.save();
+  assertExactBytes("initial user add");
+
+  // 2. Streaming generation completion mutates assistant node in place
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking… 🧠" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: αβγ" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  await h.api.getPersistQueue();
+  assertExactBytes("after generate completion");
+
+  // 3. Error dismiss mutates assistant node in place
+  const activePath = h.api.getMsgs();
+  const a1 = activePath[1];
+  a1.error = "Temporary backend timeout";
+  a1.errorOverflow = false;
+  h.api.invalidateNodeBytes(a1);
+  await h.api.save();
+  assertExactBytes("with error before dismiss");
+
+  const dismissBtn = { dataset: { act: "dismiss", id: a1.id, i: "1" }, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  await h.api.getPersistQueue();
+  assert.equal(a1.error, undefined);
+  assertExactBytes("after error dismiss");
+
+  // 4. Add sibling branch (simulating inline edit / regen) and switch branches
+  const a2 = h.api.addNode(u1.id, { role: "assistant", content: "Second branch reply 🌟" });
+  await h.api.save();
+  assertExactBytes("after sibling branch add");
+
+  const prevBtn = { dataset: { act: "prev", id: a2.id, i: "1" }, closest: () => prevBtn };
+  h.log.dispatchEvent({ type: "click", target: prevBtn });
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getTree().activeLeafId, a1.id);
+  assertExactBytes("after branch switch prev");
+
+  const nextBtn = { dataset: { act: "next", id: a1.id, i: "1" }, closest: () => nextBtn };
+  h.log.dispatchEvent({ type: "click", target: nextBtn });
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getTree().activeLeafId, a2.id);
+  assertExactBytes("after branch switch next");
+
+  // 5. Add second turn and trim oldest turn
+  const u2 = h.api.addNode(a2.id, { role: "user", content: "Follow-up" });
+  h.api.addNode(u2.id, { role: "assistant", content: "Follow-up reply" });
+  await h.api.save();
+  assertExactBytes("after second turn");
+
+  h.api.trimOldestTurn(false);
+  await h.api.save();
+  assertExactBytes("after trimOldestTurn");
+
+  // 6. Delete subtree
+  const delBtn = { dataset: { act: "del", id: h.api.getMsgs()[1].id, i: "1" }, closest: () => delBtn };
+  h.log.dispatchEvent({ type: "click", target: delBtn });
+  await h.api.getPersistQueue();
+  assertExactBytes("after deleteSubtree");
+
+  // 7. Clear chat (#newchat double-click)
+  const newchat = h.byId.get("newchat");
+  newchat.click();
+  newchat.click();
+  await h.api.getPersistQueue();
+  assertExactBytes("after clear chat");
+  assert.ok(h.byId.get("e-storage").textContent.startsWith("IDB · "));
+});
+
+test("branch switches and child additions do not re-stringify unchanged image or attachment nodes", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const imgSentinel = "data:image/png;base64," + "A".repeat(4096);
+  const attSentinel = "ATTACHMENT_PAYLOAD_" + "B".repeat(4096);
+
+  const rootUser = h.api.addNode(null, {
+    role: "user",
+    content: "Inspect these",
+    images: [{ id: "img1", name: "photo.png", type: "image/png", bytes: 4096, width: 100, height: 100, dataUrl: imgSentinel }],
+    attachments: [{ name: "huge.txt", size: 4096, text: attSentinel, tokens: 1000, exact: true }],
+  });
+  const branchA = h.api.addNode(rootUser.id, { role: "assistant", content: "Branch A" });
+  const branchB = h.api.addNode(rootUser.id, { role: "assistant", content: "Branch B" });
+  await h.api.save();
+  // Let startup async tasks (initStorage/loadProps) settle before spying on JSON.stringify.
+  await new Promise((r) => setImmediate(r));
+
+  // Spy on JSON.stringify inside the VM context.
+  const origStringify = h.vmJSON.stringify;
+  const serializedPayloads = [];
+  h.vmJSON.stringify = function (val, ...rest) {
+    const out = origStringify.call(this, val, ...rest);
+    serializedPayloads.push(out);
+    return out;
+  };
+
+  try {
+    // Switch branch B -> A -> B (mutates rootUser.lastChildId via markPathToRoot)
+    h.api.getTree().activeLeafId = branchA.id;
+    h.api.markPathToRoot(branchA.id);
+    await h.api.save();
+
+    h.api.getTree().activeLeafId = branchB.id;
+    h.api.markPathToRoot(branchB.id);
+    await h.api.save();
+
+    // Add a new sibling branch under rootUser (mutates rootUser.children & rootUser.lastChildId)
+    h.api.addNode(rootUser.id, { role: "assistant", content: "Branch C" });
+    await h.api.save();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  for (const raw of serializedPayloads) {
+    assert.ok(!raw.includes(imgSentinel), "Unchanged image node must not be re-stringified on branch switch or child add");
+    assert.ok(!raw.includes(attSentinel), "Unchanged attachment node must not be re-stringified on branch switch or child add");
+  }
+
+  const { data, bytes } = h.api.serializeTree();
+  const expected = new TextEncoder().encode(JSON.stringify(data)).length;
+  assert.equal(bytes, expected);
+});
+
+test("exportTranscript() calls JSON.stringify once and strips transient progress fields", () => {
+  const blobParts = [];
+  class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.type = opts && opts.type;
+      blobParts.push(...parts);
+    }
+  }
+  const h = createHarness([], {
+    Blob: MockBlob,
+    URL: { createObjectURL: () => "blob:test-export", revokeObjectURL: () => {} },
+  });
+  const u = h.api.addNode(null, { role: "user", content: "Export me" });
+  const a = h.api.addNode(u.id, { role: "assistant", content: "Done", progress: "10 / 20", progressPct: 50 });
+
+  const origStringify = h.vmJSON.stringify;
+  let stringifyCalls = 0;
+  h.vmJSON.stringify = function (...args) {
+    stringifyCalls++;
+    return origStringify.apply(this, args);
+  };
+  try {
+    h.api.exportTranscript();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  assert.equal(stringifyCalls, 1, "exportTranscript() must call JSON.stringify exactly once");
+  assert.equal(blobParts.length, 1);
+  const parsed = JSON.parse(blobParts[0]);
+  assert.equal(parsed.version, 2);
+  assert.equal(parsed.nodes[a.id].content, "Done");
+  assert.equal(parsed.nodes[a.id].progress, undefined);
+  assert.equal(parsed.nodes[a.id].progressPct, undefined);
+});
+
+test("stripAttachmentTextFromTreeData() on quota fallback updates storageState.bytes without re-stringifying unstripped nodes", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 3000 });
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const imgSentinel = "data:image/png;base64," + "Z".repeat(512);
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Keep image",
+    images: [{ id: "img1", name: "a.png", type: "image/png", bytes: 512, width: 10, height: 10, dataUrl: imgSentinel }],
+  });
+  h.api.addNode(u1.id, {
+    role: "user",
+    content: "Large attachment",
+    attachments: [{ name: "big.txt", size: 5000, text: "x".repeat(5000), tokens: 1250, exact: true }],
+  });
+
+  // Prime cache for both nodes and let startup async tasks settle.
+  h.api.serializeTree();
+  await new Promise((r) => setImmediate(r));
+
+  const origStringify = h.vmJSON.stringify;
+  const serializedPayloads = [];
+  h.vmJSON.stringify = function (val, ...rest) {
+    const out = origStringify.call(this, val, ...rest);
+    serializedPayloads.push(out);
+    return out;
+  };
+  try {
+    await h.api.save();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const expectedCompactBytes = new TextEncoder().encode(JSON.stringify(storedTree)).length;
+  assert.equal(h.api.getStorageState().bytes, expectedCompactBytes, "storageState.bytes must match compacted payload");
+  for (const raw of serializedPayloads) {
+    assert.ok(!raw.includes(imgSentinel), "Unstripped image node must not be re-stringified during quota compaction");
+  }
+});
+
+test("serializeTree() falls back to string .length when TextEncoder is unavailable", () => {
+  const h = createHarness([], { TextEncoder: undefined });
+  h.api.addNode(null, { role: "user", content: "こんにちは 🚀" });
+  const { data, bytes } = h.api.serializeTree();
+  assert.equal(bytes, JSON.stringify(data).length);
 });
 
 test("inline edit preserves and deep-clones assistant tool_calls including tool-only turns with empty content", async () => {
