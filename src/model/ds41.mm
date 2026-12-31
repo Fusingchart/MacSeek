@@ -4,14 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <thread>
 #include <type_traits>
-#include <unistd.h>
 
 #include "core/env.hpp"
 #include "core/model_path.hpp"
@@ -64,14 +65,12 @@ struct Model::Impl {
   Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
-  Buffer pids, pw;                   // (unused)
   Buffer plog;                       // decode: router logits of layers l+1..l+D applied to layer l's FFN input
   Buffer plog_n;
   Buffer dbg, dbg2;                        // MACSEEK_DBG_DUMP: per-layer FFN input x (after attention) / layer output x
   Buffer erow_b[2]; int erow_cur = 0;   // engram row buffers: current chunk / next chunk prefetch
   struct EPend { bool active = false; const int32_t* toks = nullptr; int n = 0, pos = 0, b = 0; EngramHasher::State next_state; EngramFetcher::Ticket t0, t1; } epend;
   Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts
-  arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)
   bool weights_resident = false;
   bool cache_flushed = false;
   MemStatus mem_base;
@@ -191,7 +190,13 @@ static W wt(const Weights& w, const std::string& name) {
   const WTensor* t = w.find(name);
   if (!t) return W{};
   W r; r.b = t->buf; r.t = (QType)(int)t->type;
-  r.cols = (int)t->ne[0]; r.rows = t->n_dims > 1 ? (int)t->ne[1] : 1;
+  r.cols = (int)t->ne[0];
+  // GGUF stores tensors contiguously with ne[0] fastest. Block-diagonal weights (attn_output_a) are 3D
+  // [cols][rows_per_group][groups] and are consumed as one flat [groups*rows_per_group][cols] matrix with the
+  // group count passed by the caller; the logical row count is therefore the product of the outer dimensions.
+  int64_t rows = 1;
+  for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
+  r.rows = (int)rows;
   return r;
 }
 static std::string ln(int l, const char* s) { char b[128]; snprintf(b, sizeof b, "blk.%d.%s", l, s); return b; }
@@ -216,7 +221,7 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     for (int r = 0; r < 128; r++) {
       for (int b = 0; b < 512 / 32; b++) {
         const uint8_t* blk = src + ((size_t)r * (512 / 32) + (size_t)b) * 34;
-        __fp16 dh; memcpy(&dh, blk, 2);
+        _Float16 dh; memcpy(&dh, blk, 2);
         const float sc = (float)dh;
         const int8_t* qs = (const int8_t*)(blk + 2);
         for (int i = 0; i < 32; i++) dst[(size_t)r * 512 + (size_t)b * 32 + (size_t)i] = f32_to_bf16(sc * (float)qs[i]);
@@ -226,7 +231,7 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     const float* fs = (const float*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16(fs[i]);
   } else if (src_type == QType::F16) {
-    const __fp16* hs = (const __fp16*)src;
+    const _Float16* hs = (const _Float16*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16((float)hs[i]);
   } else {
     fprintf(stderr, "macseek: unsupported indexer.attn_k type %s (%d)\n", q::type_name(src_type), (int)src_type);
@@ -251,7 +256,7 @@ const MemStatus& Model::mem_base() const { return p_->mem_base; }
 
 bool Model::mem_pressure() const { return p_->mem_pressure.load(std::memory_order_relaxed); }
 
-Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
+Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   Timer t;
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
   std::string ext_engram_path;
@@ -468,8 +473,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.logits = A((size_t)cfg_.vocab * 4, "logits");
   P.amax_i = A(64, "amax_i"); P.amax_v = A(64, "amax_v");
   P.topk_v = A(64 * 4, "topk_v"); P.topk_i = A(64 * 4, "topk_i"); P.topk_lse = A(64, "topk_lse");
-  P.pids = A(64, "pids"); P.pw = A(64, "pw"); P.plog = A(4 * 384 * 4, "plog"); P.plog_n = AS(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
-  P.asc2 = arch::Scratch::create(64, 1);
+  P.plog = A(4 * 384 * 4, "plog"); P.plog_n = AS(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
   P.moe_dec_scratch = A(q::moe_decode_scratch_bytes(), "moe_dec");
   const int total = (int)n * 6;
   for (int i = 0; i < 2; i++) {
@@ -542,7 +546,8 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     sc.cap = settle_cap;
     sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
     sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
-    ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
+    ms0 = settle_memory(ms0, sc, [] { return mem_status(); },
+                        [](int us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); });
     breq.mem = ms0;
     budget = compute_arena_budget(breq);
   }
@@ -611,10 +616,6 @@ bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset,
   return true;
 }
 
-bool Model::attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err) {
-  return attach_vision_projector(vision_, std::move(ve), cfg_.dim, err);
-}
-
 void Model::reset() {
   p_->pre.clear();
   p_->pred_adapt.reset();
@@ -624,9 +625,9 @@ void Model::reset() {
   kv_epoch_++;
 }
 
-int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
-                       const VlSpan* vl_spans, int n_vl_spans,
-                       float temperature, uint64_t seed) {
+int32_t Model::prefill_chunks(const int32_t* toks, int n, float* logits_all, float* logits_last,
+                              float temperature, uint64_t seed, TopKOut* topk_out, int topk_k,
+                              const VlSpan* vl_spans, int n_vl_spans) {
   if (n_vl_spans != 0) {
     std::string vl_err;
     if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
@@ -640,8 +641,14 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     bool last = i + m == n;
     next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
     next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
-    next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
-                   last ? temperature : 0.f, last ? seed : 0, nullptr, 0, vl_spans, n_vl_spans, i);
+    next = forward(toks + i, m,
+                   logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr,
+                   last ? logits_last : nullptr,
+                   (last || topk_out) ? temperature : 0.f,
+                   last ? seed : 0,
+                   last ? topk_out : nullptr,
+                   last ? topk_k : 0,
+                   vl_spans, n_vl_spans, i);
     if (next < 0) {
       next_toks_ = nullptr; next_n_ = 0;
       return -1;
@@ -663,40 +670,15 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
   return next;
 }
 
+int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
+                       const VlSpan* vl_spans, int n_vl_spans,
+                       float temperature, uint64_t seed) {
+  return prefill_chunks(toks, n, logits_all, logits_last, temperature, seed, nullptr, 0, vl_spans, n_vl_spans);
+}
+
 int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
                             const VlSpan* vl_spans, int n_vl_spans) {
-  if (n_vl_spans != 0) {
-    std::string vl_err;
-    if (!validate_vl_spans(vl_spans, n_vl_spans, 0, n, cfg_.dim, &vl_err)) {
-      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
-      return -1;
-    }
-  }
-  int32_t next = -1;
-  for (int i = 0; i < n; i += o_.max_chunk) {
-    int m = std::min(o_.max_chunk, n - i);
-    bool last = i + m == n;
-    next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
-    next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
-    next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0,
-                   vl_spans, n_vl_spans, i);
-    if (next < 0) {
-      next_toks_ = nullptr; next_n_ = 0;
-      return -1;
-    }
-    static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
-    static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
-    static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
-    static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
-    static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
-    static const int pf_pin_min = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
-    if (pf_pin && !pf_pin_bal && m >= 1024) {
-      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, pf_pin_min);
-    }
-    if (progress_) progress_(i + m, n);
-  }
-  next_toks_ = nullptr; next_n_ = 0;
-  return next;
+  return prefill_chunks(toks, n, nullptr, nullptr, temperature, 0, &out, k, vl_spans, n_vl_spans);
 }
 
 int32_t Model::decode(int32_t tok, float* logits, float temperature, uint64_t seed) {
@@ -796,7 +778,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     std::vector<uint32_t> hs((size_t)m * 48);
     std::unique_ptr<bool[]> bmask;
     if (mask_u8) {
-      bmask.reset(new bool[(size_t)m]);
+      bmask = std::make_unique<bool[]>((size_t)m);
       for (int t = 0; t < m; t++) bmask[t] = mask_u8[t] != 0;
     }
     EngramHasher::State next_st;
@@ -939,7 +921,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool dec_cpu_wait = env_int("MACSEEK_CPU_WAIT_IO", 0) != 0;
   // prefill: prefetch only the union of each token's predicted top-k (layer l+1's router on layer l's FFN input)
   // instead of all 384 experts of layer l+1. MACSEEK_PF_PRED=0: prefetch everything (previous behaviour).
-  static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
+  static const bool pf_pred_env = env_int("MACSEEK_PF_PRED", 0) != 0;
+  static const int pf_pred_max_n = (int)env_int("MACSEEK_PF_PRED_MAX_N", 0);
+  // Predicted prefill prefetch can be limited to short chunks; larger chunks keep the full-expert path.
+  const bool pf_pred = pf_pred_env && (pf_pred_max_n <= 0 || n <= pf_pred_max_n);
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
   static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
@@ -1167,6 +1152,16 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         arch::encode_argmax(E, P.logits, 1, V, P.amax_i, P.amax_v, P.asc, temperature, seed);
       }
     }
+  };
+  auto encode_moe_decode_layer = [&](Enc& E, const LayerW& L, const ExpertLease& lease) {
+    q::MoeDecodeArgs m;
+    m.t_gate_up = (QType)(int)lease.views[0].type[0]; m.t_down = (QType)(int)lease.views[0].type[2];
+    m.n_routed = 6;
+    for (int k = 0; k < 6; k++) m.slot[k] = q::ExpertSlot{lease.views[k].mat[0], lease.views[k].mat[1], lease.views[k].mat[2]};
+    m.weights = P.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
+    m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
+    m.x = P.x; m.y = P.sub; m.scratch = P.moe_dec_scratch;
+    q::encode_moe_decode(E, m);
   };
   bool head_done = false;
   std::unique_ptr<Enc> e_cb1;
@@ -1537,14 +1532,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:chain value:wv];
         lease.encode_wait(cb);
       });
-      q::MoeDecodeArgs m;
-      m.t_gate_up = (QType)(int)lease.views[0].type[0]; m.t_down = (QType)(int)lease.views[0].type[2];
-      m.n_routed = 6;
-      for (int k = 0; k < 6; k++) m.slot[k] = q::ExpertSlot{lease.views[k].mat[0], lease.views[k].mat[1], lease.views[k].mat[2]};
-      m.weights = P.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
-      m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
-      m.x = P.x; m.y = P.sub; m.scratch = P.moe_dec_scratch;
-      q::encode_moe_decode(*moe, m);
+      encode_moe_decode_layer(*moe, L, lease);
       moe->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:chain value:sv]; });
       lease.release_after(moe->cmdbuf());
       moe->commit();
@@ -1586,14 +1574,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       static const int forced[6] = {0, 1, 2, 3, 4, 5};
       ExpertLease lease = cache_->ensure(l, forced, 6);
       lease.wait();
-      q::MoeDecodeArgs m;
-      m.t_gate_up = (QType)(int)lease.views[0].type[0]; m.t_down = (QType)(int)lease.views[0].type[2];
-      m.n_routed = 6;
-      for (int k = 0; k < 6; k++) m.slot[k] = q::ExpertSlot{lease.views[k].mat[0], lease.views[k].mat[1], lease.views[k].mat[2]};
-      m.weights = P.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
-      m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
-      m.x = P.x; m.y = P.sub; m.scratch = P.moe_dec_scratch;
-      q::encode_moe_decode(*e, m);
+      encode_moe_decode_layer(*e, L, lease);
       e->barrier();
       lease.release_after(e->cmdbuf());
       continue;
@@ -1615,14 +1596,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       e = std::make_unique<Enc>();
       if (dec_cpu_wait) lease.wait();
       else e->between([&](void* cb) { lease.encode_wait(cb); });
-      q::MoeDecodeArgs m;
-      m.t_gate_up = (QType)(int)lease.views[0].type[0]; m.t_down = (QType)(int)lease.views[0].type[2];
-      m.n_routed = 6;
-      for (int k = 0; k < 6; k++) m.slot[k] = q::ExpertSlot{lease.views[k].mat[0], lease.views[k].mat[1], lease.views[k].mat[2]};
-      m.weights = P.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
-      m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
-      m.x = P.x; m.y = P.sub; m.scratch = P.moe_dec_scratch;
-      q::encode_moe_decode(*e, m);
+      encode_moe_decode_layer(*e, L, lease);
       e->barrier();
       lease.release_after(e->cmdbuf());
     } else {
@@ -1671,7 +1645,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // accumulate into Y depends on cache timing, so outputs are not bit-reproducible. Default: fixed id order.
       static const bool cached_first = env_int("MACSEEK_PF_CACHED_FIRST", 0) != 0;
       if (cached_first) std::stable_partition(used.begin(), used.end(), [&](int x) { return cache_->contains(l, x); });
-      const int G = std::max(1, o_.moe_group);
+      static const int moe_group_small = (int)env_int("MACSEEK_MOE_GROUP_SMALL", 0);
+      static const int moe_group_small_max = (int)env_int("MACSEEK_MOE_GROUP_SMALL_MAX", 0);
+      const int G = std::max(1, (moe_group_small > 0 && n <= moe_group_small_max) ? moe_group_small : o_.moe_group);
       const int ngroups = ((int)used.size() + G - 1) / G;
       route_ms += troute.ms();
       experts_used += (long)used.size(); groups_run += ngroups;
@@ -1935,6 +1911,40 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   static const bool two_phase = env_int("MACSEEK_VERIFY_TWOPHASE", 1) != 0;
   static const bool vprof = env_int("MACSEEK_VERIFY_PROF", 0) != 0;
 
+  auto commit_verify_state = [&](int keep) {
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;
+      char* dst = (char*)P.ast.win[l].cpu();
+      for (int t = 0; t < keep; t++) {
+        const size_t slot = (size_t)((start + t) % attn::kWin);
+        memcpy(dst + slot * 512 * 2, src + (size_t)t * 512 * 2, 512 * 2);
+      }
+    }
+    if (keep < n) {
+      static const int kv_srcs[4] = {2, 8, 14, 20};
+      for (int sl = 0; sl < 4; sl++) {
+        const int r = attn::ratio_of(kv_srcs[sl]);
+        if (r <= 1) continue;
+        float* cst = (float*)P.ast.cst[sl].cpu();
+        memcpy(cst, V.cst_bak[sl].data(), V.cst_bak[sl].size());
+        const int end_p = start + keep;
+        const int first = std::max(start, (end_p / r) * r);
+        const float* ck = (const float*)V.ckv[sl].cpu();
+        const float* cg = (const float*)V.cgate[sl].cpu();
+        for (int p = first; p < end_p; p++) {
+          const int off = p - start;
+          const int slot = p % r;
+          memcpy(cst + (size_t)slot * 512, ck + (size_t)off * 512, 512 * sizeof(float));
+          memcpy(cst + (size_t)(r + slot) * 512, cg + (size_t)off * 512, 512 * sizeof(float));
+        }
+      }
+    }
+    hasher_->set_state(hs_bak);
+    std::vector<uint32_t> tmp((size_t)keep * 48);
+    hasher_->hash(toks, keep, tmp.data());
+    pos_ = start + keep;
+  };
+
   if (vprof) {
     // Hardware GPU stage profiler (exact per-stage MTLCommandBuffer gpu_ms, only active when MACSEEK_VERIFY_PROF=1).
     tk0.wait(); tk1.wait();
@@ -2090,32 +2100,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     for (int t = 0; t < n; t++) out_toks[t] = (int32_t)argp[t];
     int keep = 1;
     while (keep < n && out_toks[keep - 1] == toks[keep]) keep++;
-    for (int l = 0; l < cfg_.n_layers; l++) {
-      const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;
-      char* dst = (char*)P.ast.win[l].cpu();
-      for (int t = 0; t < keep; t++) memcpy(dst + (size_t)((start + t) % attn::kWin) * 512 * 2, src + (size_t)t * 512 * 2, 512 * 2);
-    }
-    if (keep < n) {
-      static const int kv_srcs[4] = {2, 8, 14, 20};
-      for (int sl = 0; sl < 4; sl++) {
-        const int r = attn::ratio_of(kv_srcs[sl]);
-        if (r <= 1) continue;
-        float* cst = (float*)P.ast.cst[sl].cpu();
-        memcpy(cst, V.cst_bak[sl].data(), V.cst_bak[sl].size());
-        const int end_p = start + keep, first = std::max(start, (end_p / r) * r);
-        const float* ck = (const float*)V.ckv[sl].cpu(), *cg = (const float*)V.cgate[sl].cpu();
-        for (int p = first; p < end_p; p++) {
-          int off = p - start, slot = p % r;
-          memcpy(cst + (size_t)slot * 512, ck + (size_t)off * 512, 512 * sizeof(float));
-          memcpy(cst + (size_t)(r + slot) * 512, cg + (size_t)off * 512, 512 * sizeof(float));
-        }
-      }
-    }
-    hasher_->set_state(hs_bak);
-    std::vector<uint32_t> tmp((size_t)keep * 48);
-    hasher_->hash(toks, keep, tmp.data());
-    pos_ = start + keep;
-    P.pre.pos = -1;
+    commit_verify_state(keep);
     return keep;
   }
 
@@ -2603,40 +2588,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
   }
 
-  for (int l = 0; l < cfg_.n_layers; l++) {
-    const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;
-    char* dst = (char*)P.ast.win[l].cpu();
-    for (int t = 0; t < keep; t++) {
-      const size_t slot = (size_t)((start + t) % attn::kWin);
-      memcpy(dst + slot * 512 * 2, src + (size_t)t * 512 * 2, 512 * 2);
-    }
-  }
-  if (keep < n) {
-    static const int kv_srcs[4] = {2, 8, 14, 20};
-    for (int sl = 0; sl < 4; sl++) {
-      const int r = attn::ratio_of(kv_srcs[sl]);
-      if (r <= 1) continue;
-      float* cst = (float*)P.ast.cst[sl].cpu();
-      memcpy(cst, V.cst_bak[sl].data(), V.cst_bak[sl].size());
-      const int end_p = start + keep;
-      const int first = std::max(start, (end_p / r) * r);
-      const float* ck = (const float*)V.ckv[sl].cpu();
-      const float* cg = (const float*)V.cgate[sl].cpu();
-      for (int p = first; p < end_p; p++) {
-        const int off = p - start;
-        const int slot = p % r;
-        memcpy(cst + (size_t)slot * 512, ck + (size_t)off * 512, 512 * sizeof(float));
-        memcpy(cst + (size_t)(r + slot) * 512, cg + (size_t)off * 512, 512 * sizeof(float));
-      }
-    }
-  }
-  {
-    std::vector<uint32_t> dummy((size_t)keep * 48);
-    hasher_->set_state(hs_bak);
-    hasher_->hash(toks, keep, dummy.data());
-  }
-
-  pos_ = start + keep;
+  commit_verify_state(keep);
   const LayerStats st1 = cache_->total_stats();
   prof_.tokens += keep;
   prof_.total_ms += tt.ms();

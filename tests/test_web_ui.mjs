@@ -1790,3 +1790,112 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
+
+test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Old 420px breakpoint that hid #model and truncated span:first-child must be removed.
+  assert.ok(!/@media\s*\(max-width:\s*420px\)/.test(css), "Legacy @media (max-width: 420px) breakpoint should be replaced by 560px");
+
+  // Extract @media (max-width: 560px) block.
+  const m560 = css.match(/@media\s*\(max-width:\s*560px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(m560, "Expected @media (max-width: 560px) media query");
+  const block = m560[1];
+
+  assert.match(block, /header\s+\.brand\s*\{[^}]*order:\s*1\b/, "header .brand should have order: 1");
+  assert.match(block, /header\s+\.acts\s*\{[^}]*order:\s*2\b/, "header .acts should have order: 2");
+  assert.match(
+    block,
+    /header\s+\.status\s*\{[^}]*order:\s*3\b[^}]*flex:\s*1\s+0\s+100%[^}]*flex-wrap:\s*wrap[^}]*border-top:\s*var\(--hair\)/,
+    "header .status should span row two with order: 3, flex: 1 0 100%, flex-wrap: wrap, and border-top: var(--hair)"
+  );
+  assert.match(block, /header\s+\.status\s*>\s*span:first-child\s*\{[^}]*flex:\s*0\s+0\s+auto\b/, "header .status > span:first-child should keep flex: 0 0 auto");
+  assert.match(
+    block,
+    /header\s+\.status\s*>\s*#model\s*\{[^}]*flex:\s*1\s+1\s+120px[^}]*min-width:\s*0[^}]*border-right:\s*none\b/,
+    "header .status > #model should have flex: 1 1 120px, min-width: 0, and border-right: none"
+  );
+  assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
+
+  // Preserve 860px single-row tablet rules and 44px touch targets.
+  assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+});
+
+test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+
+  // Overflow budget bar and nested track/fill must match specificity (1,1,1) and contrast with Highlight/HighlightText.
+  assert.match(fcBlock, /#budget-bar\.overflow\s*,[\s\S]*?background:\s*Highlight;[\s\S]*?color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-track\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-fill\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*HighlightText;/,
+  );
+
+  // Invalid error banners and buttons on inverted surfaces must use Highlight/HighlightText.
+  assert.match(fcBlock, /\.tools-bar\.invalid\s*,[\s\S]*?\.schema-status\.invalid\s*\{[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+
+  // Missing focus and focus-visible selectors must be present in forced-colors mode.
+  assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
+
+test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = style.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `Expected CSS rule for ${selector}`);
+    return m[2];
+  };
+
+  // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
+  const tabsBtn = rule(".tabs button");
+  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
+  assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
+
+  // Requirement 2: .tkv and .tkv-bar .row wrap without white-space: nowrap
+  assert.match(rule(".tkv"), /flex-wrap:\s*wrap/);
+  assert.doesNotMatch(rule(".tkv .k"), /white-space:\s*nowrap/);
+  assert.doesNotMatch(rule(".tkv .v"), /white-space:\s*nowrap/);
+  assert.match(rule(".tkv-bar .row"), /flex-wrap:\s*wrap/);
+
+  // Requirement 3: .field and .toggle-row use rem-based tracks bounded by percentage cap
+  assert.match(rule(".field"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*5\.5rem\s*,\s*\d+%\s*\)/);
+  assert.match(rule(".toggle-row"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*6rem\s*,\s*\d+%\s*\)/);
+
+  // Requirement 4: .tools-bar and .schema-bar wrap and .tstatus does not ellipsis-clip
+  assert.match(rule(".tools-bar"), /flex-wrap:\s*wrap/);
+  const tstatus = rule(".tools-bar .tstatus");
+  assert.doesNotMatch(tstatus, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(tstatus, /white-space:\s*nowrap/);
+  assert.match(rule(".schema-bar"), /flex-wrap:\s*wrap/);
+
+  // Requirement 5: .kv wraps so left-column labels do not collapse
+  assert.match(rule(".kv"), /flex-wrap:\s*wrap/);
+
+  // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
+  assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+});
