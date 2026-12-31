@@ -368,11 +368,14 @@ function createHarness(initialMsgs = [], opts = {}) {
 
   const rafQueue = [];
   let nextRafId = 1;
+  let nowMs = 0;
   const timers = new Map();
   let nextTimerId = 1;
+  let intervalCalls = 0;
   const docListeners = new Map();
 
   const document = {
+    hidden: Boolean(opts.hidden),
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
     execCommand: () => false,
@@ -435,11 +438,15 @@ function createHarness(initialMsgs = [], opts = {}) {
       const entry = rafQueue.find((r) => r.id === id);
       if (entry) entry.cancelled = true;
     },
-    setInterval: () => 1,
+    setInterval: () => {
+      intervalCalls++;
+      return 1;
+    },
     clearInterval: () => {},
-    setTimeout: (fn, ms) => {
+    setTimeout: (fn, ms = 0) => {
       const id = nextTimerId++;
-      timers.set(id, { fn, ms });
+      const delay = Math.max(0, Number(ms) || 0);
+      timers.set(id, { id, fn, ms: delay, fireAt: nowMs + delay });
       return id;
     },
     clearTimeout: (id) => {
@@ -478,6 +485,29 @@ function createHarness(initialMsgs = [], opts = {}) {
       const entries = [...timers.entries()];
       timers.clear();
       for (const [, t] of entries) t.fn();
+    },
+    advanceTimersBy: async (deltaMs) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let next = null;
+        for (const t of timers.values()) {
+          if (t.fireAt <= target && (!next || t.fireAt < next.fireAt || (t.fireAt === next.fireAt && t.id < next.id))) {
+            next = t;
+          }
+        }
+        if (!next) break;
+        nowMs = next.fireAt;
+        timers.delete(next.id);
+        next.fn();
+        await new Promise((r) => setImmediate(r));
+      }
+      nowMs = target;
+    },
+    getTimers: () => [...timers.values()].map(({ id, ms, fireAt }) => ({ id, ms, fireAt })),
+    getIntervalCount: () => intervalCalls,
+    setHidden: (hidden) => {
+      document.hidden = Boolean(hidden);
+      document.dispatchEvent({ type: "visibilitychange" });
     },
     pendingTimerCount: () => timers.size,
     pendingRafCount: () => rafQueue.filter((r) => !r.cancelled).length,
@@ -1789,4 +1819,252 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("stats scheduler enforces single-flight deduplication and coalesces pending refreshes on slow responses", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.getIntervalCount(), 0, "web/index.html must not register any setInterval timers");
+
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let statsCalls = 0;
+  const resolvers = [];
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      const payload = await new Promise((resolve) => resolvers.push(resolve));
+      inFlight--;
+      return { ok: true, json: async () => payload };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Start one slow /v1/stats request, then fire multiple overlapping explicit refreshStats() calls.
+  const p1 = h.api.refreshStats();
+  const p2 = h.api.refreshStats();
+  const p3 = h.api.refreshStats();
+  assert.equal(statsCalls, 1, "Only one /v1/stats request may be in flight at a time");
+  assert.equal(h.getTimers().length, 0, "No stats timer should be scheduled while a fetch is in flight");
+
+  // Resolve first request -> coalesced statsPending triggers exactly one trailing fetch.
+  resolvers.shift()({ phase: "decode", decode_tok_s: 10.0, model: "m", context_used: 10, context_max: 4096, requests: 1, last: {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statsCalls, 2, "Multiple overlapping explicit refreshes must coalesce into one trailing fetch");
+  assert.equal(maxConcurrent, 1, "Concurrent /v1/stats fetches must never exceed 1");
+
+  // Resolve trailing request -> all awaiting callers complete with the latest DOM state and 1500 ms timer is armed.
+  resolvers.shift()({ phase: "idle", model: "m", context_used: 20, context_max: 4096, requests: 2, last: {} });
+  await Promise.all([p1, p2, p3]);
+  assert.equal(h.byId.get("phase").textContent, "IDLE");
+  assert.equal(h.byId.get("e-ctx").textContent, "20 / 4,096");
+  assert.equal(h.byId.get("e-req").textContent, "2");
+  assert.equal(h.getTimers().length, 1);
+  assert.equal(h.getTimers()[0].ms, 1500);
+});
+
+test("stats scheduler polls at 700 ms during prefill, switches immediately to 1500 ms on first token, and makes 40 calls over 60 s decode", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let statsPhase = "prefill";
+  let prefillDone = 512;
+  let statsCalls = 0;
+  let prefillStatsCalls = 0;
+  let decodeStatsCalls = 0;
+
+  const enc = new TextEncoder();
+  const sseQueue = [];
+  let releaseRead = null;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: true,
+        body: {
+          getReader() {
+            return {
+              read() {
+                if (sseQueue.length) return Promise.resolve(sseQueue.shift());
+                return new Promise((resolve) => { releaseRead = resolve; });
+              },
+            };
+          },
+        },
+      };
+    }
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      if (statsPhase === "prefill") {
+        prefillStatsCalls++;
+        return {
+          ok: true,
+          json: async () => ({
+            phase: "prefill",
+            prefill_done: prefillDone,
+            prefill_total: 2048,
+            model: "ds41",
+            context_used: 0,
+            context_max: 4096,
+            requests: 1,
+            last: {},
+          }),
+        };
+      }
+      decodeStatsCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          phase: "decode",
+          generated: decodeStatsCalls,
+          decode_tok_s: 15.0,
+          model: "ds41",
+          context_used: 500,
+          context_max: 4096,
+          requests: 1,
+          last: {},
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Start generation (stays in prefill until we release first token).
+  h.byId.get("input").value = "Long prompt";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+
+  // Scheduler must switch to 700 ms cadence while prefillTarget is active.
+  assert.ok(h.getTimers().some((t) => t.ms === 700), "Expected 700 ms timer during prefill");
+  await h.advanceTimersBy(700);
+  h.flushRaf();
+  assert.equal(prefillStatsCalls, 1);
+  const activeMsg = h.api.getMsgs()[h.api.getMsgs().length - 1];
+  assert.equal(activeMsg.progress, "512 / 2,048");
+  assert.equal(activeMsg.progressPct, 25);
+
+  prefillDone = 1536;
+  await h.advanceTimersBy(700);
+  h.flushRaf();
+  assert.equal(prefillStatsCalls, 2);
+  assert.equal(activeMsg.progress, "1,536 / 2,048");
+  assert.equal(activeMsg.progressPct, 75);
+
+  // First streamed token arrives -> immediately clears prefillTarget/progress and switches to 1500 ms cadence.
+  statsPhase = "decode";
+  const pushChunk = (chunk) => {
+    const item = chunk === null ? { value: undefined, done: true } : { value: enc.encode(chunk), done: false };
+    if (releaseRead) {
+      const fn = releaseRead;
+      releaseRead = null;
+      fn(item);
+    } else {
+      sseQueue.push(item);
+    }
+  };
+  pushChunk(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello" } }] })}\n\n`);
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+
+  assert.equal(activeMsg.progress, undefined);
+  assert.equal(activeMsg.progressPct, undefined);
+  assert.ok(!h.getTimers().some((t) => t.ms === 700), "700 ms prefill timer must stop immediately on first token");
+  assert.ok(h.getTimers().some((t) => t.ms === 1500), "1500 ms decode timer must be active after first token");
+
+  // Simulate 60 s of decode: 60000 / 1500 = 40 /v1/stats calls, zero discarded 700 ms polls.
+  const callsBeforeDecode = statsCalls;
+  await h.advanceTimersBy(60_000);
+  assert.equal(statsCalls - callsBeforeDecode, 40, "60 s decode must emit exactly 40 /v1/stats calls at 1500 ms");
+  assert.equal(decodeStatsCalls, 40);
+  assert.equal(h.byId.get("phase").textContent, "DECODE 15.0 TOK/S");
+
+  // Complete stream and confirm final refreshStats() fires.
+  pushChunk(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+  pushChunk(`data: [DONE]\n\n`);
+  pushChunk(null);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), false);
+  assert.equal(statsCalls - callsBeforeDecode, 41, "Completion should trigger one final refreshStats()");
+  assert.equal(h.getIntervalCount(), 0);
+});
+
+test("stats scheduler pauses when document.hidden is true (0 requests over 60 s) and refreshes immediately on visibilitychange", async () => {
+  // Tab opened while already hidden makes zero initial requests and schedules zero timers.
+  let hiddenStartCalls = 0;
+  const hHidden = createHarness([], { hidden: true });
+  hHidden.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) hiddenStartCalls++;
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+  await hHidden.advanceTimersBy(60_000);
+  assert.equal(hiddenStartCalls, 0);
+  assert.equal(hHidden.getTimers().length, 0);
+
+  // Visible tab pauses immediately when hidden and resumes immediately when visible again.
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+  let statsCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 123, context_max: 4096, requests: statsCalls, last: {} }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Hide tab -> pending 1500 ms timer is cleared; 60 s hidden produces 0 requests.
+  assert.equal(h.getTimers().length, 1);
+  h.setHidden(true);
+  assert.equal(h.getTimers().length, 0, "Pending stats timer must be cleared when document becomes hidden");
+  await h.advanceTimersBy(60_000);
+  assert.equal(statsCalls, 0, "Hidden tab must send 0 /v1/stats requests over 60 s");
+
+  // Explicit refreshStats() while hidden is also a no-op.
+  await h.api.refreshStats();
+  assert.equal(statsCalls, 0);
+
+  // Unhide tab -> immediate refreshStats() runs and re-arms 1500 ms timer.
+  h.setHidden(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statsCalls, 1, "Becoming visible must trigger an immediate /v1/stats refresh");
+  assert.equal(h.byId.get("e-ctx").textContent, "123 / 4,096");
+  assert.equal(h.byId.get("e-req").textContent, "1");
+  assert.equal(h.getTimers().length, 1);
+  assert.equal(h.getTimers()[0].ms, 1500);
+});
+
+test("aborting generation before first token clears prefillTarget and restores 1500 ms polling", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let abortSignal = null;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      abortSignal = opts.signal;
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Abort me";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.getTimers().some((t) => t.ms === 700), "Expected 700 ms timer during prefill before abort");
+
+  // Abort via Escape before any token arrives.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getBusy(), false);
+  assert.ok(!h.getTimers().some((t) => t.ms === 700), "700 ms timer must not persist after prefill abort");
+  assert.ok(h.getTimers().some((t) => t.ms === 1500), "Scheduler must return to 1500 ms after abort");
 });
