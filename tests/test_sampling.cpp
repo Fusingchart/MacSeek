@@ -465,6 +465,279 @@ void test_defensive_sampling_guards() {
   }
 }
 
+// Unoptimized full-vocabulary reference sampler (computes full-vocab z_full and sorts all finite logits).
+int32_t sample_logits_ref(const float* lg, int vocab, const GenParams& p, std::mt19937_64& rng) {
+  if (vocab <= 0) return 0;
+  int best = 0;
+  for (int i = 1; i < vocab; i++) {
+    if (lg[i] > lg[best]) best = i;
+  }
+  if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
+
+  const double inv_t = 1.0 / p.temperature;
+  const float mx = lg[best];
+  std::vector<std::pair<float, int32_t>> cand;
+  cand.reserve(vocab);
+  double z_full = 0.0;
+  for (int i = 0; i < vocab; i++) {
+    if (std::isfinite(lg[i])) {
+      cand.push_back({lg[i], i});
+      z_full += std::exp(((double)lg[i] - (double)mx) * inv_t);
+    }
+  }
+  const int N = (int)cand.size();
+  if (N <= 0 || !(z_full > 0.0) || !std::isfinite(z_full)) return best;
+
+  auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  };
+  std::sort(cand.begin(), cand.end(), cmp);
+
+  if (p.top_k > 0) {
+    const int K = std::min(p.top_k, N);
+    std::vector<double> pr(K);
+    double z = 0.0;
+    for (int i = 0; i < K; i++) {
+      pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t);
+      z += pr[i];
+    }
+    if (!(z > 0.0) || !std::isfinite(z)) return cand[0].second;
+    for (double& x : pr) x /= z;
+    int keep = K;
+    if (p.min_p > 0.0) {
+      const double th = p.min_p * pr[0];
+      for (int i = 1; i < keep; i++) {
+        if (pr[i] < th) { keep = i; break; }
+      }
+    }
+    if (p.top_p < 1.0) {
+      double acc = 0.0;
+      for (int i = 0; i < keep; i++) {
+        acc += pr[i];
+        if (acc >= p.top_p) { keep = i + 1; break; }
+      }
+    }
+    double tot = 0.0;
+    for (int i = 0; i < keep; i++) tot += pr[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return cand[0].second;
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), acc = 0.0;
+    for (int i = 0; i < keep; i++) {
+      acc += pr[i];
+      if (acc >= r) return cand[i].second;
+    }
+    return cand[0].second;
+  }
+
+  const double inv_z = 1.0 / z_full;
+  const double min_p_th = p.min_p * inv_z;
+  std::vector<double> pr(N);
+  int keep = 0;
+  double acc_top_p = 0.0;
+  for (int i = 0; i < N; i++) {
+    pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t) * inv_z;
+    if (p.min_p > 0.0 && i > 0 && pr[i] < min_p_th) {
+      keep = i;
+      break;
+    }
+    keep = i + 1;
+    if (p.top_p < 1.0) {
+      acc_top_p += pr[i];
+      if (acc_top_p >= p.top_p) break;
+    }
+  }
+  double tot = 0.0;
+  for (int i = 0; i < keep; i++) tot += pr[i];
+  if (!(tot > 0.0) || !std::isfinite(tot)) return cand[0].second;
+  double r = std::uniform_real_distribution<double>(0.0, tot)(rng), acc = 0.0;
+  for (int i = 0; i < keep; i++) {
+    acc += pr[i];
+    if (acc >= r) return cand[i].second;
+  }
+  return cand[keep - 1].second;
+}
+
+void test_sample_logits_cpu_parity_and_edge_cases() {
+  struct ParamCombo {
+    const char* name;
+    int top_k;
+    double top_p;
+    double min_p;
+  };
+  const ParamCombo combos[] = {
+      {"top_k=40,top_p=0.95,min_p=0.0", 40, 0.95, 0.0},
+      {"top_k=40,top_p=0.95,min_p=0.05", 40, 0.95, 0.05},
+      {"top_k=0,top_p=1.0,min_p=0.05", 0, 1.0, 0.05},
+      {"top_k=0,top_p=0.95,min_p=0.05", 0, 0.95, 0.05},
+  };
+
+  std::vector<std::pair<float, int32_t>> cand;
+  std::vector<float> probs;
+  std::vector<double> pr_scratch;
+
+  // 1. Parity across all 4 parameter combinations on realistic peaked logits (with and without pr_scratch).
+  {
+    const int V = 4096;
+    std::mt19937_64 lg_rng(0x5A17ull);
+    std::normal_distribution<float> bg(-3.0f, 2.5f);
+    std::vector<float> lg(V);
+    for (int i = 0; i < V; i++) lg[i] = bg(lg_rng);
+    for (int k = 0; k < 32; k++) lg[(k * 113) % V] = 8.0f + 0.3f * (float)(32 - k);
+
+    for (const auto& c : combos) {
+      GenParams p;
+      p.temperature = 0.8;
+      p.top_k = c.top_k;
+      p.top_p = c.top_p;
+      p.min_p = c.min_p;
+
+      bool all_match = true;
+      for (uint64_t s = 0; s < 64; s++) {
+        std::mt19937_64 r_ref(1000 + s), r_no_scratch(1000 + s), r_scratch(1000 + s);
+        const int32_t t_ref = sample_logits_ref(lg.data(), V, p, r_ref);
+        const int32_t t_a = sample::sample_logits_cpu(lg.data(), V, p, r_no_scratch, cand, probs);
+        const int32_t t_b = sample::sample_logits_cpu(lg.data(), V, p, r_scratch, cand, probs, &pr_scratch);
+        if (t_a != t_ref || t_b != t_ref) all_match = false;
+      }
+      check(all_match, c.name);
+    }
+  }
+
+  // 2. min_p boundary logits clustered around mx + temperature * std::log(min_p).
+  {
+    const int V = 512;
+    const double T = 0.8;
+    const double min_p = 0.05;
+    const float mx = 10.0f;
+    const double cut = (double)mx + T * std::log(min_p);
+    std::vector<float> lg(V, -30.0f);
+    lg[0] = mx;
+    const double offsets[] = {-1e-3, -1e-4, -1e-5, -1e-6, 0.0, 1e-6, 1e-5, 1e-4, 1e-3};
+    int idx = 1;
+    for (double off : offsets) {
+      for (int rep = 0; rep < 8; rep++) {
+        lg[idx++] = (float)(cut + off);
+      }
+    }
+
+    for (double top_p : {1.0, 0.95}) {
+      GenParams p;
+      p.temperature = T;
+      p.top_k = 0;
+      p.top_p = top_p;
+      p.min_p = min_p;
+
+      bool all_match = true;
+      for (uint64_t s = 0; s < 64; s++) {
+        std::mt19937_64 r_ref(2000 + s), r_got(2000 + s);
+        if (sample_logits_ref(lg.data(), V, p, r_ref) !=
+            sample::sample_logits_cpu(lg.data(), V, p, r_got, cand, probs, &pr_scratch)) {
+          all_match = false;
+        }
+      }
+      check(all_match, "min_p boundary logits match full-vocab reference");
+    }
+  }
+
+  // 3. Large |mx| values (positive and negative) with boundary logits near min_p cutoff.
+  for (float mx : {1e5f, -1e5f}) {
+    const int V = 256;
+    const double T = 0.8;
+    const double min_p = 0.05;
+    const double cut = (double)mx + T * std::log(min_p);
+    std::vector<float> lg(V, mx - 50.0f);
+    lg[7] = mx;
+    for (int i = 0; i < 16; i++) {
+      lg[20 + i] = std::nextafter((float)cut, mx);
+      lg[40 + i] = std::nextafter((float)cut, mx - 100.0f);
+    }
+
+    for (const auto& c : combos) {
+      GenParams p;
+      p.temperature = T;
+      p.top_k = c.top_k;
+      p.top_p = c.top_p;
+      p.min_p = c.min_p;
+
+      bool all_match = true;
+      for (uint64_t s = 0; s < 32; s++) {
+        std::mt19937_64 r_ref(3000 + s), r_got(3000 + s);
+        if (sample_logits_ref(lg.data(), V, p, r_ref) !=
+            sample::sample_logits_cpu(lg.data(), V, p, r_got, cand, probs, &pr_scratch)) {
+          all_match = false;
+        }
+      }
+      check(all_match, "large |mx| parity against full-vocab reference");
+    }
+  }
+
+  // 4. Tied logits, non-finite logits, and min_p >= 1.0 / INFINITY.
+  {
+    const int V = 256;
+    std::vector<float> lg(V, 3.0f);
+    for (int i = 0; i < V; i += 5) lg[i] = -INFINITY;
+    for (int i = 3; i < V; i += 17) lg[i] = NAN;
+
+    for (const auto& c : combos) {
+      GenParams p;
+      p.temperature = 0.8;
+      p.top_k = c.top_k;
+      p.top_p = c.top_p;
+      p.min_p = c.min_p;
+      bool all_match = true;
+      for (uint64_t s = 0; s < 32; s++) {
+        std::mt19937_64 r_ref(4000 + s), r_got(4000 + s);
+        if (sample_logits_ref(lg.data(), V, p, r_ref) !=
+            sample::sample_logits_cpu(lg.data(), V, p, r_got, cand, probs, &pr_scratch)) {
+          all_match = false;
+        }
+      }
+      check(all_match, "tied + non-finite logits parity against full-vocab reference");
+    }
+
+    for (double mp : {1.0, 1.5, (double)INFINITY}) {
+      GenParams p;
+      p.temperature = 0.8;
+      p.top_k = 0;
+      p.top_p = 1.0;
+      p.min_p = mp;
+      bool all_match = true;
+      for (uint64_t s = 0; s < 16; s++) {
+        std::mt19937_64 r_ref(4500 + s), r_got(4500 + s);
+        if (sample_logits_ref(lg.data(), V, p, r_ref) !=
+            sample::sample_logits_cpu(lg.data(), V, p, r_got, cand, probs, &pr_scratch)) {
+          all_match = false;
+        }
+      }
+      check(all_match, "min_p >= 1.0 or INFINITY keeps cand[0] / ties matching reference");
+    }
+  }
+
+  // 5. rank > 4096 expansion with min_p > 0 (both top_p = 1.0 and top_p = 0.95).
+  {
+    const int V = 8192;
+    std::vector<float> lg(V, -20.0f);
+    for (int i = 0; i < 5000; i++) lg[i] = 2.0f;
+
+    for (double top_p : {1.0, 0.95}) {
+      GenParams p;
+      p.temperature = 0.8;
+      p.top_k = 0;
+      p.top_p = top_p;
+      p.min_p = 0.05;
+      bool all_match = true;
+      int past_4096 = 0;
+      for (uint64_t s = 0; s < 64; s++) {
+        std::mt19937_64 r_ref(5000 + s), r_got(5000 + s);
+        const int32_t t_ref = sample_logits_ref(lg.data(), V, p, r_ref);
+        const int32_t t_got = sample::sample_logits_cpu(lg.data(), V, p, r_got, cand, probs, &pr_scratch);
+        if (t_got != t_ref) all_match = false;
+        if (t_got >= 4096 && t_got < 5000) past_4096++;
+      }
+      check(all_match && past_4096 > 0, "rank > 4096 expansion with min_p matches full-vocab reference");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -473,6 +746,7 @@ int main() {
   test_overflow_flat_and_tail_heavy_rank4096();
   test_prefill_to_decode_gumbel_parity();
   test_defensive_sampling_guards();
+  test_sample_logits_cpu_parity_and_edge_cases();
   printf("test_sampling: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
