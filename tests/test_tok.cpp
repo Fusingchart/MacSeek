@@ -983,10 +983,12 @@ static void test_server_hardening() {
     CHECK_EQ(http(port, "GET", "/").status, 404);
     CHECK_EQ(http(port, "GET", "/index.html").status, 404);
 
-    // OPTIONS without allowlist omits ACAO and never sends '*'
+    // OPTIONS without allowlist omits ACAO, Content-Length, and never sends '*'
     Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://evil.example"}});
     CHECK_EQ(opt.status, 204);
-    CHECK(lower_str(opt.headers).find("access-control-allow-origin") == std::string::npos);
+    std::string opt_lh = lower_str(opt.headers);
+    CHECK(opt_lh.find("access-control-allow-origin") == std::string::npos);
+    CHECK(opt_lh.find("content-length") == std::string::npos);
     CHECK(opt.headers.find('*') == std::string::npos);
 
     // Protected routes return 401 with WWW-Authenticate: Bearer and authentication_error JSON
@@ -1051,8 +1053,9 @@ static void test_server_hardening() {
     Resp opt = http_hdr(port, "OPTIONS", "/v1/chat/completions", {{"Origin", "https://app.example"}});
     CHECK_EQ(opt.status, 204);
     CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example") != std::string::npos);
-    CHECK(opt.headers.find("Vary: Origin") != std::string::npos);
+    CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers") != std::string::npos);
     CHECK(opt.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type") != std::string::npos);
+    CHECK(lower_str(opt.headers).find("content-length") == std::string::npos);
     CHECK(opt.headers.find('*') == std::string::npos);
 
     Resp bad = http_hdr(port, "GET", "/v1/models", {{"Origin", "https://other.example"}});

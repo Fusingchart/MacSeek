@@ -242,6 +242,25 @@ bool read_resp(int fd, std::string& buf, Resp& r) {
   return true;
 }
 
+Resp http_req_hdr(int port, const std::string& method, const std::string& path,
+                  const std::vector<std::pair<std::string, std::string>>& hdrs,
+                  const std::string& body = "") {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+  for (const auto& kv : hdrs) req += kv.first + ": " + kv.second + "\r\n";
+  if (!body.empty()) {
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  req += "\r\n" + body;
+  server::send_all(fd, req.data(), req.size());
+  std::string buf;
+  read_resp(fd, buf, r);
+  ::close(fd);
+  return r;
+}
+
 Resp http_req(int port, const std::string& method, const std::string& path, const std::string& body = "") {
   Resp r;
   int fd = connect_to(port);
@@ -536,12 +555,13 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     CHECK(srv.start());
     int port = srv.port();
 
-    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH)
+    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH, no Content-Length)
     Resp opt = http_req(port, "OPTIONS", "/v1/chat/completions");
     CHECK_EQ(opt.status, 204);
     std::string lh = lower_copy(opt.headers);
     CHECK(lh.find("access-control-allow-origin") == std::string::npos);
     CHECK(lh.find("access-control-allow-headers: *") == std::string::npos);
+    CHECK(lh.find("content-length") == std::string::npos);
     CHECK(opt.body.empty());
 
     // Missing UI -> 404 on / and /index.html
@@ -644,6 +664,115 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);
+
+    srv.stop();
+  }
+
+  // 1b. Scoped CORS preflight header validation, fallback, disallowed origin, and keep-alive reuse after 204
+  {
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.ui_path = "";
+    cfg.cors_origins = {"https://app.example"};
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    // Allowlisted preflight with SDK headers (x-stainless-*) + case-insensitive deduplication
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            "Authorization, Content-Type, x-stainless-os, x-stainless-lang, X-Stainless-OS"}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+      CHECK(opt.headers.find(
+                "Access-Control-Allow-Headers: Authorization, Content-Type, x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+      CHECK(opt.body.empty());
+    }
+
+    // Malformed token filtering: drop '*', spaces, empty tokens, and keep valid tokens
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            " , *, x-stainless-os, bad header, x-foo*bar, (paren), x-stainless-lang , "}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(opt.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+    }
+
+    // All-invalid or overlong requested headers fall back to Authorization, Content-Type
+    {
+      Resp inv = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"},
+                               {"Access-Control-Request-Headers", "*, bad header, (invalid)"}});
+      CHECK_EQ(inv.status, 204);
+      CHECK(inv.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(inv.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(inv.headers).find("content-length") == std::string::npos);
+
+      std::string overlong(5000, 'a');
+      Resp big = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"}, {"Access-Control-Request-Headers", overlong}});
+      CHECK_EQ(big.status, 204);
+      CHECK(big.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(lower_copy(big.headers).find("content-length") == std::string::npos);
+    }
+
+    // Disallowed origin: no ACAO/ACAH/ACAM, Vary: Origin, and no Content-Length on 204
+    {
+      Resp bad = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://evil.example"},
+                               {"Access-Control-Request-Headers", "x-stainless-os, x-stainless-lang"}});
+      CHECK_EQ(bad.status, 204);
+      std::string lh = lower_copy(bad.headers);
+      CHECK(lh.find("access-control-allow-origin") == std::string::npos);
+      CHECK(lh.find("access-control-allow-headers") == std::string::npos);
+      CHECK(lh.find("access-control-allow-methods") == std::string::npos);
+      CHECK(bad.headers.find("Vary: Origin\r\n") != std::string::npos);
+      CHECK(lh.find("content-length") == std::string::npos);
+      CHECK(bad.body.empty());
+    }
+
+    // Keep-alive reuse after 204 No Content (without Content-Length) followed by GET /health
+    {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string raw =
+          "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Origin: https://app.example\r\n"
+          "Access-Control-Request-Headers: x-stainless-os, x-stainless-lang\r\n\r\n"
+          "GET /health HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Connection: close\r\n\r\n";
+      server::send_all(fd, raw.data(), raw.size());
+      std::string buf;
+      Resp r1, r2;
+      CHECK(read_resp(fd, buf, r1) && r1.status == 204);
+      std::string lh1 = lower_copy(r1.headers);
+      CHECK(lh1.find("connection: keep-alive") != std::string::npos);
+      CHECK(lh1.find("content-length") == std::string::npos);
+      CHECK(r1.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(r1.body.empty());
+
+      CHECK(read_resp(fd, buf, r2) && r2.status == 200);
+      CHECK(lower_copy(r2.headers).find("connection: close") != std::string::npos);
+      CHECK_EQ(json::parse_or_null(r2.body)["status"].str(), std::string("ok"));
+      ::close(fd);
+    }
 
     srv.stop();
   }
