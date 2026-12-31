@@ -1328,7 +1328,7 @@ function renderStorageBar() {
       const wt = $("#storage-warn-text");
       if (wt) wt.textContent = `STORAGE WARNING · ${storageState.reason || "INDEXEDDB UNAVAILABLE"} · IN-MEMORY ONLY (${sizeStr})`;
       const trimBtn = $("#warn-trim");
-      if (trimBtn) trimBtn.disabled = tree.rootIds.length === 0 || busy;
+      if (trimBtn) trimBtn.disabled = !getActivePath().length || busy;
     } else {
       warn.hidden = true;
       bar.hidden = false;
@@ -1402,25 +1402,27 @@ function clearLegacyChatStorage() {
     legacyChatPresent = false;
   }
 }
+function findNextUserTurnIndex(path = getActivePath(), end = path.length) {
+  const limit = Math.min(path.length, end);
+  for (let i = 1; i < limit; i++) {
+    if (path[i] && path[i].role === "user") return i;
+  }
+  return -1;
+}
 function trimOldestTurn(keepLast = false) {
   const path = getActivePath();
   if (!path.length) return;
-  let cut = 1;
-  if (path.length >= (keepLast ? 3 : 2) && path[0].role === "user" && path[1].role === "assistant") {
-    cut = 2;
-    const limit = keepLast ? path.length - 1 : path.length;
-    while (cut < limit && path[cut].role === "tool") cut++;
-  } else if (keepLast && path.length < 2) {
-    return;
-  }
-  if (cut >= path.length) {
-    tree = emptyTree();
+  const cut = findNextUserTurnIndex(path, keepLast ? path.length - 1 : path.length);
+  const oldRoot = path[0];
+  if (cut < 0) {
+    if (keepLast) return;
+    deleteSubtree(oldRoot.id);
     editingId = null;
     return;
   }
   const newRoot = path[cut];
-  const oldRoot = path[0];
   const prevLeafId = tree.activeLeafId;
+  const oldRootIdx = tree.rootIds.indexOf(oldRoot.id);
   if (newRoot.parentId && tree.nodes[newRoot.parentId]) {
     const p = tree.nodes[newRoot.parentId];
     p.children = p.children.filter((cid) => cid !== newRoot.id);
@@ -1428,7 +1430,10 @@ function trimOldestTurn(keepLast = false) {
   }
   newRoot.parentId = null;
   deleteSubtree(oldRoot.id);
-  if (!tree.rootIds.includes(newRoot.id)) tree.rootIds.unshift(newRoot.id);
+  if (!tree.rootIds.includes(newRoot.id)) {
+    const insertAt = oldRootIdx >= 0 ? Math.min(oldRootIdx, tree.rootIds.length) : 0;
+    tree.rootIds.splice(insertAt, 0, newRoot.id);
+  }
   tree.activeLeafId = (prevLeafId && tree.nodes[prevLeafId]) ? prevLeafId : descendToLeaf(newRoot.id);
   markPathToRoot(tree.activeLeafId);
   editingId = null;
@@ -2807,15 +2812,15 @@ function isContextOverflowError(msg, code) {
   if (code === "context_length_exceeded") return true;
   return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
 }
-function errHtml(m, idx) {
+function errHtml(m, idx, path = getActivePath()) {
   if (!m || !m.error) return "";
   const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
-  const canTrim = idx >= 2;
+  const canTrim = findNextUserTurnIndex(path, idx) >= 1;
   const dis = busy ? " disabled" : "";
   const trimDis = (busy || !canTrim) ? " disabled" : "";
   const trimTitle = canTrim ? "" : ' title="No earlier turns to trim"';
   const acts = overflow
-    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
+    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
       `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
       `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
     : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
@@ -3150,7 +3155,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     slots.toolCalls.innerHTML = toolCallsHtml(m, idx, live, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  if (m.error) slots.err.innerHTML = errHtml(m, idx);
+  if (m.error) slots.err.innerHTML = errHtml(m, idx, path);
   if (live) {
     slots.cursor.innerHTML = `<span class="cursor" aria-hidden="true"></span>`;
   } else {
@@ -3271,7 +3276,7 @@ function finalizeActiveMessage() {
     slots.toolCalls.innerHTML = toolCallsHtml(m, state.idx, false, path);
     state.renderedToolCallsJson = JSON.stringify(m.tool_calls);
   }
-  slots.err.innerHTML = errHtml(m, state.idx);
+  slots.err.innerHTML = errHtml(m, state.idx, path);
   slots.cursor.textContent = "";
   const hasBody = Boolean(m.content || m.reasoning || hasTools);
   slots.meta.innerHTML = (!m.error || hasBody) ? metaHtml(m.meta) : "";
@@ -3602,15 +3607,23 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "retry") {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
-    deleteSubtree(id); save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate(); return;
+    const parentId = node.parentId;
+    deleteSubtree(id);
+    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
+    generate({ targetNode });
+    return;
   }
   if (act === "trim-retry") {
-    if (i < 2) return;
+    if (findNextUserTurnIndex(path, i) < 1) return;
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
+    const parentId = node.parentId;
     deleteSubtree(id);
+    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     trimOldestTurn(true);
-    save(); render(); renderTray(); updateCurl(); scheduleBudget(true); generate();
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
+    generate({ targetNode });
     return;
   }
   if (act === "dismiss") {
@@ -4121,10 +4134,10 @@ function setBusy(b) {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
   document.querySelectorAll("#log .msg .err .err-acts button").forEach((btn) => {
-    btn.disabled = b || (btn.dataset.act === "trim-retry" && Number(btn.dataset.i) < 2);
+    btn.disabled = b || (btn.dataset.act === "trim-retry" && btn.dataset.canTrim !== "true");
   });
   const warnTrim = $("#warn-trim");
-  if (warnTrim) warnTrim.disabled = b || tree.rootIds.length === 0;
+  if (warnTrim) warnTrim.disabled = b || !getActivePath().length;
   syncComposerState();
   if (!b) renderBudget();
 }
