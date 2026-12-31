@@ -197,7 +197,8 @@ void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* ds
 
 // Versioned state file and in-memory snapshot I/O helpers (used by Model and unit tests).
 constexpr uint64_t kStateMagic = 0x3134534b5345534dull;  // "MSESKS41"
-constexpr uint64_t kStateVersion = 2;
+constexpr uint64_t kStateVersionV2 = 2;
+constexpr uint64_t kStateVersion = 3;
 constexpr size_t kHasherStateBytes = 20;  // packed int32_t hist[3] + int64_t pos (no struct padding)
 
 uint64_t state_config_fingerprint(const Config& cfg);
