@@ -104,6 +104,80 @@ static void test_json() {
   CHECK(!json::Value("42").try_as_int<int32_t>(i32));
   CHECK(!json::Value(true).try_as_int<int32_t>(i32));
 
+  // Object key count boundaries (0, 1, 16, 17, 32) and duplicate keys before/at/after 16-key hybrid threshold
+  {
+    for (int n : {0, 1, 16, 17, 32}) {
+      std::string s = "{";
+      for (int i = 0; i < n; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += "}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK(obj.is_object());
+      CHECK_EQ(obj.size(), (size_t)n);
+      for (int i = 0; i < n; i++) {
+        CHECK_EQ(obj.obj()[i].first, "k" + std::to_string(i));
+        CHECK_EQ(obj.obj()[i].second.as_int(-1), (long long)i);
+      }
+    }
+
+    // Duplicates before threshold (small object linear path): first-seen order preserved, last-wins
+    {
+      json::Value obj;
+      CHECK(json::parse(R"({"a":1,"b":2,"c":3,"a":10,"c":30,"b":20,"a":100})", obj, &err));
+      CHECK_EQ(obj.size(), (size_t)3);
+      CHECK_EQ(obj.dump(), std::string(R"({"a": 100, "b": 20, "c": 30})"));
+    }
+
+    // Duplicates at the 16-key threshold (stays on linear path without allocating map)
+    {
+      std::string s = "{";
+      for (int i = 0; i < 16; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += ",\"k0\":100,\"k8\":800,\"k15\":1500,\"k0\":1000}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK_EQ(obj.size(), (size_t)16);
+      CHECK_EQ(obj.obj()[0].first, std::string("k0"));
+      CHECK_EQ(obj.obj()[8].first, std::string("k8"));
+      CHECK_EQ(obj.obj()[15].first, std::string("k15"));
+      CHECK_EQ(obj["k0"].as_int(-1), 1000LL);
+      CHECK_EQ(obj["k8"].as_int(-1), 800LL);
+      CHECK_EQ(obj["k15"].as_int(-1), 1500LL);
+      CHECK_EQ(obj["k7"].as_int(-1), 7LL);
+    }
+
+    // Duplicates before, across, and after the 16->17 promotion threshold
+    {
+      std::string s = "{";
+      for (int i = 0; i < 16; i++) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      // Duplicate before 17th unique key, then 17th..32nd unique keys, then duplicates of pre-, at-, and post-threshold keys
+      s += ",\"k0\":100";
+      for (int i = 16; i < 32; i++) {
+        s += ",\"k" + std::to_string(i) + "\":" + std::to_string(i);
+      }
+      s += ",\"k0\":200,\"k15\":1500,\"k16\":1600,\"k31\":3100}";
+      json::Value obj;
+      CHECK(json::parse(s, obj, &err));
+      CHECK_EQ(obj.size(), (size_t)32);
+      for (int i = 0; i < 32; i++) {
+        CHECK_EQ(obj.obj()[i].first, "k" + std::to_string(i));
+      }
+      CHECK_EQ(obj["k0"].as_int(-1), 200LL);
+      CHECK_EQ(obj["k1"].as_int(-1), 1LL);
+      CHECK_EQ(obj["k15"].as_int(-1), 1500LL);
+      CHECK_EQ(obj["k16"].as_int(-1), 1600LL);
+      CHECK_EQ(obj["k31"].as_int(-1), 3100LL);
+    }
+  }
+
   // Large object with duplicate keys: O(N) parsing, insertion order preserved, last-wins
   {
     std::string big = "{";

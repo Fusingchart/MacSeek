@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 namespace ms::json {
@@ -318,7 +319,9 @@ struct Parser {
       ws();
       if (p < e && *p == '}') { p++; }
       else {
-        std::unordered_map<std::string, size_t> key_idx;
+        constexpr size_t kSmallObjectLimit = 16;
+        std::optional<std::unordered_map<std::string, size_t>> key_idx;
+        auto& obj = out.obj();
         while (true) {
           ws();
           if (p >= e || *p != '"') { ok = fail("expected key"); break; }
@@ -329,13 +332,36 @@ struct Parser {
           p++;
           Value v;
           if (!value(v)) { ok = false; break; }
-          auto it = key_idx.find(k);
-          if (it != key_idx.end()) {
-            out.obj()[it->second].second = std::move(v);  // duplicate keys: last wins (Python)
+          if (!key_idx) {
+            bool found = false;
+            for (auto& kv : obj) {
+              if (kv.first == k) {
+                kv.second = std::move(v);  // duplicate keys: last wins (Python)
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              if (obj.size() < kSmallObjectLimit) {
+                obj.emplace_back(std::move(k), std::move(v));
+              } else {
+                auto& map = key_idx.emplace();
+                map.reserve(kSmallObjectLimit * 2);
+                for (size_t i = 0; i < obj.size(); i++) map.emplace(obj[i].first, i);
+                size_t idx = obj.size();
+                map.emplace(k, idx);
+                obj.emplace_back(std::move(k), std::move(v));
+              }
+            }
           } else {
-            size_t idx = out.obj().size();
-            key_idx.emplace(k, idx);
-            out.obj().emplace_back(std::move(k), std::move(v));
+            auto it = key_idx->find(k);
+            if (it != key_idx->end()) {
+              obj[it->second].second = std::move(v);  // duplicate keys: last wins (Python)
+            } else {
+              size_t idx = obj.size();
+              key_idx->emplace(k, idx);
+              obj.emplace_back(std::move(k), std::move(v));
+            }
           }
           ws();
           if (p < e && *p == ',') { p++; continue; }
