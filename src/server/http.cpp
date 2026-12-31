@@ -225,11 +225,12 @@ static bool parse_content_length(std::string_view s, size_t& out) {
   return true;
 }
 
-bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
                   int* http_status, size_t max_header_bytes, size_t max_header_count,
                   size_t max_request_line_bytes, ReadTimeouts timeouts, ReadError* err_kind) {
   if (http_status) *http_status = 0;
   if (err_kind) *err_kind = ReadError::None;
+  content_length = 0;
   auto fail = [&](int code, ReadError kind, const char* msg) {
     if (http_status) *http_status = code;
     if (err_kind) *err_kind = kind;
@@ -351,28 +352,68 @@ bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, st
     if (!parse_content_length(cl_val, clen)) {
       return fail(400, ReadError::BadRequest, "invalid Content-Length");
     }
-    if (clen > max_body) {
-      return fail(413, ReadError::TooLarge, "body too large");
-    }
   }
-  size_t body_start = hdr_end + 4;
-  if (clen > std::numeric_limits<size_t>::max() - body_start) {
+  buf.erase(0, hdr_end + 4);
+  content_length = clen;
+  return true;
+}
+
+bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length, size_t max_body,
+               std::string* err, int* http_status, ReadTimeouts timeouts, ReadError* err_kind) {
+  if (http_status) *http_status = 0;
+  if (err_kind) *err_kind = ReadError::None;
+  auto fail = [&](int code, ReadError kind, const char* msg) {
+    if (http_status) *http_status = code;
+    if (err_kind) *err_kind = kind;
+    if (err) *err = msg;
+    return false;
+  };
+
+  if (content_length > max_body || content_length > buf.max_size()) {
     return fail(413, ReadError::TooLarge, "body too large");
   }
-  size_t total_len = body_start + clen;
+  if (content_length == 0) {
+    rq.body.clear();
+    if (buf.empty() && buf.capacity() > kMaxRetainedBuf) {
+      std::string().swap(buf);
+    }
+    return true;
+  }
+
   const bool has_body_deadline = timeouts.body_ms >= 0;
   const auto body_deadline =
       has_body_deadline ? SteadyClock::now() + std::chrono::milliseconds(timeouts.body_ms) : SteadyClock::time_point{};
-  while (buf.size() < total_len) {
+  while (buf.size() < content_length) {
     bool timed_out = false;
     if (!recv_chunk(fd, buf, has_body_deadline, body_deadline, &timed_out)) {
       if (timed_out) return fail(408, ReadError::Timeout, "request body timeout");
       return fail(400, ReadError::BadRequest, "connection closed in body");
     }
   }
-  rq.body = buf.substr(body_start, clen);
-  buf.erase(0, total_len);
+
+  if (buf.size() == content_length) {
+    rq.body = std::move(buf);
+    std::string().swap(buf);
+  } else {
+    rq.body.assign(buf, 0, content_length);
+    buf.erase(0, content_length);
+    if (buf.capacity() > kMaxRetainedBuf && buf.size() <= kMaxRetainedBuf) {
+      std::string compacted(buf.data(), buf.size());
+      buf.swap(compacted);
+    }
+  }
   return true;
+}
+
+bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err,
+                  int* http_status, size_t max_header_bytes, size_t max_header_count,
+                  size_t max_request_line_bytes, ReadTimeouts timeouts, ReadError* err_kind) {
+  size_t content_length = 0;
+  if (!read_headers(fd, buf, rq, content_length, err, http_status, max_header_bytes,
+                    max_header_count, max_request_line_bytes, timeouts, err_kind)) {
+    return false;
+  }
+  return read_body(fd, buf, rq, content_length, max_body, err, http_status, timeouts, err_kind);
 }
 
 bool constant_time_equals(std::string_view a, std::string_view b) {
@@ -1175,11 +1216,41 @@ void Server::accept_loop() {
   }
 }
 
+static constexpr const char* kAllowGetHead = "Allow: GET, HEAD, OPTIONS\r\n";
+static constexpr const char* kAllowPost = "Allow: POST, OPTIONS\r\n";
+
+enum class RouteKind {
+  PublicGetHead,
+  ProtectedGetHead,
+  ProtectedPost,
+  NotFound,
+};
+
+static RouteKind classify_route(std::string_view path) {
+  if (path == "/health" || path == "/v1/health" || path == "/" || path == "/index.html") {
+    return RouteKind::PublicGetHead;
+  }
+  if (path == "/v1/stats" || path == "/stats" || path == "/props" || path == "/v1/props" ||
+      path == "/v1/models" || path == "/models") {
+    return RouteKind::ProtectedGetHead;
+  }
+  if (path == "/v1/tokenize" || path == "/tokenize" ||
+      path == "/v1/chat/completions" || path == "/chat/completions" ||
+      path == "/v1/completions" || path == "/completions") {
+    return RouteKind::ProtectedPost;
+  }
+  return RouteKind::NotFound;
+}
+
 void Server::serve_conn(int fd) {
   std::string buf;
   bool first_req = true;
   while (!stopping_.load(std::memory_order_relaxed)) {
+    if (buf.empty() && buf.capacity() > kMaxRetainedBuf) {
+      std::string().swap(buf);
+    }
     HttpRequest rq;
+    size_t content_length = 0;
     std::string err;
     int status = 0;
     ReadError err_kind = ReadError::None;
@@ -1187,9 +1258,8 @@ void Server::serve_conn(int fd) {
     rt.idle_ms = first_req ? -1 : cfg_.keep_alive_timeout_ms;
     rt.header_ms = cfg_.header_timeout_ms;
     rt.body_ms = cfg_.body_timeout_ms;
-    if (!read_request(fd, buf, rq, cfg_.max_body_bytes, &err, &status,
-                      cfg_.max_header_bytes, cfg_.max_header_count, cfg_.max_request_line_bytes,
-                      rt, &err_kind)) {
+
+    auto send_read_error = [&](const std::string& cors_hdrs) {
       if (stopping_.load(std::memory_order_relaxed) || err_kind == ReadError::Closed ||
           err_kind == ReadError::IdleTimeout) {
         return;
@@ -1199,8 +1269,15 @@ void Server::serve_conn(int fd) {
       else if (err_kind == ReadError::TooLarge && status == 0) code = 413;
       if (!err.empty()) {
         const bool send_body = (rq.method != "HEAD");
-        send_response(fd, code, error_json(err), false, "", cfg_.write_timeout_ms, "", "application/json", send_body);
+        send_response(fd, code, error_json(err), false, cors_hdrs, cfg_.write_timeout_ms, "", "application/json",
+                      send_body);
       }
+    };
+
+    if (!read_headers(fd, buf, rq, content_length, &err, &status,
+                      cfg_.max_header_bytes, cfg_.max_header_count, cfg_.max_request_line_bytes,
+                      rt, &err_kind)) {
+      send_read_error("");
       return;
     }
     first_req = false;
@@ -1210,6 +1287,118 @@ void Server::serve_conn(int fd) {
       std::lock_guard<std::mutex> lk(pool_mu_);
       if (!pending_fds_.empty()) keep_alive = false;
     }
+
+    const int wto = cfg_.write_timeout_ms;
+    const bool send_body = (rq.method != "HEAD");
+    const bool is_get_or_head = (rq.method == "GET" || rq.method == "HEAD");
+    const std::string origin = rq.header("origin");
+    const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
+
+    // Public OPTIONS preflight (bodyless, no auth required)
+    if (rq.method == "OPTIONS") {
+      if (content_length > 0) {
+        send_response(fd, 413, error_json("request body not allowed"), false, cors_hdrs, wto, "",
+                      "application/json", send_body);
+        return;
+      }
+      if (!handle(fd, rq, keep_alive) || !keep_alive) return;
+      continue;
+    }
+
+    const RouteKind route = classify_route(rq.path);
+
+    // Public GET/HEAD routes (/health, /v1/health, /, /index.html) require no auth
+    if (route == RouteKind::PublicGetHead) {
+      if (content_length > cfg_.max_body_bytes) {
+        send_response(fd, 413, error_json("body too large"), false, cors_hdrs, wto, "",
+                      "application/json", send_body);
+        return;
+      }
+      if (!is_get_or_head) {
+        const bool ka = keep_alive && (content_length == 0);
+        if (!send_response(fd, 405, error_json("use GET or HEAD"), ka, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body) || !ka) {
+          return;
+        }
+        continue;
+      }
+      if (content_length > 0) {
+        send_response(fd, 413, error_json("request body not allowed"), false, cors_hdrs, wto, "",
+                      "application/json", send_body);
+        return;
+      }
+      if (!handle(fd, rq, keep_alive) || !keep_alive) return;
+      continue;
+    }
+
+    // Authenticate before reading any request body
+    if (!cfg_.api_key.empty()) {
+      const std::string auth = rq.header("authorization");
+      bool authorized = false;
+      if (auth.size() >= 7 && lower(auth.substr(0, 7)) == "bearer ") {
+        authorized = constant_time_equals(std::string_view(auth).substr(7), cfg_.api_key);
+      }
+      if (!authorized) {
+        const bool ka = keep_alive && (content_length == 0);
+        if (!send_response(fd, 401, error_json("missing or invalid API key", "authentication_error"),
+                           ka, cors_hdrs, wto, "WWW-Authenticate: Bearer\r\n", "application/json",
+                           send_body) || !ka) {
+          return;
+        }
+        continue;
+      }
+    }
+
+    // Protected GET/HEAD routes
+    if (route == RouteKind::ProtectedGetHead) {
+      if (content_length > cfg_.max_body_bytes) {
+        send_response(fd, 413, error_json("body too large"), false, cors_hdrs, wto, "",
+                      "application/json", send_body);
+        return;
+      }
+      if (!is_get_or_head) {
+        const bool ka = keep_alive && (content_length == 0);
+        if (!send_response(fd, 405, error_json("use GET or HEAD"), ka, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body) || !ka) {
+          return;
+        }
+        continue;
+      }
+      if (content_length > 0) {
+        send_response(fd, 413, error_json("request body not allowed"), false, cors_hdrs, wto, "",
+                      "application/json", send_body);
+        return;
+      }
+      if (!handle(fd, rq, keep_alive) || !keep_alive) return;
+      continue;
+    }
+
+    // Reject unknown paths and disallowed methods before reading any body
+    if (route == RouteKind::NotFound) {
+      const bool ka = keep_alive && (content_length == 0);
+      if (!send_response(fd, 404, error_json("not found: " + rq.path), ka, cors_hdrs, wto, "",
+                         "application/json", send_body) || !ka) {
+        return;
+      }
+      continue;
+    }
+    if (rq.method != "POST") {
+      const bool ka = keep_alive && (content_length == 0);
+      if (!send_response(fd, 405, error_json("use POST"), ka, cors_hdrs, wto, kAllowPost,
+                         "application/json", send_body) || !ka) {
+        return;
+      }
+      continue;
+    }
+
+    // Authenticated POST to a known body-accepting endpoint
+    if (!read_body(fd, buf, rq, content_length, cfg_.max_body_bytes, &err, &status, rt, &err_kind)) {
+      send_read_error(cors_hdrs);
+      return;
+    }
+    if (buf.empty() && buf.capacity() > kMaxRetainedBuf) {
+      std::string().swap(buf);
+    }
     if (!handle(fd, rq, keep_alive) || !keep_alive) return;
   }
 }
@@ -1218,8 +1407,6 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
   const int wto = cfg_.write_timeout_ms;
   const bool send_body = (rq.method != "HEAD");
   const bool is_get_or_head = (rq.method == "GET" || rq.method == "HEAD");
-  static constexpr const char* kAllowGetHead = "Allow: GET, HEAD, OPTIONS\r\n";
-  static constexpr const char* kAllowPost = "Allow: POST, OPTIONS\r\n";
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
     const std::string req_hdrs = rq.header("access-control-request-headers");
