@@ -159,6 +159,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
 | `MACSEEK_MOE_GROUP` | `64` | `src/model/ds41.mm` | Number of routed experts processed per prefill MoE group. |
+| `MACSEEK_MOE_GROUP_SMALL` | `0` (disabled) | `src/model/ds41.mm` | Routed experts per prefill MoE group for short chunks (`n <= MACSEEK_MOE_GROUP_SMALL_MAX`); `0` uses `MACSEEK_MOE_GROUP`. |
+| `MACSEEK_MOE_GROUP_SMALL_MAX` | `0` | `src/model/ds41.mm` | Maximum prefill chunk token count for `MACSEEK_MOE_GROUP_SMALL`. |
 | `MACSEEK_MATVEC_N_MAX` | `16` | `src/model/ds41.mm` | Maximum batch size `n` using the small-`n` `matvec_n` path instead of GEMM. |
 | `MACSEEK_PF_X16` | `1` | `src/model/ds41.mm` | Convert `P.x`/`P.qrn` to F16 once per prefill layer for reuse across projections. |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
@@ -172,6 +174,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_PF_LEAD_EARLY` | `0` | `src/model/ds41.mm` | Start prefill lead prefetch earlier in the layer pipeline (`1` = enabled). |
 | `MACSEEK_PF_PRED` | `0` | `src/model/ds41.mm` | Use router prediction for small-chunk prefill prefetching (`1` = enabled). |
 | `MACSEEK_PF_PRED_K` | `8` | `src/model/ds41.mm` | Number of predicted experts prefetched when `MACSEEK_PF_PRED=1`. |
+| `MACSEEK_PF_PRED_MAX_N` | `0` (unlimited) | `src/model/ds41.mm` | Limit predicted prefill prefetching to chunks of at most this many tokens (`0` = all chunks). |
 | `MACSEEK_PF_PIN` | `1` | `src/model/ds41.mm` | Pin hot resident experts during prefill to prevent scan-induced cache thrashing. |
 | `MACSEEK_PF_PIN_BALANCED` | `1` | `src/model/ds41.mm` | Use balanced per-layer resident pinning (`0` = flat class-level pinning). |
 | `MACSEEK_PF_PIN_FREE` | `1200` (unset uses balanced mode) | `src/model/ds41.mm` | Unpinned slot reserve per class for flat pinning; setting this forces flat pinning mode. |

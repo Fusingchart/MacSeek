@@ -46,7 +46,7 @@ size (1..max_chunk) can be mixed with decode steps; results are the same as one-
 | `idx_q` | [n][32][128] | `indexer.attn_q_b(qr)`, pre-rope | index sources 2,8,14,20,24,28,32,36 |
 | `idx_w` | [n][32] | `indexer.proj(x)`, **unscaled** (the 128^-0.5·32^-0.5 = 1/64 is applied here) | index sources |
 
-Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `index_source_of`, `is_cand_source`, `uses_cand`).
+Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `is_cand_source`, `uses_cand`).
 The fp8 sim of the attention output before `wo_a` (model.py 787) is **not** applied here; use
 `A::encode_quant_sim(e, out, n*64*512, 0)` (bit-exact `act_quant` block 32 ue8m0) if the integration wants it.
 
