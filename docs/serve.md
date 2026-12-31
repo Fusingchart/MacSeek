@@ -85,10 +85,12 @@ Returns a read-only JSON snapshot of server limits, supported parameters, modali
 
 Returns live engine state as JSON (`{}` on backends without live telemetry, such as `EchoBackend`).
 
-- **Top-level fields:** `model` (string), `phase` (`"idle" | "prefill" | "decode"`), `prefill_done` (int),
+- **Top-level fields:** `model` (string), `phase` (`"idle" | "vision_encoding" | "prefill" | "decode"`), `prefill_done` (int),
   `prefill_total` (int), `generated` (int), `decode_tok_s` (number), `context_used` (int), `context_max` (int),
   `requests` (int).
 - **`last`:** last request timings — `prompt_n`, `cache_n`, `prompt_ms`, `predicted_n`, `predicted_ms`.
+- **`vision`:** multimodal vision projector state and encode counters — `loaded` (bool), `proj_dim`,
+  `max_image_tokens`, `last_images`, `last_tokens`, `last_encode_ms`, `total_images`, `total_encode_ms`.
 - **`cache`:** MoE expert cache counters — `hits`, `misses`, `hit_rate`, `inflight_hits`, `evictions`,
   `prefetch_issued`, `prefetch_used`.
 - **`arena`:** expert arena state — `bytes`, `slots`, `pinned`, `resident` (bool).
