@@ -81,7 +81,6 @@ class Gguf {
   int fd(int split) const { return files_[split].fd; }                  // page-cached
   int fd_nocache(int split) const { return files_[split].fd_nc; }       // F_NOCACHE + no readahead
   uint64_t file_size(int split) const { return files_[split].size; }
-  uint64_t data_offset(int split) const { return files_[split].data_off; }
   uint32_t alignment() const { return align_; }
   uint32_t version() const { return version_; }
 

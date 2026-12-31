@@ -9,7 +9,7 @@
 #include "kernels/attn.hpp"
 using namespace ms;
 namespace A = ms::attn;
-struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows; };
+struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows, causal_skip; };
 struct MergeArgs { int n, k, cnt, ld_s, base, first; };
 int main() {
   A::Options o = A::Options::from_env(); o.max_chunk = 2048;
@@ -25,7 +25,7 @@ int main() {
     double ts = tmin([&](Enc& e) {
       for (int kc0 = 0; kc0 < len_max; kc0 += KC) {
         int c = std::min(KC, len_max - kc0);
-        IdxPfArgs a{start, n, 1, kc0, c, KC, 0, st.mask_words, cs, st.cap[3] + 64, (n + 1) / 2 * 64};
+        IdxPfArgs a{start, n, 1, kc0, c, KC, 0, st.mask_words, cs, st.cap[3] + 64, (n + 1) / 2 * 64, 0};
         e.set_pipeline("attn_idx_score_pf"); e.set_buffer(0, st.Qi); e.set_buffer(1, st.wq); e.set_buffer(2, st.ikey[3]);
         e.set_buffer(3, st.S); e.set_buffer(4, st.cand_mask); e.set_buffer(5, st.BS); e.set_value(6, a);
         e.dispatch_groups((c + 127) / 128, (n + 1) / 2, 1, 128); e.barrier();

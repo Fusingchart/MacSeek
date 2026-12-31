@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1536,9 +1537,324 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     ksrv_off.stop();
   }
 
+  // 10. Stop string spanning DSML tool-call marker (regression: must not advance ts.emitted past safe_end or throw)
+  {
+    const std::string reply = "Hello XYZ\n\n<｜DSML｜ calls>END";
+    const std::string stop_str = "XYZ\n\n<｜DSML｜ calls>END";
+    be.set_reply_text(reply);
+
+    json::Value rqs = make_chat_req("dsml stop", "chat", true);
+    rqs.set("stop", json::Value(stop_str));
+    Resp rs = http_req(port, "POST", "/v1/chat/completions", rqs.dump());
+    CHECK_EQ(rs.status, 200);
+    bool done = false;
+    auto ev = parse_sse(rs.body, &done);
+    CHECK(done);
+    std::string content, fin;
+    bool has_tc_delta = false;
+    for (const auto& e : ev) {
+      if (e["choices"].size() == 0) continue;
+      const json::Value& d = e["choices"][0]["delta"];
+      content += d["content"].as_string();
+      if (d["tool_calls"].is_array()) has_tc_delta = true;
+      if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+    }
+    CHECK_EQ(content, std::string("Hello "));
+    CHECK(!has_tc_delta);
+    CHECK_EQ(fin, std::string("stop"));
+
+    json::Value rqn = make_chat_req("dsml stop", "chat", false);
+    rqn.set("stop", json::Value(stop_str));
+    Resp rn = http_req(port, "POST", "/v1/chat/completions", rqn.dump());
+    CHECK_EQ(rn.status, 200);
+    json::Value jn = json::parse_or_null(rn.body);
+    CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string("Hello "));
+    CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+  }
+
+  // 11. Non-matching stop prefix before a valid DSML tool call must preserve preceding content and parse tool_calls
+  {
+    const std::string dsml_reply =
+        "Hello XYZ\n\n<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"get_weather\">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>";
+    be.set_reply_text(dsml_reply);
+
+    json::Value rq = make_chat_req("weather?", "chat", true);
+    rq.set("stop", json::Value("XYZ\n\n<｜DSML｜ calls>NOPE"));
+    Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+    CHECK_EQ(r.status, 200);
+    bool done = false;
+    auto ev = parse_sse(r.body, &done);
+    CHECK(done);
+    std::string content, fin;
+    json::Value tc_delta;
+    for (const auto& e : ev) {
+      if (e["choices"].size() == 0) continue;
+      const json::Value& d = e["choices"][0]["delta"];
+      content += d["content"].as_string();
+      if (d["tool_calls"].is_array()) tc_delta = d["tool_calls"];
+      if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+    }
+    CHECK_EQ(content, std::string("Hello XYZ"));
+    CHECK(tc_delta.is_array() && tc_delta.size() == 1);
+    CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("get_weather"));
+    CHECK_EQ(fin, std::string("tool_calls"));
+  }
+
+  // 12. Stop string spanning </think> in thinking mode
+  {
+    const int32_t think_end = tk.find_token(chat::kThinkEnd);
+    CHECK(think_end >= 0);
+
+    // 12a. Stop string ending at </think>
+    {
+      std::vector<int32_t> toks = tk.encode("reason foo", true, false);
+      toks.push_back(think_end);
+      auto ans = tk.encode("answer", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      json::Value rq = make_chat_req("think stop", "thinking", true);
+      rq.set("stop", json::Value("foo</think>"));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("reason "));
+      CHECK_EQ(content, std::string(""));
+      CHECK_EQ(fin, std::string("stop"));
+    }
+
+    // 12b. Stop string spanning across </think> into content must NOT leak held reasoning tail
+    {
+      std::vector<int32_t> toks = tk.encode("reason foo", true, false);
+      toks.push_back(think_end);
+      auto ans = tk.encode("barbaz", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      json::Value rq = make_chat_req("think span stop", "thinking", true);
+      rq.set("stop", json::Value("foo</think>bar"));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("reason "));
+      CHECK_EQ(content, std::string(""));
+      CHECK_EQ(fin, std::string("stop"));
+
+      // Non-streaming parity
+      json::Value rqn = make_chat_req("think span stop", "thinking", false);
+      rqn.set("stop", json::Value("foo</think>bar"));
+      Resp rn = http_req(port, "POST", "/v1/chat/completions", rqn.dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string("reason "));
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string(""));
+      CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+    }
+
+    // 12c. Non-matching partial prefix spanning across </think> flushes held reasoning tail cleanly
+    {
+      std::vector<int32_t> toks = tk.encode("reason foo", true, false);
+      toks.push_back(think_end);
+      auto ans = tk.encode("qux", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      json::Value rq = make_chat_req("think span diverge", "thinking", true);
+      rq.set("stop", json::Value("foo</think>bar"));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("reason foo"));
+      CHECK_EQ(content, std::string("qux"));
+      CHECK(reasoning.find(chat::kThinkEnd) == std::string::npos);
+      CHECK(content.find(chat::kThinkEnd) == std::string::npos);
+      CHECK_EQ(fin, std::string("stop"));
+    }
+
+    // 12d. Stop string starting at </think> ("</think>" and "</think>foo") + non-matching prefix before </think>
+    {
+      // stop = "</think>"
+      std::vector<int32_t> toks = tk.encode("step one", true, false);
+      toks.push_back(think_end);
+      auto ans = tk.encode("answer", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      json::Value rq = make_chat_req("stop at think_end", "thinking", true);
+      rq.set("stop", json::Value(chat::kThinkEnd));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("step one"));
+      CHECK_EQ(content, std::string(""));
+      CHECK_EQ(fin, std::string("stop"));
+
+      // stop = "</think>foo"
+      std::vector<int32_t> toks2 = tk.encode("thought", true, false);
+      toks2.push_back(think_end);
+      auto ans2 = tk.encode("foobar", true, false);
+      toks2.insert(toks2.end(), ans2.begin(), ans2.end());
+      toks2.push_back(tk.eos());
+      be.set_reply_tokens(toks2);
+
+      json::Value rq2 = make_chat_req("stop after think_end", "thinking", true);
+      rq2.set("stop", json::Value("</think>foo"));
+      Resp r2 = http_req(port, "POST", "/v1/chat/completions", rq2.dump());
+      CHECK_EQ(r2.status, 200);
+      bool done2 = false;
+      auto ev2 = parse_sse(r2.body, &done2);
+      CHECK(done2);
+      std::string r2_reason, r2_content, r2_fin;
+      for (const auto& e : ev2) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        r2_reason += d["reasoning_content"].as_string();
+        r2_content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) r2_fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(r2_reason, std::string("thought"));
+      CHECK_EQ(r2_content, std::string(""));
+      CHECK_EQ(r2_fin, std::string("stop"));
+
+      // Held-back partial stop prefix before </think> that diverges ("done</think>" with "working do")
+      std::vector<int32_t> toks3 = tk.encode("working do", true, false);
+      toks3.push_back(think_end);
+      auto ans3 = tk.encode("final answer", true, false);
+      toks3.insert(toks3.end(), ans3.begin(), ans3.end());
+      toks3.push_back(tk.eos());
+      be.set_reply_tokens(toks3);
+
+      json::Value rq3 = make_chat_req("diverge before think_end", "thinking", true);
+      rq3.set("stop", json::Value("done</think>"));
+      Resp r3 = http_req(port, "POST", "/v1/chat/completions", rq3.dump());
+      CHECK_EQ(r3.status, 200);
+      bool done3 = false;
+      auto ev3 = parse_sse(r3.body, &done3);
+      CHECK(done3);
+      std::string r3_reason, r3_content, r3_fin;
+      for (const auto& e : ev3) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        r3_reason += d["reasoning_content"].as_string();
+        r3_content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) r3_fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(r3_reason, std::string("working do"));
+      CHECK_EQ(r3_content, std::string("final answer"));
+      CHECK(r3_reason.find(chat::kThinkEnd) == std::string::npos);
+      CHECK_EQ(r3_fin, std::string("stop"));
+    }
+
+    // 12e. Empty stop string array stop: [""] is ignored safely without truncating or crashing
+    {
+      std::vector<int32_t> toks = tk.encode("thinking", true, false);
+      toks.push_back(think_end);
+      auto ans = tk.encode("done", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      json::Value rq = make_chat_req("empty stop", "thinking", true);
+      json::Value stops = json::Value::array();
+      stops.push_back(json::Value(""));
+      rq.set("stop", std::move(stops));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      bool done = false;
+      auto ev = parse_sse(r.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("thinking"));
+      CHECK_EQ(content, std::string("done"));
+      CHECK_EQ(fin, std::string("stop"));
+    }
+  }
+
+  // 13. Throwing backend must not terminate worker thread or server process
+  {
+    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                        const std::function<bool(int32_t)>&) -> server::Finish {
+      throw std::runtime_error("simulated backend failure");
+    };
+    Resp r_throw = http_req(port, "POST", "/v1/chat/completions", make_chat_req("boom", "chat", false).dump());
+    CHECK_EQ(r_throw.status, 0);
+
+    // Subsequent request on the same server must succeed normally
+    be.set_reply_text("alive");
+    Resp r_ok = http_req(port, "POST", "/v1/chat/completions", make_chat_req("ping", "chat", true).dump());
+    CHECK_EQ(r_ok.status, 200);
+    bool done = false;
+    auto ev = parse_sse(r_ok.body, &done);
+    CHECK(done);
+    std::string content, fin;
+    for (const auto& e : ev) {
+      if (e["choices"].size() == 0) continue;
+      const json::Value& d = e["choices"][0]["delta"];
+      content += d["content"].as_string();
+      if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+    }
+    CHECK_EQ(content, std::string("alive"));
+    CHECK_EQ(fin, std::string("stop"));
+  }
+
   srv.stop();
 
-  // 10. EchoBackend parity check (runs hermetically with synthetic tokenizer)
+  // 14. EchoBackend parity & streaming DSML stop-string check (runs hermetically with synthetic tokenizer)
   {
     server::EchoBackend echo(tk);
     server::ServerConfig ecfg;
@@ -1555,6 +1871,26 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK_EQ(j["choices"][0]["message"]["content"].str(), text);
     CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].str(), std::string(""));
     CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+
+    // Streaming stop string spanning DSML tool-call marker on EchoBackend
+    {
+      json::Value rqe = make_chat_req("Hello XYZ\n\n<｜DSML｜ calls>END", "chat", true);
+      rqe.set("stop", json::Value("XYZ\n\n<｜DSML｜ calls>END"));
+      Resp re = http_req(eport, "POST", "/v1/chat/completions", rqe.dump());
+      CHECK_EQ(re.status, 200);
+      bool done = false;
+      auto ev = parse_sse(re.body, &done);
+      CHECK(done);
+      std::string content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(content, std::string("Hello "));
+      CHECK_EQ(fin, std::string("stop"));
+    }
 
     // Invalid JSON and invalid role -> 400
     CHECK_EQ(http_req(eport, "POST", "/v1/chat/completions", "{bad").status, 400);
@@ -1780,6 +2116,69 @@ void test_multimodal_guards(const tok::Tokenizer& tk) {
   }
 }
 
+void test_absolute_form_targets(const tok::Tokenizer& tk) {
+  MockBackend be(tk, "abs-model");
+  be.set_reply_text("hello from proxy");
+
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.ui_path = "";
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  int port = srv.port();
+  CHECK(port > 0);
+  const std::string authority = "127.0.0.1:" + std::to_string(port);
+
+  // Absolute-form /health -> 200
+  {
+    Resp r = http_req(port, "GET", "http://" + authority + "/health");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(json::parse_or_null(r.body)["status"].str(), std::string("ok"));
+  }
+
+  // Absolute-form /v1/models?foo=bar (https scheme) -> 200
+  {
+    Resp r = http_req(port, "GET", "https://" + authority + "/v1/models?foo=bar");
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK_EQ(j["object"].str(), std::string("list"));
+    CHECK(j["data"].is_array() && j["data"].size() == 1);
+    CHECK_EQ(j["data"][0]["id"].str(), std::string("abs-model"));
+  }
+
+  // Absolute-form /v1/chat/completions (mixed-case scheme) -> 200
+  {
+    std::string body = make_chat_req("hi").dump();
+    Resp r = http_req(port, "POST", "HTTP://" + authority + "/v1/chat/completions", body);
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK(j["choices"].is_array() && j["choices"].size() == 1);
+    CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("hello from proxy"));
+  }
+
+  // Malformed absolute-form targets (including userinfo, bad port, malformed IPv6) -> 400
+  const std::vector<std::string> bad_targets = {
+      "http:///health",
+      "http://",
+      "ftp://" + authority + "/health",
+      "http:/health",
+      "http://user@" + authority + "/health",
+      "http://127.0.0.1:99999/health",
+      "http://127.0.0.1:badport/health",
+      "http://[::1/health",
+      "http://[invalid]/health",
+  };
+  for (const auto& target : bad_targets) {
+    Resp r = http_req(port, "GET", target);
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("invalid request target") != std::string::npos);
+  }
+
+  srv.stop();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Area 7: HTTP/1.0 unchunked SSE vs HTTP/1.1 chunked SSE framing
 // ---------------------------------------------------------------------------------------------------------------
@@ -1985,6 +2384,108 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 8: HTTP JSON parse caps (/v1/chat/completions, /tokenize, /v1/completions)
+// ---------------------------------------------------------------------------------------------------------------
+void test_json_parse_caps(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("ok");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto make_int_array = [](size_t n) {
+    std::string s;
+    s.reserve(n * 2 + 2);
+    s += '[';
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += '2';
+    }
+    s += ']';
+    return s;
+  };
+  auto make_many_keys = [](size_t n, const std::string& extra_fields) {
+    std::string s = "{";
+    if (!extra_fields.empty()) {
+      s += extra_fields;
+      s += ',';
+    }
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += "\"k" + std::to_string(i) + "\":0";
+    }
+    s += '}';
+    return s;
+  };
+
+  // /v1/chat/completions: reject > 65536 nodes and > 4096 keys with 400 before backend generation
+  {
+    std::string too_many_nodes =
+        std::string(R"({"messages":[{"role":"user","content":"hi"}],"extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    std::string too_many_keys = make_many_keys(4097, R"("messages":[{"role":"user","content":"hi"}])");
+    Resp r2 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/chat/completions",
+                         R"({"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /tokenize: reject > 65536 nodes and > 4096 keys with 400, accept valid payload with 200
+  {
+    std::string too_many_nodes =
+        std::string(R"({"content":"hi","extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/tokenize", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_keys = make_many_keys(4097, R"("content":"hi")");
+    Resp r2 = http_req(srv.port(), "POST", "/tokenize", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/tokenize", R"({"content":"hello"})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /v1/completions: reject > 4096 keys and > scaled max_nodes (ctx=131072 -> budget 135168) with 400,
+  // while allowing legitimate token-ID prompt arrays > 65536 elements.
+  {
+    std::string too_many_keys = make_many_keys(4097, R"("prompt":"hi")");
+    Resp r1 = http_req(srv.port(), "POST", "/v1/completions", too_many_keys);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_nodes = std::string(R"({"prompt":)") + make_int_array(136000) + "}";
+    Resp r2 = http_req(srv.port(), "POST", "/v1/completions", too_many_nodes);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string valid_tokens = std::string(R"({"prompt":)") + make_int_array(70000) + R"(,"max_tokens":4})";
+    Resp r_toks = http_req(srv.port(), "POST", "/v1/completions", valid_tokens);
+    CHECK_EQ(r_toks.status, 200);
+    CHECK_EQ(be.call_count, 2);
+    CHECK_EQ(be.last_prompt.size(), (size_t)70000);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/completions", R"({"prompt":"hello","max_tokens":4})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 3);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1992,11 +2493,13 @@ int main() {
   auto tk = make_synth_tokenizer();
   test_read_request_and_keepalive(*tk);
   test_routes_and_verbs(*tk);
+  test_absolute_form_targets(*tk);
   test_parse_params_and_stop(*tk);
   test_chat_streaming_and_protocol(*tk);
   test_completions_validation(*tk);
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
+  test_json_parse_caps(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
