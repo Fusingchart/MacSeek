@@ -484,7 +484,8 @@ static const char* status_text(int code) {
 static bool send_response(int fd, int code, const std::string& body, bool keep_alive,
                           const std::string& cors_hdrs = "", int timeout_ms = -1,
                           const std::string& extra_hdrs = "",
-                          const char* ctype = "application/json") {
+                          const char* ctype = "application/json",
+                          bool send_body = true) {
   std::string h = "HTTP/1.1 " + std::to_string(code) + " " + status_text(code) + "\r\n";
   h += std::string("Content-Type: ") + ctype + "\r\n";
   h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -492,7 +493,8 @@ static bool send_response(int fd, int code, const std::string& body, bool keep_a
   h += extra_hdrs;
   h += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   h += "\r\n";
-  return send_str(fd, h, timeout_ms) && send_str(fd, body, timeout_ms);
+  if (!send_str(fd, h, timeout_ms)) return false;
+  return !send_body || send_str(fd, body, timeout_ms);
 }
 
 static std::string error_json(const std::string& msg, const char* type = "invalid_request_error",
@@ -1032,18 +1034,98 @@ void Server::worker_loop() {
 }
 
 void Server::accept_loop() {
+  struct PendingReject {
+    int fd = -1;
+    size_t offset = 0;
+    SteadyClock::time_point deadline{};
+  };
+
+  const std::string reject_body = error_json("server busy: max connections reached", "server_error");
+  std::string reject_resp = "HTTP/1.1 503 " + std::string(status_text(503)) + "\r\n";
+  reject_resp += "Content-Type: application/json\r\n";
+  reject_resp += "Content-Length: " + std::to_string(reject_body.size()) + "\r\n";
+  reject_resp += "Connection: close\r\n";
+  reject_resp += "\r\n";
+  reject_resp += reject_body;
+
+  const int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
+  const int nb_send_flags = send_flags(true);
+
+  // Attempt one non-blocking ::send (retrying only EINTR). Returns true if more bytes remain
+  // and the socket should wait for POLLOUT; returns false if complete or a fatal error occurred.
+  auto advance_reject = [&](int fd, size_t& offset) -> bool {
+    while (offset < reject_resp.size()) {
+      ssize_t k = ::send(fd, reject_resp.data() + offset, reject_resp.size() - offset, nb_send_flags);
+      if (k > 0) {
+        offset += (size_t)k;
+        return offset < reject_resp.size();
+      }
+      if (k == 0) return false;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+      return false;
+    }
+    return false;
+  };
+
+  std::vector<PendingReject> pending_rejects;
+  struct PendingRejectGuard {
+    std::vector<PendingReject>& list;
+    ~PendingRejectGuard() {
+      for (const auto& pr : list) {
+        if (pr.fd >= 0) ::close(pr.fd);
+      }
+      list.clear();
+    }
+  } pending_guard{pending_rejects};
+
+  std::vector<struct pollfd> pfds;
   while (!stopping_.load(std::memory_order_relaxed)) {
-    struct pollfd pfds[2]{};
-    pfds[0].fd = listen_fd_;
-    pfds[0].events = POLLIN;
-    pfds[1].fd = wake_pipe_[0];
-    pfds[1].events = POLLIN;
-    int rc = ::poll(pfds, 2, -1);
+    pfds.clear();
+    pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+    pfds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
+    int poll_to = -1;
+    if (!pending_rejects.empty()) {
+      for (const auto& pr : pending_rejects) {
+        const int rem = remaining_ms(pr.deadline);
+        poll_to = (poll_to < 0) ? rem : std::min(poll_to, rem);
+        pfds.push_back(pollfd{pr.fd, POLLOUT, 0});
+      }
+    }
+    int rc = ::poll(pfds.data(), (nfds_t)pfds.size(), poll_to);
     if (rc < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
+
+    if (!pending_rejects.empty()) {
+      const auto now = SteadyClock::now();
+      size_t keep = 0;
+      for (size_t i = 0; i < pending_rejects.size(); i++) {
+        auto& pr = pending_rejects[i];
+        const short revents = pfds[2 + i].revents;
+        bool close_now = false;
+        if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          close_now = true;
+        } else {
+          const bool expired = now >= pr.deadline;
+          if ((revents & POLLOUT) || expired) {
+            if (!advance_reject(pr.fd, pr.offset) || expired) {
+              close_now = true;
+            }
+          }
+        }
+        if (close_now) {
+          ::close(pr.fd);
+        } else {
+          if (keep != i) pending_rejects[keep] = pr;
+          keep++;
+        }
+      }
+      pending_rejects.resize(keep);
+    }
+
     if (!(pfds[0].revents & POLLIN)) continue;
 
     while (!stopping_.load(std::memory_order_relaxed)) {
@@ -1080,11 +1162,14 @@ void Server::accept_loop() {
         pool_cv_.notify_one();
       } else {
         if (!stopping_.load(std::memory_order_relaxed)) {
-          int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
-          send_response(fd, 503, error_json("server busy: max connections reached", "server_error"),
-                        false, "", reject_to);
+          size_t offset = 0;
+          if (advance_reject(fd, offset) && (int)pending_rejects.size() < max_conns_) {
+            pending_rejects.push_back(
+                PendingReject{fd, offset, SteadyClock::now() + std::chrono::milliseconds(reject_to)});
+            fd = -1;
+          }
         }
-        ::close(fd);
+        if (fd >= 0) ::close(fd);
       }
     }
   }
@@ -1113,7 +1198,8 @@ void Server::serve_conn(int fd) {
       if (err_kind == ReadError::Timeout) code = 408;
       else if (err_kind == ReadError::TooLarge && status == 0) code = 413;
       if (!err.empty()) {
-        send_response(fd, code, error_json(err), false, "", cfg_.write_timeout_ms);
+        const bool send_body = (rq.method != "HEAD");
+        send_response(fd, code, error_json(err), false, "", cfg_.write_timeout_ms, "", "application/json", send_body);
       }
       return;
     }
@@ -1130,6 +1216,10 @@ void Server::serve_conn(int fd) {
 
 bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
   const int wto = cfg_.write_timeout_ms;
+  const bool send_body = (rq.method != "HEAD");
+  const bool is_get_or_head = (rq.method == "GET" || rq.method == "HEAD");
+  static constexpr const char* kAllowGetHead = "Allow: GET, HEAD, OPTIONS\r\n";
+  static constexpr const char* kAllowPost = "Allow: POST, OPTIONS\r\n";
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
     const std::string req_hdrs = rq.header("access-control-request-headers");
@@ -1139,21 +1229,33 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
   }
   const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
   if (rq.path == "/health" || rq.path == "/v1/health") {
-    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
+    return send_response(fd, 200, "{\"status\": \"ok\"}", keep_alive, cors_hdrs, wto, "", "application/json",
+                         send_body);
   }
-  if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
+  if (rq.path == "/" || rq.path == "/index.html") {
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     std::string html;
     std::string ui_err;
     switch (read_ui_file(cfg_.ui_path, cfg_.max_ui_bytes, html, &ui_err)) {
       case UiReadResult::Ok:
         return send_response(fd, 200, html, keep_alive, cors_hdrs, wto, "Cache-Control: no-store\r\n",
-                             "text/html; charset=utf-8");
+                             "text/html; charset=utf-8", send_body);
       case UiReadResult::NotFound:
-        return send_response(fd, 404, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 404, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
       case UiReadResult::TooLarge:
-        return send_response(fd, 413, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 413, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
       case UiReadResult::Invalid:
-        return send_response(fd, 500, error_json(ui_err), keep_alive, cors_hdrs, wto);
+        return send_response(fd, 500, error_json(ui_err), keep_alive, cors_hdrs, wto, "", "application/json",
+                             send_body);
     }
   }
   if (!cfg_.api_key.empty()) {
@@ -1164,13 +1266,21 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
     }
     if (!authorized) {
       return send_response(fd, 401, error_json("missing or invalid API key", "authentication_error"), keep_alive,
-                           cors_hdrs, wto, "WWW-Authenticate: Bearer\r\n");
+                           cors_hdrs, wto, "WWW-Authenticate: Bearer\r\n", "application/json", send_body);
     }
   }
   if (rq.path == "/v1/stats" || rq.path == "/stats") {
-    return send_response(fd, 200, be_.status_json(), keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
+    return send_response(fd, 200, be_.status_json(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/props" || rq.path == "/v1/props") {
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     const BackendCapabilities cap = be_.capabilities();
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
@@ -1208,10 +1318,13 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
         if (!r.has(kv.first)) r.set(kv.first, std::move(kv.second));
       }
     }
-    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {
-    if (rq.method != "GET") return send_response(fd, 405, error_json("use GET"), keep_alive, cors_hdrs, wto);
+    if (!is_get_or_head) {
+      return send_response(fd, 405, error_json("use GET or HEAD"), keep_alive, cors_hdrs, wto, kAllowGetHead,
+                           "application/json", send_body);
+    }
     Value m = Value::object();
     m.set("id", Value(cfg_.model_name));
     m.set("object", Value("model"));
@@ -1222,21 +1335,31 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
     Value r = Value::object();
     r.set("object", Value("list"));
     r.set("data", std::move(data));
-    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto, "", "application/json", send_body);
   }
   if (rq.path == "/v1/tokenize" || rq.path == "/tokenize") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_tokenize(fd, rq, keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_chat(fd, rq, keep_alive, cors_hdrs);
   }
   if (rq.path == "/v1/completions" || rq.path == "/completions") {
-    if (rq.method != "POST") return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto);
+    if (rq.method != "POST") {
+      return send_response(fd, 405, error_json("use POST"), keep_alive, cors_hdrs, wto, kAllowPost,
+                           "application/json", send_body);
+    }
     return handle_completion(fd, rq, keep_alive, cors_hdrs);
   }
-  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, cors_hdrs, wto);
+  return send_response(fd, 404, error_json("not found: " + rq.path), keep_alive, cors_hdrs, wto, "",
+                       "application/json", send_body);
 }
 
 namespace {
