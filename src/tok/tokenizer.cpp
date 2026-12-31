@@ -7,6 +7,7 @@
 #include <cstring>
 #include <queue>
 #include <random>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -272,6 +273,12 @@ struct Tokenizer::Impl {
     for (int32_t i = 0; i >= 0; i = sy[i].next) out.push_back(sy[i].id);
   }
 
+  // ---- special-token partition fragment ----
+  struct Frag {
+    size_t off, len;
+    int32_t id;  // -1 = raw text
+  };
+
   // ---- pre-tokenizer + BPE over one raw fragment ----
   struct Scratch {
     std::vector<uint32_t> off;  // byte offset of codepoint i (size n+1)
@@ -280,6 +287,7 @@ struct Tokenizer::Impl {
     std::string sanitized;
     std::unordered_map<std::string_view, std::pair<uint32_t, uint32_t>, StrHash> cache;  // piece -> (start,len) in ids_store
     std::vector<int32_t> ids_store;
+    std::vector<Frag> frags;
     Scratch() : cache(0, StrHash(next_hash_seed())) {}
   };
 
@@ -419,15 +427,15 @@ struct Tokenizer::Impl {
     return sc.sanitized;
   }
 
-  void encode_raw(std::string_view frag, std::vector<int32_t>& out, Scratch& sc) const {
+  void encode_raw(std::string_view frag, std::vector<int32_t>& out, Scratch& sc, bool use_cache) const {
     if (frag.empty()) return;
     static constexpr size_t kMaxBpePieceBytes = 4096;
     static constexpr size_t kMaxCacheEntries = 65536;
     std::string_view text = sanitize(frag, sc);
-    // NB: if sanitized, `text` points into sc.sanitized; cached views must not outlive it -> clear cache then.
+    // NB: if sanitized, `text` points into sc.sanitized; cached views must not outlive it -> skip cache then.
     const bool tmp = text.data() != frag.data();
     pretok(text, sc, [&](std::string_view piece) {
-      if (piece.size() <= 48 && !tmp) {
+      if (use_cache && piece.size() <= 48 && !tmp) {
         auto it = sc.cache.find(piece);
         if (it != sc.cache.end()) {
           out.insert(out.end(), sc.ids_store.begin() + it->second.first,
@@ -462,10 +470,6 @@ struct Tokenizer::Impl {
   }
 
   // ---- special-token partition ----
-  struct Frag {
-    size_t off, len;
-    int32_t id;  // -1 = raw text
-  };
   void partition(std::string_view text, bool parse_special, std::vector<Frag>& frags) const {
     struct Occ { int32_t rank; uint32_t pos; uint32_t len; int32_t id; };
     std::vector<Occ> occ;
@@ -492,26 +496,50 @@ struct Tokenizer::Impl {
     std::sort(occ.begin(), occ.end(), [](const Occ& a, const Occ& b) {
       return a.rank < b.rank || (a.rank == b.rank && a.pos < b.pos);
     });
-    // accept greedily in priority order if not overlapping an accepted interval
-    std::vector<Occ> acc;
-    std::vector<uint8_t> covered;
-    covered.assign(n, 0);
-    for (const Occ& o : occ) {
-      bool free = true;
-      for (uint32_t k = 0; k < o.len; k++)
-        if (covered[o.pos + k]) { free = false; break; }
-      if (!free) continue;
-      memset(&covered[o.pos], 1, o.len);
-      acc.push_back(o);
+    // Accept greedily in priority order if not overlapping an accepted interval.
+    // Accepted intervals are maintained in ascending `pos` order (non-overlapping, len >= 1),
+    // so checking only `lower_bound(o.pos)` and its predecessor is exact.
+    auto emit_frags = [&](const auto& acc) {
+      size_t cur = 0;
+      for (const Occ& o : acc) {
+        if (o.pos > cur) frags.push_back(Frag{cur, o.pos - cur, -1});
+        frags.push_back(Frag{o.pos, o.len, o.id});
+        cur = (size_t)o.pos + o.len;
+      }
+      if (cur < n) frags.push_back(Frag{cur, n - cur, -1});
+    };
+    if (occ.size() <= 64) {
+      std::vector<Occ> acc;
+      acc.reserve(occ.size());
+      for (const Occ& o : occ) {
+        const size_t o_end = (size_t)o.pos + o.len;
+        auto it = std::lower_bound(acc.begin(), acc.end(), o.pos,
+                                   [](const Occ& a, uint32_t p) { return a.pos < p; });
+        if (it != acc.end() && (size_t)it->pos < o_end) continue;
+        if (it != acc.begin()) {
+          auto prev = std::prev(it);
+          if ((size_t)prev->pos + prev->len > o.pos) continue;
+        }
+        acc.insert(it, o);
+      }
+      emit_frags(acc);
+    } else {
+      struct ByPos {
+        bool operator()(const Occ& a, const Occ& b) const { return a.pos < b.pos; }
+      };
+      std::set<Occ, ByPos> acc;
+      for (const Occ& o : occ) {
+        const size_t o_end = (size_t)o.pos + o.len;
+        auto it = acc.lower_bound(o);
+        if (it != acc.end() && (size_t)it->pos < o_end) continue;
+        if (it != acc.begin()) {
+          auto prev = std::prev(it);
+          if ((size_t)prev->pos + prev->len > o.pos) continue;
+        }
+        acc.insert(it, o);
+      }
+      emit_frags(acc);
     }
-    std::sort(acc.begin(), acc.end(), [](const Occ& a, const Occ& b) { return a.pos < b.pos; });
-    size_t cur = 0;
-    for (const Occ& o : acc) {
-      if (o.pos > cur) frags.push_back(Frag{cur, o.pos - cur, -1});
-      frags.push_back(Frag{o.pos, o.len, o.id});
-      cur = o.pos + o.len;
-    }
-    if (cur < n) frags.push_back(Frag{cur, n - cur, -1});
   }
 };
 
@@ -690,14 +718,40 @@ bool Tokenizer::init(VocabData data, std::string* err) {
 
 void Tokenizer::encode_append(std::string_view text, std::vector<int32_t>& out, bool parse_special) const {
   if (text.empty()) return;
-  std::vector<Impl::Frag> frags;
-  d_->partition(text, parse_special, frags);
-  Impl::Scratch sc;
-  sc.cache.reserve(4096);
+  static constexpr size_t kMaxScratchVecCap = 16384;
+  static constexpr size_t kMaxScratchStrCap = 16384;
+  static constexpr size_t kMaxScratchFragsCap = 1024;
+  static constexpr size_t kMaxScratchCacheBuckets = 8192;
+  thread_local Impl::Scratch sc;
+  struct ScratchGuard {
+    Impl::Scratch& sc;
+    ~ScratchGuard() {
+      sc.cache.clear();
+      sc.ids_store.clear();
+      sc.frags.clear();
+      sc.sanitized.clear();
+      if (sc.off.capacity() > kMaxScratchVecCap) std::vector<uint32_t>().swap(sc.off);
+      if (sc.cls.capacity() > kMaxScratchVecCap) std::vector<uint8_t>().swap(sc.cls);
+      if (sc.cps.capacity() > kMaxScratchVecCap) std::vector<uint32_t>().swap(sc.cps);
+      if (sc.ids_store.capacity() > kMaxScratchVecCap) std::vector<int32_t>().swap(sc.ids_store);
+      if (sc.sanitized.capacity() > kMaxScratchStrCap) std::string().swap(sc.sanitized);
+      if (sc.frags.capacity() > kMaxScratchFragsCap) std::vector<Impl::Frag>().swap(sc.frags);
+      if (sc.cache.bucket_count() > kMaxScratchCacheBuckets) {
+        sc.cache = decltype(sc.cache)(0, StrHash(next_hash_seed()));
+      }
+    }
+  } guard{sc};
+
+  d_->partition(text, parse_special, sc.frags);
+  const bool use_cache = text.size() >= 512;
+  if (use_cache) {
+    const size_t target = std::clamp<size_t>(text.size() / 16, 64, 4096);
+    if (sc.cache.bucket_count() < target) sc.cache.reserve(target);
+  }
   out.reserve(out.size() + text.size() / 3);
-  for (const auto& f : frags) {
+  for (const auto& f : sc.frags) {
     if (f.id >= 0) out.push_back(f.id);
-    else d_->encode_raw(text.substr(f.off, f.len), out, sc);
+    else d_->encode_raw(text.substr(f.off, f.len), out, sc, use_cache);
   }
 }
 
