@@ -495,6 +495,90 @@ void test_edge_cases() {
     CHECK(t_got == t_ref);
     CHECK(t_got >= 0 && t_got < 16);
   }
+
+  // 5. Extreme repetition_penalty (underflows to 0.0f or overflows to +INFINITY) with ignore_eos:
+  //    must not produce NaN or +INFINITY logits, and must keep EOG logits at -INFINITY.
+  for (double extreme_rp : {1e-50, 1e39}) {
+    sample::CpuSampler sampler(V, {0});
+    server::GenParams p;
+    p.temperature = 0.0;
+    p.ignore_eos = true;
+    p.repetition_penalty = extreme_rp;
+    p.repeat_last_n = 16;
+    sampler.begin_request({0, 1, 2, 3}, p);
+
+    std::vector<float> lg(V, -1.0f);
+    lg[0] = 5.0f;   // EOG token -> ignore_eos sets to -INFINITY
+    lg[1] = 2.0f;   // positive seen token
+    lg[2] = 0.0f;   // zero seen token
+    lg[3] = -2.0f;  // negative seen token
+    lg[4] = 3.0f;   // unseen highest token
+
+    std::mt19937_64 rng(66);
+    int32_t tok = sampler.sample(lg, p, rng);
+    CHECK(std::isinf(lg[0]) && lg[0] < 0.0f);
+    CHECK(std::isfinite(lg[1]) && lg[1] == 2.0f);
+    CHECK(std::isfinite(lg[2]) && lg[2] == 0.0f);
+    CHECK(std::isfinite(lg[3]) && lg[3] == -2.0f);
+    CHECK(tok == 4);
+  }
+
+  // 6. Normal repetition_penalty with ignore_eos and EOG in rep_active_: EOG must stay -INFINITY.
+  {
+    sample::CpuSampler sampler(V, {0});
+    server::GenParams p;
+    p.temperature = 0.0;
+    p.ignore_eos = true;
+    p.repetition_penalty = 1.5;
+    p.repeat_last_n = 16;
+    sampler.begin_request({0, 1}, p);
+
+    std::vector<float> lg(V, -1.0f);
+    lg[0] = 5.0f;
+    lg[1] = 3.0f;
+    lg[2] = 2.5f;
+
+    std::mt19937_64 rng(67);
+    int32_t tok = sampler.sample(lg, p, rng);
+    CHECK(std::isinf(lg[0]) && lg[0] < 0.0f);
+    CHECK(lg[1] == 2.0f);
+    CHECK(tok == 2);
+  }
+
+  // 7. sample_logits_cpu when lg[0] is NaN: must select max non-NaN logit instead of locking to token 0.
+  {
+    std::vector<float> lg(V, -2.0f);
+    lg[0] = NAN;
+    lg[1] = -INFINITY;
+    lg[5] = 4.25f;
+    lg[9] = NAN;
+
+    std::vector<std::pair<float, int32_t>> cand;
+    std::vector<float> probs;
+    std::mt19937_64 rng(68);
+
+    // Greedy
+    server::GenParams p_greedy;
+    p_greedy.temperature = 0.0;
+    CHECK(sample::sample_logits_cpu(lg.data(), V, p_greedy, rng, cand, probs) == 5);
+
+    // Stochastic (untruncated and truncated)
+    server::GenParams p_stoch;
+    p_stoch.temperature = 0.8;
+    p_stoch.top_p = 1.0;
+    p_stoch.top_k = 0;
+    for (int i = 0; i < 16; i++) {
+      int32_t tok = sample::sample_logits_cpu(lg.data(), V, p_stoch, rng, cand, probs);
+      CHECK(tok != 0 && tok != 1 && tok != 9);
+    }
+
+    p_stoch.top_k = 4;
+    p_stoch.top_p = 0.9;
+    for (int i = 0; i < 16; i++) {
+      int32_t tok = sample::sample_logits_cpu(lg.data(), V, p_stoch, rng, cand, probs);
+      CHECK(tok != 0 && tok != 1 && tok != 9);
+    }
+  }
 }
 
 void test_full_vocab_exact_expansion_with_penalties() {

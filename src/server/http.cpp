@@ -1198,7 +1198,8 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   if (rp && !rp->is_null()) {
     if (!rp->is_number()) return fail("repetition_penalty must be a positive finite number");
     const double d = rp->as_double();
-    if (!std::isfinite(d) || d <= 0.0) return fail("repetition_penalty must be > 0");
+    if (!std::isfinite(d) || d < 0.01 || d > 100.0)
+      return fail("repetition_penalty out of valid range");
     p.repetition_penalty = d;
   }
 
