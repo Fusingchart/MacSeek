@@ -150,6 +150,13 @@ int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p
   for (int i = 1; i < vocab; i++) {
     if (lg[i] > lg[best]) best = i;
   }
+  if (std::isnan(lg[best])) {
+    int found = -1;
+    for (int i = 0; i < vocab; i++) {
+      if (!std::isnan(lg[i]) && (found < 0 || lg[i] > lg[found])) found = i;
+    }
+    if (found >= 0) best = found;
+  }
   if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
 
   const double inv_t = 1.0 / p.temperature;
@@ -381,9 +388,11 @@ void CpuSampler::apply_penalties(float* lg, int vocab, const server::GenParams& 
   if (std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 &&
       p.repetition_penalty != 1.0 && (p.repeat_last_n > 0 || p.repeat_last_n == -1)) {
     const float rp = (float)p.repetition_penalty;
-    for (int32_t id : rep_active_) {
-      if (id >= 0 && id < vocab) {
-        lg[id] = lg[id] > 0 ? lg[id] / rp : lg[id] * rp;
+    if (std::isfinite(rp) && rp > 0.0f && rp != 1.0f) {
+      for (int32_t id : rep_active_) {
+        if (id >= 0 && id < vocab && std::isfinite(lg[id])) {
+          lg[id] = lg[id] > 0 ? lg[id] / rp : lg[id] * rp;
+        }
       }
     }
   }

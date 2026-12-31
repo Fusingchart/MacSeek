@@ -797,6 +797,23 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     CHECK_NEAR(be.last_params.repetition_penalty, 1.25, 1e-9);
   }
 
+  // 3b. repetition_penalty and repeat_penalty bounds [0.01, 100.0]
+  for (const char* key : {"repetition_penalty", "repeat_penalty"}) {
+    for (double bad_val : {1e-50, 1e39, 0.009, 100.1}) {
+      json::Value rq = make_chat_req("hi");
+      rq.set(key, json::Value(bad_val));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 400);
+    }
+    for (double ok_val : {0.01, 100.0}) {
+      json::Value rq = make_chat_req("hi");
+      rq.set(key, json::Value(ok_val));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      CHECK_NEAR(be.last_params.repetition_penalty, ok_val, 1e-9);
+    }
+  }
+
   // 4. Array stop with empty-string filtering ("" must be ignored, earliest matching non-empty stop wins)
   {
     json::Value rq = make_chat_req("hi");

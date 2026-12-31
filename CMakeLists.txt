@@ -94,9 +94,8 @@ if(MACSEEK_BUILD_METAL)
   file(GLOB_RECURSE METAL_LIB_SRCS CONFIGURE_DEPENDS
     ${CMAKE_SOURCE_DIR}/src/core/*.mm
     ${CMAKE_SOURCE_DIR}/src/store/*.mm
-    ${CMAKE_SOURCE_DIR}/src/kernels/*.cpp ${CMAKE_SOURCE_DIR}/src/kernels/*.mm
+    ${CMAKE_SOURCE_DIR}/src/kernels/*.mm
     ${CMAKE_SOURCE_DIR}/src/model/*.mm
-    ${CMAKE_SOURCE_DIR}/src/sample/*.mm
     ${CMAKE_SOURCE_DIR}/src/server/*.mm)
   list(APPEND METAL_LIB_SRCS ${CMAKE_SOURCE_DIR}/src/store/weights.cpp)
   add_library(macseek_lib STATIC ${METAL_LIB_SRCS})

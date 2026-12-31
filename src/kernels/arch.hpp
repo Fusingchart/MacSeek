@@ -8,11 +8,9 @@
 
 namespace ms::arch {
 
-constexpr int kDim = 5120, kHc = 4, kHcDim = 20480, kMix = 24;
+constexpr int kDim = 5120, kMix = 24;
 constexpr int kExperts = 384, kTopK = 6;
 constexpr int kVocab = 129280;
-constexpr int kEngramRows = 24, kEngramRowVals = 256, kEngramRowBytes = 144, kEngramKv = 25600;
-constexpr int kEmbedRowBytes = 4200;   // Q6_K row of 5120
 constexpr float kNormEps = 1e-20f, kHcEps = 1e-6f, kRouteScale = 1.5f, kEngramClamp = 1e-6f;
 constexpr int kSinkhornIters = 20;
 constexpr int kSampleK = 64;           // top-k returned by encode_topk (max)
