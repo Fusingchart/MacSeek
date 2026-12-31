@@ -47,7 +47,7 @@ void quantize_q8_0_row(const float* src, uint8_t* dst, int cols) {
     float amax = 0.f;
     for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
     float d = amax / 127.0f;
-    __fp16 dh = (__fp16)d;
+    _Float16 dh = (_Float16)d;
     float d_eff = (float)dh;
     float id = d_eff != 0.f ? 1.0f / d_eff : 0.f;
     uint8_t* blk = dst + b * 34;
@@ -72,12 +72,12 @@ int main() {
 
   std::vector<float> w_f32(NEL);
   std::vector<uint16_t> w_bf16_ref(NEL);
-  std::vector<__fp16> w_f16(NEL);
+  std::vector<_Float16> w_f16(NEL);
   std::vector<uint8_t> w_q8((size_t)R * (C / 32) * 34);
   for (int i = 0; i < NEL; i++) {
     w_f32[i] = next_f(0.25f);
     w_bf16_ref[i] = f32_to_bf16(w_f32[i]);
-    w_f16[i] = (__fp16)w_f32[i];
+    w_f16[i] = (_Float16)w_f32[i];
   }
   for (int r = 0; r < R; r++) {
     quantize_q8_0_row(w_f32.data() + r * C, w_q8.data() + (size_t)r * (C / 32) * 34, C);
@@ -155,7 +155,7 @@ int main() {
     }
 
     // Build a query aligned with the compressed index key of kNeedlePos at decode pos = N
-    const __fp16* ik_ref = (const __fp16*)st_ref.ikey[3].cpu();
+    const _Float16* ik_ref = (const _Float16*)st_ref.ikey[3].cpu();
     float* iq = (float*)b_iq.cpu();
     float* iw = (float*)b_iw.cpu();
     // Apply inverse RoPE at kNeedlePos / pos=N isn't even needed for non-rotary dims 64..127 (kRD = 64, dims 64..127 are unrotated!)
