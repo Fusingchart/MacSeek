@@ -14,10 +14,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -155,7 +157,7 @@ int main() {
     CHECK(c.contains(0, 2) && c.contains(0, 3), "slots evicted while GPU command in flight");
     gate.signaledValue = 1;
     [cb waitUntilCompleted];
-    usleep(20000);   // completion handler runs on a Metal thread
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // completion handler runs on a Metal thread
     for (int i = 0; i < 120; i++) one(c, 0, 4 + (i % 28));
     CHECK(!c.contains(0, 2) || !c.contains(0, 3), "slots never released after GPU completion");
   }
