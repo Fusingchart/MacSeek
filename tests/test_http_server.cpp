@@ -653,6 +653,191 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: /v1/tokenize & /tokenize prompt byte limits and direct token ID serialization
+// ---------------------------------------------------------------------------------------------------------------
+class FixedContextBackend : public server::EchoBackend {
+ public:
+  FixedContextBackend(const tok::Tokenizer& tk, int max_ctx) : server::EchoBackend(tk), max_ctx_(max_ctx) {}
+  int max_context() const override { return max_ctx_; }
+
+ private:
+  int max_ctx_ = 0;
+};
+
+void test_tokenize_limits_and_serialization(const tok::Tokenizer& tk) {
+  // Part A: max_context() > 0 -> prompt_byte_limit() = min(max_body_bytes, max_ctx * 32)
+  {
+    constexpr int kMaxCtx = 16;  // limit = 512 bytes
+    constexpr size_t kLimit = (size_t)kMaxCtx * 32;
+    FixedContextBackend be(tk, kMaxCtx);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 4u << 20;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // Preserved HTTP 400 validation errors
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{bad").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{}").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", R"({"content":123})").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize",
+                      R"({"content":"a","messages":[{"role":"user","content":"a"}]})")
+                 .status,
+             400);
+
+    // Oversized content -> HTTP 413 with standard error_json format on both /v1/tokenize and /tokenize
+    {
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(std::string(kLimit + 1, 'a')));
+      req.set("return_tokens", json::Value(true));
+      for (const char* path : {"/v1/tokenize", "/tokenize"}) {
+        Resp r = http_req(port, "POST", path, req.dump());
+        CHECK_EQ(r.status, 413);
+        json::Value j;
+        std::string jerr;
+        CHECK(json::parse(r.body, j, &jerr));
+        CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+        CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+      }
+    }
+
+    // Content exactly at prompt_byte_limit() -> HTTP 200 with exact token ID parity
+    {
+      const std::string exact(kLimit, 'b');
+      const auto expected = tk.encode(exact, true, false);
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(exact));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), 0LL);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // Oversized messages (formatted prompt > max_prompt) -> HTTP 413
+    {
+      json::Value msg = json::Value::object();
+      msg.set("role", json::Value("user"));
+      msg.set("content", json::Value(std::string(kLimit + 1, 'c')));
+      json::Value msgs = json::Value::array();
+      msgs.push_back(std::move(msg));
+      json::Value req = json::Value::object();
+      req.set("messages", std::move(msgs));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 413);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+    }
+
+    // return_tokens: true with mixed text & special token -> exact JSON & token ID parity
+    {
+      const std::string text = "hello <think> world!";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/tokenize",
+                        R"({"content":"hello <think> world!","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(),
+               std::max<long long>(0, (long long)kMaxCtx - (long long)expected.size()));
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // return_tokens: false omits "tokens" key
+    {
+      const std::string text = "hello";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"hello","return_tokens":false})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx - (long long)expected.size());
+      CHECK(j.find("tokens") == nullptr);
+    }
+
+    // Empty input with return_tokens: true emits "tokens": []
+    {
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      CHECK(r.body.find("\"tokens\": []") != std::string::npos);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), 0LL);
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), (size_t)0);
+    }
+
+    srv.stop();
+  }
+
+  // Part B: max_context() <= 0 falls back to cfg_.max_prompt_bytes
+  {
+    server::EchoBackend be(tk);  // max_context() == 0
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 128;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // 129 bytes > cfg.max_prompt_bytes (128) -> HTTP 413
+    json::Value over = json::Value::object();
+    over.set("content", json::Value(std::string(129, 'x')));
+    Resp r_over = http_req(port, "POST", "/v1/tokenize", over.dump());
+    CHECK_EQ(r_over.status, 413);
+
+    // 128 bytes == cfg.max_prompt_bytes -> HTTP 200, context_max == 0, remaining == 0
+    json::Value ok = json::Value::object();
+    ok.set("content", json::Value(std::string(128, 'x')));
+    ok.set("return_tokens", json::Value(true));
+    Resp r_ok = http_req(port, "POST", "/v1/tokenize", ok.dump());
+    CHECK_EQ(r_ok.status, 200);
+    json::Value j;
+    std::string jerr;
+    CHECK(json::parse(r_ok.body, j, &jerr));
+    CHECK_EQ(j["count"].as_int(), 128LL);
+    CHECK_EQ(j["context_max"].as_int(), 0LL);
+    CHECK_EQ(j["remaining"].as_int(), 0LL);
+    CHECK(j["tokens"].is_array());
+    CHECK_EQ(j["tokens"].size(), (size_t)128);
+
+    srv.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +851,7 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_tokenize_limits_and_serialization(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
