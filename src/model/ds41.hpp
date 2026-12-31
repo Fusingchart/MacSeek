@@ -175,6 +175,9 @@ class Model {
   int next_n_ = 0;
   long pinned_ = 0;
   std::function<void(int, int)> progress_;   // experts pinned by a multi-chunk prefill (released at the next decode)
+  int32_t prefill_chunks(const int32_t* toks, int n, float* logits_all, float* logits_last,
+                         float temperature, uint64_t seed, TopKOut* topk_out, int topk_k,
+                         const VlSpan* vl_spans, int n_vl_spans);
   int32_t forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
                   TopKOut* topk_out = nullptr, int topk_k = 0,
                   const VlSpan* vl_spans = nullptr, int n_vl_spans = 0, int chunk_offset = 0);
