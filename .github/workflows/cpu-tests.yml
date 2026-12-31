@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure CMake (MACSEEK_BUILD_METAL=OFF)
-        run: cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 
       - name: Build macseek_core and CPU tests
         run: cmake --build build-cpu --parallel
