@@ -4,7 +4,7 @@ Hyper-connections (hc_post / hc_mixes + Sinkhorn / hc_pre + RMSNorm), MoE router
 9-format row dequant), token embedding (5-format row dequant), argmax / Gumbel / top-k sampling, log_softmax and RMSNorm.
 Decode (1 token) and prefill (n tokens) variants. All kernels have CPU references and ctests.
 
-Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_{common.h,hc,router,engram,sample}.metal`
+Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_common.h`, `src/kernels/arch_{hc,router,engram,sample}.metal`
 (Metal, all functions prefixed `arch_`), `src/model/engram_hash.hpp|.cpp` (CPU hashing), `tests/ref/arch_ref.*` (CPU
 references), `tests/ref/arch_testutil.*` (test helpers: small pread of real tensors / GGUF metadata, skipped when the
 model is absent), `tests/test_arch_*.{mm,cpp}`, `bench/arch.mm`, `tools/engram_hash_check.py`, `tools/arch_dequant_check.cpp`.
@@ -55,8 +55,10 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 
 ### Router
 - `encode_router_fused(x, W=ffn_gate_inp [384][5120] BF16|F32, bias=exp_probs_b, ids, w, scratch, bf16)`: decode.
-  At init, `ds41.mm` verifies every F32 `ffn_gate_inp.weight` has zero low-16 bits and builds an exact BF16 copy
-  (`MACSEEK_ROUTER_BF16=1`, default), halving the 315 MB/tok router reads while remaining 0-ULP bit-exact. The matvec +
+  At init (`MACSEEK_ROUTER_BF16=1`, default), `ds41.mm` reuses native BF16 `ffn_gate_inp.weight` buffers directly (zero
+  extra RAM), and for F32 tensors verifies every element has zero low-16 bits before packing an exact BF16 copy (halving
+  the 315 MB/tok router reads while remaining 0-ULP bit-exact); native BF16 router weights are widened to F32 only when
+  `MACSEEK_ROUTER_BF16=0`. The matvec +
   sqrt(softplus) + top-6 of score+bias + `w = score/(sum+1e-20)*1.5` run in **one dispatch**. Logits are also left in
   `scratch.router_logits` for bias-EMA updates.
 - `encode_router_fused_n(x, W, bias, ids, w, n, scratch, bf16)`: bit-exact multi-token verify router

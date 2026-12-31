@@ -17,13 +17,13 @@ function loadMarkdownHelpers(sourceHtml) {
   const snippet = sourceHtml.slice(startIdx, endIdx);
   const sandbox = {};
   vm.createContext(sandbox);
-  vm.runInContext(`"use strict";\n${snippet}\nglobalThis.__exports = { esc, inline, md };`, sandbox, {
+  vm.runInContext(`"use strict";\n${snippet}\nglobalThis.__exports = { esc, inline, md, normalizeMdText, findCommittedMdBoundary };`, sandbox, {
     filename: "web/index.html",
   });
   return sandbox.__exports;
 }
 
-const { esc, inline, md } = loadMarkdownHelpers(html);
+const { esc, inline, md, normalizeMdText, findCommittedMdBoundary } = loadMarkdownHelpers(html);
 
 const tests = [];
 function test(name, fn) {
@@ -282,6 +282,153 @@ test("includes h5/h6 styles, .table-wrap horizontal scroll, and zero external CD
   assert.match(html, /\.body table\s*\{[^}]*margin:\s*0\s*;/);
   assert.doesNotMatch(html, /<link\b[^>]*rel=["']stylesheet["']/i);
   assert.doesNotMatch(html, /<script\b[^>]*\bsrc=/i);
+});
+
+// Helper: simulate incremental streaming with findCommittedMdBoundary across arbitrary chunk boundaries
+function streamRenderIncremental(src, chunks) {
+  let acc = "";
+  let committedLen = 0;
+  let committedPrefix = "";
+  let committedHtml = "";
+  let tailHtml = "";
+  let commitEvents = 0;
+  let parsedChars = 0;
+  for (const chunk of chunks) {
+    acc += chunk;
+    const norm = normalizeMdText(acc);
+    assert.ok(norm.startsWith(committedPrefix), "Normalized stream must always preserve committedPrefix");
+    const next = findCommittedMdBoundary(norm, committedLen);
+    assert.ok(next >= committedLen, "Committed boundary must be monotonic");
+    if (next > committedLen) {
+      const slice = norm.slice(committedLen, next);
+      parsedChars += slice.length;
+      committedHtml += md(slice);
+      committedLen = next;
+      committedPrefix = norm.slice(0, next);
+      commitEvents++;
+    }
+    const tail = norm.slice(committedLen);
+    parsedChars += tail.length;
+    tailHtml = tail ? md(tail) : "";
+  }
+  return { html: committedHtml + tailHtml, committedLen, commitEvents, parsedChars };
+}
+
+function splitFixed(s, size) {
+  const out = [];
+  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  return out;
+}
+
+// 19. Incremental chunked streaming parity across all markdown block constructs
+test("incremental block freezing matches full md() across all block types and chunk sizes", () => {
+  const doc = [
+    "# Title Heading",
+    "## Subtitle with **bold** and `code`",
+    "First paragraph line 1",
+    "First paragraph line 2 with [link](https://example.com).",
+    "",
+    "---",
+    "",
+    "```js",
+    "function add(a, b) {",
+    "  return a + b;",
+    "}",
+    "```",
+    "",
+    "````markdown",
+    "```ts",
+    "const nested = true;",
+    "```",
+    "````",
+    "",
+    "- item 1",
+    "  - nested a",
+    "  - nested b",
+    "- item 2",
+    "1. ordered 1",
+    "2. ordered 2",
+    "",
+    "> Quote paragraph 1",
+    ">",
+    "> > Nested quote",
+    "> - quoted item",
+    "",
+    "Table directly after paragraph:",
+    "| Metric | Value |",
+    "| --- | ---: |",
+    "| Prefill | `500` |",
+    "| Decode | 25.7 |",
+    "",
+    "Pipe line not a table:",
+    "| just pipes |",
+    "normal next line",
+    "",
+    "~~~py",
+    "print('tilde fence')",
+    "~~~",
+    "Trailing paragraph without newline",
+  ].join("\n");
+
+  const expected = md(doc);
+  for (const chunkSize of [1, 3, 7, 19, 64]) {
+    const res = streamRenderIncremental(doc, splitFixed(doc, chunkSize));
+    assert.equal(res.html, expected, `Parity mismatch at chunkSize=${chunkSize}`);
+    assert.ok(res.commitEvents >= 8, `Expected multiple committed blocks at chunkSize=${chunkSize}, got ${res.commitEvents}`);
+  }
+});
+
+// 20. CRLF and CR line endings with splits inside \r\n
+test("handles CRLF and CR line endings cleanly even when chunks split inside \\r\\n", () => {
+  const crlfDoc = [
+    "# Heading",
+    "Paragraph one.",
+    "",
+    "```sh",
+    "echo hi",
+    "```",
+    "",
+    "| A | B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "",
+    "Final line",
+  ].join("\r\n");
+
+  // Force splits right between \r and \n by streaming 1 char at a time, plus 2-char and 5-char chunks
+  for (const chunkSize of [1, 2, 5]) {
+    const res = streamRenderIncremental(crlfDoc, splitFixed(crlfDoc, chunkSize));
+    assert.equal(res.html, md(crlfDoc), `CRLF parity mismatch at chunkSize=${chunkSize}`);
+  }
+
+  // Standalone CR endings
+  const crDoc = "# CR Heading\rLine 1\r\r- a\r- b\r\rEnd";
+  for (const chunkSize of [1, 3]) {
+    const res = streamRenderIncremental(crDoc, splitFixed(crDoc, chunkSize));
+    assert.equal(res.html, md(crDoc), `CR parity mismatch at chunkSize=${chunkSize}`);
+  }
+});
+
+// 21. Incomplete closing fence line and table header lookahead stay in trailing slice
+test("keeps unterminated closing fence lines and table headers in trailing slice", () => {
+  // Closing fence without trailing newline might still receive extra chars (turning it into code, not a close)
+  const partialFence = "```js\nconst x = 1;\n```";
+  assert.equal(findCommittedMdBoundary(partialFence, 0), 0);
+  const falseClose = streamRenderIncremental(partialFence + "not-a-close\n```\n", [
+    "```js\nconst x = 1;\n```",
+    "not-a-close\n",
+    "```\n",
+  ]);
+  assert.equal(falseClose.html, md("```js\nconst x = 1;\n```not-a-close\n```\n"));
+
+  // Table header without separator line yet must not be committed prematurely
+  const headerOnly = "| Col A | Col B |\n";
+  assert.equal(findCommittedMdBoundary(headerOnly, 0), 0);
+  const tableStream = streamRenderIncremental(
+    "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\nAfter",
+    ["| Col A | Col B |\n", "| --- | --- |\n", "| 1 | 2 |\n", "\nAfter"]
+  );
+  assert.equal(tableStream.html, md("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\nAfter"));
 });
 
 let passed = 0;

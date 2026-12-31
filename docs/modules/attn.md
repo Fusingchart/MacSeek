@@ -13,7 +13,7 @@ Branch `mod/attn`. Files:
 | `src/kernels/attn_sparse_pf2.metal` | prefill sparse attention, folded-softmax two-pass (per-tile max/sum in the score pass, no f32 score matrix / softmax dispatch), software-pipelined over 64-query blocks (default prefill path) |
 | `src/kernels/attn_probe.metal` | probes (matmul throughput, streaming bandwidth, fragment layout) — not used by the engine |
 | `tests/ref/attn_ref.{hpp,cpp}` | CPU reference of every piece (the math spec) |
-| `tests/test_attn_units.mm`, `test_attn_stack.mm`, `test_attn_200k.mm`, `test_attn_pf_paths.mm`, `tests/attn_test_util.hpp` | ctests |
+| `tests/test_attn_units.mm`, `tests/test_attn_stack.mm`, `tests/test_attn_200k.mm`, `tests/test_attn_pf_paths.mm`, `tests/test_idx_k_quant.mm`, `tests/test_state_io.mm`, `tests/test_rollback_checkpoint.mm`, `tests/attn_test_util.hpp` | ctests |
 | `bench/attn200k.mm` (`BENCH_AB=1`: interleaved base/new prefill table), `attn_pfsplit` (per-kernel prefill split, A/B of single switches, query-block sweep, candidate-drift model), `attn_coop_probe` (cooperative-tensor layouts), `attn_cache_probe` (read BW vs working set) (+ `attn_prof`, `attn_pfprof`, `attn_mmprobe`, `attn_layout_probe`, `attn_dispatch_probe`) | benchmarks |
 
 ## API
@@ -46,7 +46,7 @@ size (1..max_chunk) can be mixed with decode steps; results are the same as one-
 | `idx_q` | [n][32][128] | `indexer.attn_q_b(qr)`, pre-rope | index sources 2,8,14,20,24,28,32,36 |
 | `idx_w` | [n][32] | `indexer.proj(x)`, **unscaled** (the 128^-0.5·32^-0.5 = 1/64 is applied here) | index sources |
 
-Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `index_source_of`, `is_cand_source`, `uses_cand`).
+Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `is_cand_source`, `uses_cand`).
 The fp8 sim of the attention output before `wo_a` (model.py 787) is **not** applied here; use
 `A::encode_quant_sim(e, out, n*64*512, 0)` (bit-exact `act_quant` block 32 ue8m0) if the integration wants it.
 
@@ -68,14 +68,18 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `max_chunk` | — (engine: `MACSEEK_CHUNK`) | 2048 (engine sets 4096) | largest prefill chunk |
 | `key_chunk` | `MACSEEK_ATTN_KCHUNK` | 16384 | prefill indexer key chunk (bounds the score scratch) |
 | `dec_fast_index` | `MACSEEK_ATTN_DEC_FAST` | 1 | tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer + single-TG radix select) |
+| `dec_list_opt` | `MACSEEK_IDX_DEC_LIST_OPT` | 0 | opt-in 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, 0: 64-key `attn_idx_score_dec2_list` baseline) |
 | `pf_cand_union` | `MACSEEK_ATTN_PF_UNION` | 1 | prefill layers 24..36 score only the union of the candidate blocks of each 2-query tile (0: dense + mask) |
 | `pf_mpp` | `MACSEEK_ATTN_PF_MPP` | 1 | prefill sparse attention two-pass on tensor units (0: flash simdgroup kernel) |
 | `pf_fold_softmax` | `MACSEEK_ATTN_PF_FOLD` | 1 | two-pass with the softmax folded into both passes (`attn_sparse_pf2.metal`); 0: 3-kernel two-pass (scores f32 → softmax → P·V) |
 | `pf2_qblock` | `MACSEEK_ATTN_PF2_QBLOCK` | 64 | folded path: queries per pipelined block (2 scratch sets of ≈ 150 KB/query: 19 MB at 64) |
 | `pf_qblock` | `MACSEEK_ATTN_PF_QBLOCK` | 512 | 3-kernel path: queries per two-pass block (scratch ≈ 0.3 MB/query) |
 | `pf_score_reg` | `MACSEEK_ATTN_PF_SCORE_REG` | 1 | prefill indexer scorers (dense + candidate union) sum the heads in registers (0: threadgroup-memory epilogue) |
-| `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-512 merge compacts only chunk elements above the running minimum (exact) |
+| `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-k merge compacts only chunk elements above the running minimum (exact) |
 | `pf_idx_qblock` | `MACSEEK_ATTN_PF_IDX_QBLOCK` | 256 | candidate-union layers: score/merge chain per block of 256 queries, 2 blocks in flight (0: whole chunk) |
+| `pf_idx_opt` | `MACSEEK_ATTN_PF_IDX_OPT` | 0 | opt-in prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (0: baseline; Apple Silicon M5 Pro GPU timing/bandwidth gains untested until local hardware verification) |
+| `pf_dense_qblock` | `MACSEEK_ATTN_PF_DENSE_QBLOCK` | 0 | opt-in dense index layers (L2/8/14/20): score/merge chain per block of queries (e.g. `128`), 2 blocks in flight so `S + BS` stays within 24–32 MiB SLC (0: whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT`) |
+| `pf_merge_filter_2048` | `MACSEEK_ATTN_PF_MFILTER_2048` | 0 | opt-in Layer 20 `BS` running top-2048 merge using threshold-filtered compaction in `attn_topk_merge_f` (exact; gated by `MACSEEK_ATTN_PF_IDX_OPT` and `MACSEEK_ATTN_PF_MFILTER`) |
 | `dec_rows_split` | `MACSEEK_ATTN_DEC_SPLIT` | 64 | decode split-K rows per threadgroup |
 | `dec_heads_tg`, `pf_heads_tg` | `MACSEEK_ATTN_DEC_HEADS`, `_PF_HEADS` | 8 | heads per flash threadgroup (16 = 256 threads, measured 2-3x slower) |
 | `dec_mpp` | `MACSEEK_ATTN_DEC_MPP` | 0 | decode through the two-pass path (measured slower: 55 vs 29 µs/layer) |
@@ -126,9 +130,10 @@ Packed fp8/fp4 storage would be equally exact and 2-4x smaller (see next ideas).
 | `test_attn_units` | quant sims bit-exact on 1M values (incl. zero blocks, exact ties, 2^-30..2^12 scales); e4m3/e2m1 spot values; top-k: n=0, <k, =k, ties, -inf holes, 262144 elements, k=2048; decode indexer at pos 40000 (full, candidate source, candidate-restricted list mode, len<512) == CPU top-k exactly; sparse decode vs CPU at pos 5/127/1000/6000 with 0/7/512 compressed rows (rel rms ≈ 1.5e-4) |
 | `test_attn_stack` | layers {0,2,3,20,21,24}, 600 tokens from 0: one-shot prefill, chunked prefill+decode (odd boundaries 1,1,131,1,1,1,122,…), pure decode — all vs CPU token-by-token reference (rel rms ≤ 2.6e-4, top-k lists identical 252/252); prefill-only chunking **bit-exact** vs one-shot; at depth (random 40K-position caches, 3 key chunks, candidate masking active): chunk of 96 vs CPU ref, chunked (33,1,62) vs one-shot |
 | `test_attn_200k` | decode at pos 200000 and 262143 (max) for layers {0,2,3,20,21,24} vs CPU ref: top-512 identical, out rel rms ≈ 1.7e-4; ACTQ=0 path 250-prefill + 50 decode vs ref |
-
 | `test_attn_pf_paths` | threshold-filtered merge == full merge == CPU top-k (5 key chunks, -inf holes, survivor overflow, threshold ties); at depth 40K (3 key chunks, candidate union): all prefill fast paths vs all off and each switch alone — top-k lists identical, outputs within 3e-4 rel rms (folded softmax; everything else bit-identical); pipelined block size 16 / 64 / 160 and index query-blocking 0 / 34 / 64 bit-identical; shallow chunk from position 0 (skipped all-invalid tiles) |
 | `test_idx_k_quant` | `ds41::normalize_idx_k_bf16` parity for `BF16`/`F32`/`F16`/`Q8_0` `indexer.attn_k.weight` tensors and Layer 20 (`N = 1536 > 512`) top-512 needle retrieval parity vs reference BF16 |
+| `test_state_io` | `attn::persistent_state` bounds, versioned state file I/O, and `MemState` snapshot/restore round-trip invariants |
+| `test_rollback_checkpoint` | zero-copy rollback checkpoints, targeted KV tail-row zeroing byte-count invariants, `kv_epoch_` branch-aliasing invalidation, and multi-turn attention-stack bit-exactness vs full snapshot/restore |
 
 Fallback paths (`MACSEEK_ATTN_PF_MPP=0`, `MACSEEK_ATTN_DEC_FAST=0`, `MACSEEK_ATTN_PF_UNION=0`) pass the same tests. The register
 epilogues assume a cooperative-tensor layout of `matmul2d` (probed with `bench_attn_coop_probe`); `init` verifies it with
@@ -197,7 +202,12 @@ What changed (each switchable, see Options; the old path is the fallback):
 4. **Software-pipelined small query blocks** (`pf2_qblock` = 64). Stage j dispatches qprep(j), scores(j−1), P·V(j−2) with one
    barrier per stage (two scratch sets). A 64-query block's gathered rows (40 MB), P and Qh are still in the on-chip cache
    (`bench_attn_cache_probe`: ~0.9-1.1 TB/s up to 32 MB working sets) when pass 2 re-reads them: sparse layer 30.3 →
-   26.8 ms (random) / 24.9 → 20.4 ms (QCORR 95) vs 512-query blocks; scratch 158 MB → 19 MB.
+   26.8 ms (random) / 24.9 → 20.4 ms (QCORR 95) vs 512-query blocks; scratch 158 MB → 19 MB. Smaller values (`MACSEEK_ATTN_PF2_QBLOCK=16`
+   or `24`) shrink the active two-block scratch + gathered KV working set under the 24-32 MiB SLC budget.
+   An opt-in packed variant (`MACSEEK_ATTN_PF2_PACKED=1`, default `0`) routes `encode_sparse` to `attn_pf2_scores_packed`
+   and `attn_pf2_pv_packed`, which cap threadgroup SRAM at 16,384 B (16 KiB) and hoist `topk` row lookups once per row
+   pair while preserving 0-ULP operation order; Apple Silicon GPU timings and TFLOP/s for the packed path and smaller
+   `pf2_qblock` settings are **untested** until local M5 Pro verification runs.
 5. **Query-blocked candidate-union chain** (`pf_idx_qblock` = 256): score + merge per 256-query block, two blocks in flight,
    so S rows are re-read from cache (layer 24: 55 → 50 ms). No gain on the dense layers (compute-bound), so not used there.
 

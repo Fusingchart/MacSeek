@@ -14,49 +14,54 @@ using namespace at;
 struct MergeArgs { int n, k, cnt, ld_s, base, first; };
 
 static void test_merge_filter() {
-  printf("threshold-filtered running top-k merge vs full merge vs CPU reference\n");
+  printf("threshold-filtered running top-k merge (k=512, k=2048) vs full merge vs CPU reference\n");
   auto& d = Device::get();
-  const int nq = 8, KC = 4096, k = 512;
+  const int nq = 8;
   Rng r(21);
-  struct Case { const char* name; int total, kind; } cases[] = {
-      {"random, 5 chunks", 5 * KC, 0}, {"random, 3.5 chunks", 3 * KC + 2000, 0}, {"-inf holes", 4 * KC, 1},
-      {"increasing scores (late chunks win: survivor overflow -> full path)", 4 * KC, 2},
-      {"ties at few levels (threshold ties inside chunk 0 only)", 4 * KC, 3}};
-  Buffer S = d.alloc((size_t)nq * KC * 4), Rk[2], Ri[2], Rc[2];
-  for (int v = 0; v < 2; v++) { Rk[v] = d.alloc(nq * k * 4); Ri[v] = d.alloc(nq * k * 4); Rc[v] = d.alloc(nq * 4); }
-  for (auto& c : cases) {
-    std::vector<std::vector<float>> all(nq, std::vector<float>(c.total));
-    for (int q = 0; q < nq; q++)
-      for (int i = 0; i < c.total; i++) {
-        float x = r.normal(1);
-        if (c.kind == 1 && (i % 3)) x = -INFINITY;
-        if (c.kind == 2) x = (float)i * 1e-3f + 0.01f * x;
-        if (c.kind == 3) x = i < KC ? (float)(int)r.uni(0, 4) + 100 : (float)(int)r.uni(0, 104);  // ties; later <= 103
-        all[q][i] = x;
-      }
-    for (int v = 0; v < 2; v++) {
-      for (int kc0 = 0; kc0 < c.total; kc0 += KC) {
-        const int cnt = std::min(KC, c.total - kc0);
-        for (int q = 0; q < nq; q++) memcpy((float*)S.cpu() + (size_t)q * KC, all[q].data() + kc0, cnt * 4);
-        Enc e;
-        MergeArgs a{nq, k, cnt, KC, kc0, kc0 == 0};
-        e.set_pipeline(v ? "attn_topk_merge_f" : "attn_topk_merge");
-        e.set_buffer(0, S); e.set_buffer(1, Rk[v]); e.set_buffer(2, Ri[v]); e.set_buffer(3, Rc[v]); e.set_value(4, a);
-        e.dispatch_groups(nq, 1, 1, 1024);
-        e.wait();
-      }
-    }
-    bool ok = true;
-    for (int q = 0; q < nq; q++) {
-      auto ref = R::topk_sorted(all[q], k);
+  for (int k : {512, 2048}) {
+    const int KC = k == 2048 ? 2048 : 4096;
+    struct Case { const char* name; int total, kind; } cases[] = {
+        {"random, 5 chunks", 5 * KC, 0}, {"random, 3.5 chunks", 3 * KC + 1500, 0}, {"-inf holes", 4 * KC, 1},
+        {"increasing scores (late chunks win: survivor overflow -> full path)", 4 * KC, 2},
+        {"ties at few levels (threshold ties inside chunk 0 only)", 4 * KC, 3}};
+    Buffer S = d.alloc((size_t)nq * KC * 4), Rk[2], Ri[2], Rc[2];
+    for (int v = 0; v < 2; v++) { Rk[v] = d.alloc(nq * k * 4); Ri[v] = d.alloc(nq * k * 4); Rc[v] = d.alloc(nq * 4); }
+    for (auto& c : cases) {
+      std::vector<std::vector<float>> all(nq, std::vector<float>(c.total));
+      for (int q = 0; q < nq; q++)
+        for (int i = 0; i < c.total; i++) {
+          float x = r.normal(1);
+          if (c.kind == 1 && (i % 3)) x = -INFINITY;
+          if (c.kind == 2) x = (float)i * 1e-3f + 0.01f * x;
+          if (c.kind == 3) x = i < KC ? (float)(int)r.uni(0, 4) + 100 : (float)(int)r.uni(0, 101);  // ties; later <= 100
+          all[q][i] = x;
+        }
       for (int v = 0; v < 2; v++) {
-        int m = ((int*)Rc[v].cpu())[q];
-        std::vector<int> g((int*)Ri[v].cpu() + q * k, (int*)Ri[v].cpu() + q * k + m);
-        std::sort(g.begin(), g.end());
-        if (g != ref) { ok = false; if (q == 0) printf("    q0 variant %d: %zu vs ref %zu\n", v, g.size(), ref.size()); }
+        for (int kc0 = 0; kc0 < c.total; kc0 += KC) {
+          const int cnt = std::min(KC, c.total - kc0);
+          for (int q = 0; q < nq; q++) memcpy((float*)S.cpu() + (size_t)q * KC, all[q].data() + kc0, cnt * 4);
+          Enc e;
+          MergeArgs a{nq, k, cnt, KC, kc0, kc0 == 0};
+          e.set_pipeline(v ? "attn_topk_merge_f" : "attn_topk_merge");
+          e.set_buffer(0, S); e.set_buffer(1, Rk[v]); e.set_buffer(2, Ri[v]); e.set_buffer(3, Rc[v]); e.set_value(4, a);
+          e.dispatch_groups(nq, 1, 1, 1024);
+          e.wait();
+        }
       }
+      bool ok = true;
+      for (int q = 0; q < nq; q++) {
+        auto ref = R::topk_sorted(all[q], k);
+        for (int v = 0; v < 2; v++) {
+          int m = ((int*)Rc[v].cpu())[q];
+          std::vector<int> g((int*)Ri[v].cpu() + q * k, (int*)Ri[v].cpu() + q * k + m);
+          std::sort(g.begin(), g.end());
+          if (g != ref) { ok = false; if (q == 0) printf("    k=%d q0 variant %d: %zu vs ref %zu\n", k, v, g.size(), ref.size()); }
+        }
+      }
+      char label[160];
+      snprintf(label, sizeof label, "k=%d %s", k, c.name);
+      check(ok, label);
     }
-    check(ok, c.name);
   }
 }
 
@@ -114,6 +119,7 @@ static void compare(const Out& a, const Out& b, const char* what, double tol) {
 
 static A::Options all_off(A::Options o) {
   o.pf_score_reg = false; o.pf_fold_softmax = false; o.pf_merge_filter = false; o.pf_idx_qblock = 0;
+  o.pf_idx_opt = false; o.pf_dense_qblock = 0; o.pf_merge_filter_2048 = false;
   return o;
 }
 
@@ -130,14 +136,30 @@ int main() {
     v = o; v.pf_fold_softmax = false; compare(on, run(v, layers, 40001, 160, 9), "pf_fold_softmax off", 5e-4);
     v = o; v.pf2_qblock = 16; compare(on, run(v, layers, 40001, 160, 9), "pf2_qblock 16 (10-stage pipeline) vs 64", 0.0);
     v = o; v.pf2_qblock = 160; compare(on, run(v, layers, 40001, 160, 9), "pf2_qblock 160 (one block) vs 64", 0.0);
+    v = o; v.pf2_packed = true; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed (<=16 KiB) vs baseline (qblock 64)", 0.0);
+    v = o; v.pf2_packed = true; v.pf2_qblock = 24; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed + pf2_qblock 24 vs baseline", 0.0);
+    v = o; v.pf2_packed = true; v.pf2_qblock = 16; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed + pf2_qblock 16 vs baseline", 0.0);
     v = o; v.pf_idx_qblock = 0; compare(on, run(v, layers, 40001, 160, 9), "pf_idx_qblock 0 (unblocked)", 0.0);
     v = o; v.pf_idx_qblock = 34; compare(on, run(v, layers, 40001, 160, 9), "pf_idx_qblock 34 (5 blocks, odd tail)", 0.0);
     v = o; v.pf_merge_filter = false; compare(on, run(v, layers, 40001, 160, 9), "pf_merge_filter off", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 128; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 128, mfilter_2048)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 0; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 0 unblocked, mfilter_2048)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 34; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 34, 5 blocks, odd tail)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 34; v.pf_merge_filter_2048 = false;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (mfilter_2048 off)", 0.0);
   }
   {
     printf("shallow: from position 0, chunk of 300 (invalid rows, -1 padding, skipped tiles)\n");
     A::Options o; o.max_pos = 4096; o.max_chunk = 300; o.key_chunk = 256;
-    compare(run(o, layers, 0, 300, 0), run(all_off(o), layers, 0, 300, 0), "all fast paths vs all off", 5e-4);
+    Out on = run(o, layers, 0, 300, 0);
+    compare(on, run(all_off(o), layers, 0, 300, 0), "all fast paths vs all off", 5e-4);
+    A::Options v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 128; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 0, 300, 0), "shallow pf_idx_opt on (causal skip + dense_qblock + mfilter_2048)", 0.0);
+    A::Options vp = o; vp.pf2_packed = true; vp.pf2_qblock = 16;
+    compare(on, run(vp, layers, 0, 300, 0), "pf2_packed + pf2_qblock 16 vs baseline (shallow)", 0.0);
   }
   printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);
   return g_fail ? 1 : 0;
