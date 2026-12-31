@@ -26,7 +26,7 @@ struct FinalUArgs { int k, sc_stride, cand_stride, start, ratio, mode; };
 struct CompactArgs { int n, k, cap, per_tg; };
 struct FinalArgs { int n, k, list_mode; };
 struct IdxQArgs { int start, n, actq; };
-struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows; };
+struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows, causal_skip; };
 struct MergeArgs { int n, k, cnt, ld_s, base, first; };
 struct UnionArgs { int n, mask_words, cap; };
 struct IdxPfListArgs { int start, n, ratio, kc0, kc, ld_s, mask_words, cap, qrows; };
@@ -46,6 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;
@@ -53,9 +54,9 @@ Options Options::from_env() {
   o.pf_score_reg = env_int("MACSEEK_ATTN_PF_SCORE_REG", 1) != 0;
   o.pf_fold_softmax = env_int("MACSEEK_ATTN_PF_FOLD", 1) != 0;
 
-  o.pf_merge_filter = env_int("MACSEEK_ATTN_PF_MFILTER", 1) != 0;
-  o.pf2_qblock = (int)env_int("MACSEEK_ATTN_PF2_QBLOCK", o.pf2_qblock);
-  o.pf_idx_qblock = (int)env_int("MACSEEK_ATTN_PF_IDX_QBLOCK", o.pf_idx_qblock);
+  o.pf2_qblock = pf2_qblock_from_env(o.pf2_qblock);
+  o.pf2_packed = pf2_packed_from_env(o.pf2_packed);
+  apply_pf_idx_opt_env(o);
   return o;
 }
 
@@ -138,6 +139,7 @@ void init(State& s, const Options& o) {
   const bool batch_probes = env_int("MACSEEK_BATCH_LAYOUT_PROBES", 0) != 0;
   const bool need_pf2 = o.pf_mpp && o.pf_fold_softmax && nmax > 1;
   const bool need_idx = o.pf_score_reg;
+  const int pf2_qb = std::max(1, o.pf2_qblock);
   if (batch_probes) {
     Buffer pf2_r, idx_qa, idx_kb, idx_r;
     q::MoeLayoutProbe moe_probe;
@@ -174,7 +176,7 @@ void init(State& s, const Options& o) {
     }
     if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
       // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
       s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
       if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
       s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
@@ -200,7 +202,7 @@ void init(State& s, const Options& o) {
     }
     if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
       // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
-      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
+      const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(pf2_qb, nmax) : (size_t)std::min(o.pf_qblock, nmax);
       s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
       if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
       s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
@@ -346,12 +348,15 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
   if (s.opt.dec_fast_index && nvirt > 0) {
     static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+    static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
     static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
     static void* p_comp = Device::get().pipeline("attn_topk_compact");
     static void* p_fin = Device::get().pipeline("attn_topk_final");
-    const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+    const bool use_list_opt = lm && s.opt.dec_list_opt;
+    const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+    const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
     IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-    e.set_pipeline(lm ? p_dec2_l : p_dec2);
+    e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
     e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
     e.set_buffer(4, s.dec_scores);
     if (lm) e.set_buffer(5, s.cand_list); else e.set_buffer(5, s.dec_bscores);
@@ -416,6 +421,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int r = ratio_of(L), sl = src_slot(kv_source_of(L));
   const bool lm = uses_cand(L), cs = is_cand_source(L);
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+  static void* p_dec2_l_opt = Device::get().pipeline("attn_idx_score_dec2_list_opt");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
   static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
@@ -537,12 +543,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.barrier();
       return;
     } else {
+      const bool use_list_opt = lm && s.opt.dec_list_opt;
       for (int t = 0; t < n; t++) {
         const int pos = start + t;
         const int len = (pos + 1) / r;
         const int nblocks = (len + kCandBS - 1) / kCandBS;
         const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
-        const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+        const int tpt = use_list_opt ? 8 : (lm ? 4 : 16);
+        const int tiles = use_list_opt ? (nvirt + 31) / 32 : (nvirt + 63) / 64;
         const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
         const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
         const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
@@ -550,7 +558,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
         const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
         const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
         IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-        e.set_pipeline(lm ? p_dec2_l : p_dec2);
+        e.set_pipeline(use_list_opt ? p_dec2_l_opt : (lm ? p_dec2_l : p_dec2));
         e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
         e.set_buffer(4, sc_t);
         if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
@@ -664,7 +672,7 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
   }
   auto merge = [&](const Buffer& src, const Buffer& k_, const Buffer& i_, const Buffer& c_, int k, int cnt, int ld, int base, int first) {
     MergeArgs a{n, k, cnt, ld, base, first};
-    e.set_pipeline(s.opt.pf_merge_filter && k <= 512 ? "attn_topk_merge_f" : "attn_topk_merge");
+    e.set_pipeline(use_pf_merge_filter(s.opt, k) ? "attn_topk_merge_f" : "attn_topk_merge");
     e.set_buffer(0, src); e.set_buffer(1, k_); e.set_buffer(2, i_); e.set_buffer(3, c_); e.set_value(4, a);
     e.dispatch_groups(n, 1, 1, 1024);
   };
@@ -673,12 +681,11 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
     if (cs) merge(s.BS, s.Bk, s.Bi, s.Bc, kCandBlocks, 0, KC / 8, 0, 1);
     e.barrier();
   }
-  // Query blocking (pf_idx_qblock > 0): the score/merge chain of each key chunk runs per block of QBQ queries, two
-  // blocks in flight (stage t: one block's scorer, the other block's merge, no barrier between them), so each block's
-  // score rows S are still cache-resident when its merge reads them. 0: whole chunk at once.
-  // (Used for the candidate-union layers only: measured -9% there; no gain on the dense layers, whose scorer is
-  // compute-bound.)
-  const int QBQ = um && s.opt.pf_idx_qblock > 0 ? std::max(2, s.opt.pf_idx_qblock / 2 * 2) : n;
+  // Query blocking: the score/merge chain of each key chunk runs per block of QBQ queries, two blocks in flight
+  // (stage t: one block's scorer, the other block's merge, no barrier between them), so each block's score rows S/BS
+  // stay SLC-resident when its merge reads them. Candidate-union layers use pf_idx_qblock; dense layers use
+  // pf_dense_qblock when pf_idx_opt is enabled (0: whole chunk at once).
+  const int QBQ = effective_pf_idx_qblock(s.opt, um, n);
   const int nblk = (n + QBQ - 1) / QBQ;
   auto run_blocks = [&](int nch, auto&& score, auto&& mrg) {
     auto step = [&](int b, int t) { if (t & 1) mrg(b, t >> 1); else score(b, t >> 1); };
@@ -735,7 +742,8 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
     const int nch = (len_max + KC - 1) / KC;
     auto score = [&](int b, int ch) {
       const int q0 = qoff(b), nb = qcnt(b), kc0 = ch * KC, c = std::min(KC, len_max - kc0), nt = (nb + 1) / 2;
-      IdxPfArgs a{start + q0, nb, r, kc0, c, KC, um ? 1 : 0, s.mask_words, cs ? 1 : 0, s.cap[sl] + kRowPad, nt * 64};
+      IdxPfArgs a{start + q0, nb, r, kc0, c, KC, um ? 1 : 0, s.mask_words, cs ? 1 : 0, s.cap[sl] + kRowPad, nt * 64,
+                  s.opt.pf_idx_opt ? 1 : 0};
       e.set_pipeline(s.pf_score_reg_ok ? "attn_idx_score_pf2" : "attn_idx_score_pf");
       e.set_buffer(0, s.Qi.sub((size_t)q0 * kIH * kID * 2, (size_t)nt * 2 * kIH * kID * 2));
       e.set_buffer(1, s.wq.sub((size_t)q0 * kIH * 4, (size_t)nb * kIH * 4)); e.set_buffer(2, s.ikey[sl]);
@@ -748,7 +756,7 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
                     int base, int first) {
       const int q0 = qoff(b), nb = qcnt(b);
       MergeArgs a{nb, k, cnt, ld, base, first};
-      e.set_pipeline(s.opt.pf_merge_filter && k <= 512 ? "attn_topk_merge_f" : "attn_topk_merge");
+      e.set_pipeline(use_pf_merge_filter(s.opt, k) ? "attn_topk_merge_f" : "attn_topk_merge");
       e.set_buffer(0, src.sub((size_t)q0 * ld * 4, (size_t)nb * ld * 4));
       e.set_buffer(1, k_.sub((size_t)q0 * k * 4, (size_t)nb * k * 4)); e.set_buffer(2, i_.sub((size_t)q0 * k * 4, (size_t)nb * k * 4));
       e.set_buffer(3, c_.sub((size_t)q0 * 4, (size_t)nb * 4)); e.set_value(4, a);
@@ -812,8 +820,10 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     // Folded two-pass attention, software-pipelined over query blocks of QB: stage j dispatches qprep(j),
     // scores(j-1), pv(j-2) with no barrier between them (they touch disjoint scratch sets j%2 / (j-1)%2), one barrier
     // per stage. Small blocks keep a block's gathered rows, P and Qh cache-resident between the two passes.
-    const int QB = std::min(s.opt.pf2_qblock, s.opt.max_chunk), nblk = (n + QB - 1) / QB;
+    const int QB = std::min(std::max(1, s.opt.pf2_qblock), s.opt.max_chunk), nblk = (n + QB - 1) / QB;
     const size_t qsz = (size_t)QB * kH * kD * 2, psz = (size_t)QB * kH * R * 2, msz = (size_t)QB * (R / 64) * kH * 8;
+    const char* scores_fn = s.opt.pf2_packed ? "attn_pf2_scores_packed" : "attn_pf2_scores";
+    const char* pv_fn = s.opt.pf2_packed ? "attn_pf2_pv_packed" : "attn_pf2_pv";
     auto args = [&](int b) {
       const int q0 = b * QB;
       return PfArgs{start + q0, std::min(QB, n - q0), q0, start, ntop, R, 1.0f / std::sqrt((float)kD)};
@@ -828,7 +838,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 1 && j - 1 < nblk) {
         const int b = j - 1;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_scores");
+        e.set_pipeline(scores_fn);
         e.set_buffer(0, s.pfQ.sub((b & 1) * qsz, qsz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(6, s.pfML.sub((b & 1) * msz, msz));
         e.set_value(7, a);
@@ -837,7 +847,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
       if (j >= 2) {
         const int b = j - 2;
         PfArgs a = args(b);
-        e.set_pipeline("attn_pf2_pv");
+        e.set_pipeline(pv_fn);
         e.set_buffer(0, s.pfP.sub((b & 1) * psz, psz)); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.chunk_kv); e.set_buffer(3, ckv);
         e.set_buffer(4, s.topk); e.set_buffer(5, tab_of(s, L)); e.set_buffer(6, out); e.set_buffer(7, s.pfML.sub((b & 1) * msz, msz));
         e.set_buffer(8, sinks); e.set_value(9, a);
