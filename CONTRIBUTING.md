@@ -9,7 +9,14 @@ Build and test on Apple Silicon (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcod
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
-(cd build && ctest)          # all tests: cpu + metal_gpu (most need no model files)
+(cd build && ctest)          # all tests: cpu (incl. Node web UI when `node` is installed) + metal_gpu
+```
+
+To run the web UI test suites directly (no build or GPU required):
+
+```sh
+node tests/test_web_markdown.mjs
+node --test tests/test_web_ui.mjs
 ```
 
 Portable CPU-only build and tests (Linux or macOS without Metal — builds `macseek_core` and the `cpu`-labeled test suite):
@@ -20,7 +27,7 @@ cmake --build build-cpu --parallel
 ctest --test-dir build-cpu -L cpu --output-on-failure
 ```
 
-- **Test labels & CI:** CTest splits tests into `cpu` (portable `macseek_core` tests, 28 targets) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and Apple Silicon benchmarks are untested on Linux runners and require local Apple Silicon verification.
+- **Test labels & CI:** CTest splits tests into `cpu` (29 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 31 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and Apple Silicon benchmarks are untested on Linux runners and require local Apple Silicon verification.
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
 - Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [README.md](README.md#correctness).
