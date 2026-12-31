@@ -1850,9 +1850,10 @@ test("mobile header reflows status onto a full-width second row at <= 560px with
   );
   assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
 
-  // Preserve 860px single-row tablet rules and 44px touch targets.
+  // Preserve 860px single-row tablet rules and 44px touch targets via global --target-min token.
   assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
-  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?:root\s*\{\s*--target-min:\s*44px;\s*\}/);
 });
 
 test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
@@ -2131,7 +2132,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
   assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
-  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?--target-min:\s*44px/);
 });
 
 test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
@@ -2358,4 +2359,37 @@ test("ARIA roles, error associations, progressbar values, and accessible labels 
   assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
   assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
   assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
+});
+
+test("web/index.html enforces global --target-min CSS tokens for buttons across desktop and coarse-pointer viewports", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Default --target-min in :root and global button base rule
+  assert.match(css, /:root\s*\{[^}]*--target-min:\s*24px;/, "Expected --target-min: 24px in :root");
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/, "Expected base button rule using --target-min");
+
+  // .tile-rm uses --target-min instead of hardcoded 20px dimensions
+  const tileRmMatch = css.match(/\.tile-rm\s*\{[^}]*\}/);
+  assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
+  assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
+  assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
+  const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
+  const coarseBlock = coarseMatch[1];
+  assert.match(coarseBlock, /:root\s*\{\s*--target-min:\s*44px;\s*\}/, "Expected --target-min: 44px in coarse-pointer media query");
+  assert.ok(coarseBlock.includes(".msg .tools .branch-pos"));
+  assert.ok(coarseBlock.includes("details.think summary"));
+  assert.ok(coarseBlock.includes("details.diag summary"));
+  assert.ok(coarseBlock.includes(".field input"));
+  assert.ok(coarseBlock.includes("min-height: var(--target-min)"));
+  assert.ok(!coarseBlock.includes("header .acts button"), "Redundant button selectors should be removed from coarse-pointer allowlist");
+
+  // On coarse/mobile viewports, .tile-rm sits beside .tile-thumb instead of overlapping it.
+  assert.match(coarseBlock, /\.tile-box\s*\{[^}]*display:\s*flex/, "Coarse/mobile .tile-box should lay out thumbnail and remove button side-by-side");
+  assert.match(coarseBlock, /\.tile-rm\s*\{[^}]*position:\s*static/, "Coarse/mobile .tile-rm must not overlay .tile-thumb");
 });
