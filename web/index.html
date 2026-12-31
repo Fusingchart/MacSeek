@@ -793,7 +793,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       </div>
     </div>
     <div id="log"></div>
-    <div class="drop-overlay" aria-hidden="true">DROP IMAGES TO ATTACH</div>
+    <div class="drop-overlay" aria-hidden="true">DROP FILES OR IMAGES TO ATTACH</div>
     <div class="dock">
       <form id="composer" autocomplete="off">
         <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp" multiple hidden>
@@ -3433,6 +3433,18 @@ document.addEventListener("paste", (e) => {
 let dragDepth = 0;
 const chatEl = $("#chat");
 const hasDraggedFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+function handleDroppedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const images = [];
+  const nonImages = [];
+  for (const file of files) {
+    if (isImageFile(file)) images.push(file);
+    else nonImages.push(file);
+  }
+  if (nonImages.length) addTextFiles(nonImages, { fromDrop: true });
+  if (images.length) addImageFiles(images);
+}
 if (chatEl) {
   chatEl.addEventListener("dragenter", (e) => {
     if (!hasDraggedFiles(e) || busy) return;
@@ -3443,6 +3455,7 @@ if (chatEl) {
   chatEl.addEventListener("dragover", (e) => {
     if (!hasDraggedFiles(e) || busy) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
   });
   chatEl.addEventListener("dragleave", (e) => {
     if (!hasDraggedFiles(e)) return;
@@ -3450,16 +3463,15 @@ if (chatEl) {
     if (dragDepth === 0) chatEl.classList.remove("dragover");
   });
   chatEl.addEventListener("drop", (e) => {
-    if (e.defaultPrevented) {
-      dragDepth = 0;
-      chatEl.classList.remove("dragover");
-      return;
-    }
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
     dragDepth = 0;
+    textDragDepth = 0;
     chatEl.classList.remove("dragover");
-    if (!busy && e.dataTransfer && e.dataTransfer.files) addImageFiles(e.dataTransfer.files);
+    const composerEl = $("#composer");
+    if (composerEl) composerEl.classList.remove("dragover");
+    renderAttachments();
+    if (!busy && e.dataTransfer && e.dataTransfer.files) handleDroppedFiles(e.dataTransfer.files);
   });
 }
 
@@ -3567,53 +3579,6 @@ if ($("#text-file-input")) {
   $("#text-file-input").addEventListener("change", (e) => {
     if (e.target.files && e.target.files.length) addTextFiles(e.target.files, { fromDrop: false });
     e.target.value = "";
-  });
-}
-
-const composerEl = $("#composer");
-if (composerEl) {
-  const hasDraggedNonImageFiles = (e) => {
-    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return false;
-    if (!isVisionLoaded()) return true;
-    const items = e.dataTransfer.items;
-    if (items && items.length) {
-      let hasNonImage = false;
-      for (const it of Array.from(items)) {
-        if (it.kind === "file" && (!it.type || !String(it.type).toLowerCase().startsWith("image/"))) {
-          hasNonImage = true;
-          break;
-        }
-      }
-      return hasNonImage;
-    }
-    return true;
-  };
-  composerEl.addEventListener("dragenter", (e) => {
-    if (!hasDraggedNonImageFiles(e) || busy) return;
-    e.preventDefault();
-    textDragDepth++;
-    composerEl.classList.add("dragover");
-    renderAttachments();
-  });
-  composerEl.addEventListener("dragover", (e) => {
-    if (!hasDraggedNonImageFiles(e) || busy) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  });
-  composerEl.addEventListener("dragleave", () => {
-    if (textDragDepth > 0) textDragDepth--;
-    if (textDragDepth === 0) { composerEl.classList.remove("dragover"); renderAttachments(); }
-  });
-  composerEl.addEventListener("drop", (e) => {
-    textDragDepth = 0;
-    composerEl.classList.remove("dragover");
-    renderAttachments();
-    if (busy || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
-    const files = Array.from(e.dataTransfer.files);
-    const nonImages = files.filter((f) => !isImageFile(f));
-    if (nonImages.length === 0 && isVisionLoaded()) return;
-    e.preventDefault();
-    addTextFiles(isVisionLoaded() ? nonImages : files, { fromDrop: true });
   });
 }
 

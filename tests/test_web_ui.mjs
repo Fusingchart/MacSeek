@@ -484,8 +484,27 @@ function createHarness(initialMsgs = [], opts = {}) {
     AbortController,
     TextDecoder,
     TextEncoder,
-    FileReader: opts.FileReader,
-    Image: opts.Image,
+    FileReader: opts.FileReader || class MockFileReader {
+      readAsDataURL(file) {
+        this.result = (file && file.dataUrl) || `data:${(file && file.type) || "application/octet-stream"};base64,AA==`;
+        queueMicrotask(() => { if (this.onload) this.onload(); });
+      }
+    },
+    Image: opts.Image || class MockImage {
+      set src(url) {
+        this._src = url;
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        queueMicrotask(() => {
+          if (String(url).startsWith("data:image/")) {
+            if (this.onload) this.onload();
+          } else if (this.onerror) {
+            this.onerror(new Error("invalid image"));
+          }
+        });
+      }
+      get src() { return this._src || ""; }
+    },
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -493,7 +512,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1718,30 +1737,132 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
   await new Promise((r) => setImmediate(r));
 });
 
-test("text attachment drop ignores images when vision_loaded is true and never reports image as binary", async () => {
-  const h = createHarness();
-  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-  const imgFile = { name: "shot.png", type: "image/png", size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer };
+test("unified #chat drop router handles text drops, image drops, mixed drops, and vision-disabled errors", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes(">DROP FILES OR IMAGES TO ATTACH</div>"), "Drop overlay should advertise both files and images");
 
-  // When vision_loaded=true, drop handler ignores image-only drop and does not call preventDefault or show binary notice.
+  const h = createHarness();
+  const enc = new TextEncoder();
+  const makeTextFile = (name, content, type = "text/plain") => {
+    const bytes = enc.encode(content);
+    return { name, type, size: bytes.length, arrayBuffer: async () => bytes.buffer };
+  };
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const makeImgFile = (name) => ({
+    name,
+    type: "image/png",
+    size: pngBytes.length,
+    arrayBuffer: async () => pngBytes.buffer,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  });
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // #composer should not own a separate drop listener now that #chat handles drops once.
+  assert.equal((h.byId.get("composer").listeners.get("drop") || []).length, 0);
+
+  // 1. Text drop on #chat attaches text file without triggering image attach error.
   h.api.setServerProps({ capabilities: { vision_loaded: true }, vision_loaded: true });
+  h.api.applyVisionProps({ modalities: { vision: true }, vision_loaded: true });
+  const chatEl = h.byId.get("chat");
+  chatEl.dispatchEvent({ type: "dragenter", preventDefault() {}, dataTransfer: { types: ["Files"] } });
+  assert.equal(chatEl.classList.contains("dragover"), true);
+
   let prevented = false;
-  h.byId.get("composer").dispatchEvent({
+  chatEl.dispatchEvent({
     type: "drop",
     preventDefault() { prevented = true; },
-    dataTransfer: { types: ["Files"], files: [imgFile] },
+    dataTransfer: { types: ["Files"], files: [makeTextFile("readme.txt", "hello world")] },
   });
-  await new Promise((r) => setImmediate(r));
-  assert.equal(prevented, false, "Image-only drop must not be intercepted when vision_loaded is true");
+  await flushAsync();
+  assert.equal(prevented, true);
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, 1);
+  assert.equal(h.api.getAttachments()[0].name, "readme.txt");
+  assert.ok(h.byId.get("text-attachments-list").innerHTML.includes("readme.txt"));
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 2. Image-only drop on #chat stages image when vision_loaded is true and never reports binary notice.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeImgFile("shot.png")] },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].name, "shot.png");
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 3. Mixed image + text drop on #chat attaches both without discarding either.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("diagram.png"), makeTextFile("notes.md", "# Notes")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[1].name, "diagram.png");
+  assert.equal(h.api.getAttachments().length, 2);
+  assert.equal(h.api.getAttachments()[1].name, "notes.md");
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 4. When vision_loaded=false, dropped images route to addImageFiles for the vision-disabled notice (not binary error),
+  //    while text files in the same drop still attach.
+  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
+  h.api.applyVisionProps({ modalities: { vision: false }, vision_loaded: false });
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("blocked.png"), makeTextFile("extra.js", "export const x = 1;")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2, "Blocked image must not be staged when vision is disabled");
+  assert.equal(h.api.getAttachments().length, 3, "Text file in mixed drop must still attach when vision is disabled");
+  assert.equal(h.api.getAttachments()[2].name, "extra.js");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
 
-  // When vision_loaded=false, image gets a clear text-only notice (not "is binary (not supported)").
-  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
-  await h.api.addTextFiles([imgFile], { fromDrop: false });
+  // 5. Click-to-attach image via addTextFiles(fromDrop: false) still shows image-specific notice (not binary error).
+  await h.api.addTextFiles([makeImgFile("picked.png")], { fromDrop: false });
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   const notice = h.byId.get("text-attach-notice-text").textContent;
   assert.ok(notice.includes("image file"), `Expected image-specific notice, got: ${notice}`);
   assert.ok(!notice.includes("is binary (not supported)"));
+
+  // 6. Drop while busy clears .dragover state and does not attach files.
+  h.api.setStaged([]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return { ok: true, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return { ok: true, json: async () => ({ count: 2, context_max: 4096 }) };
+  });
+  h.byId.get("input").value = "hold busy";
+  h.byId.get("composer").requestSubmit();
+  await flushAsync();
+  assert.equal(h.api.getBusy(), true);
+  const prevAttCount = h.api.getAttachments().length;
+  const prevStagedCount = h.api.getStaged().length;
+  chatEl.classList.add("dragover");
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeTextFile("ignored.txt", "nope"), makeImgFile("ignored.png")] },
+  });
+  await flushAsync();
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, prevAttCount);
+  assert.equal(h.api.getStaged().length, prevStagedCount);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await flushAsync();
 });
 
 test("save() handles IndexedDB QuotaExceededError by stripping raw attachment text and surfacing warning", async () => {
