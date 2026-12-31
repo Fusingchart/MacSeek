@@ -108,6 +108,10 @@ class MockElement extends MockNode {
     this._open = false;
     this._rawInnerHTML = null;
     this.innerHTMLWrites = 0;
+    this.isConnected = true;
+    this._ownerDocument = null;
+    this.showModalCalls = 0;
+    this.closeCalls = 0;
     this.classList = {
       add: (...classes) => {
         const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -190,7 +194,26 @@ class MockElement extends MockNode {
     const s = String(v);
     if (s) this.appendChild(new MockText(s));
   }
-  focus() {}
+  focus() {
+    if (this._ownerDocument) this._ownerDocument.activeElement = this;
+  }
+  showModal() {
+    this.showModalCalls++;
+    this._open = true;
+    this.attributes.set("open", "");
+  }
+  close() {
+    this.closeCalls++;
+    this._open = false;
+    this.attributes.delete("open");
+    this.dispatchEvent({ type: "close" });
+  }
+  contains(node) {
+    for (let cur = node; cur; cur = cur.parentNode) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
   click() {
     this.dispatchEvent({ type: "click", preventDefault() {} });
   }
@@ -321,7 +344,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
     "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
     "text-attachments-bar", "text-attachments-list",
-    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
@@ -336,13 +359,14 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
-    "f-api-key", "api-base", "api-curl",
+    "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id === "zoom-modal" ? "dialog" : id === "zoom-close" || id.startsWith("tab-btn-") ? "button" : "div");
   }
+  for (const el of byId.values()) el._ownerDocument = null;
   const tabSettingsBtn = byId.get("tab-btn-settings");
   tabSettingsBtn.setAttribute("role", "tab");
   tabSettingsBtn.dataset.tab = "settings";
@@ -356,7 +380,9 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
+  byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -375,8 +401,13 @@ function createHarness(initialMsgs = [], opts = {}) {
   const document = {
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
+    activeElement: null,
     execCommand: () => false,
-    createElement: (tag) => new MockElement(tag),
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      el._ownerDocument = document;
+      return el;
+    },
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
@@ -403,6 +434,10 @@ function createHarness(initialMsgs = [], opts = {}) {
     },
   };
 
+  document.activeElement = document.body;
+  for (const el of byId.values()) el._ownerDocument = document;
+  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
+
   let fetchImpl = async () => ({
     ok: true,
     json: async () => ({
@@ -415,7 +450,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
-    innerHeight: 900,
+    innerHeight: opts.innerHeight ?? 900,
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -425,7 +460,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    matchMedia: opts.matchMedia || ((q) => ({ matches: Boolean(opts.mobile && String(q).includes("max-width: 860px")), addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -449,6 +484,27 @@ function createHarness(initialMsgs = [], opts = {}) {
     AbortController,
     TextDecoder,
     TextEncoder,
+    FileReader: opts.FileReader || class MockFileReader {
+      readAsDataURL(file) {
+        this.result = (file && file.dataUrl) || `data:${(file && file.type) || "application/octet-stream"};base64,AA==`;
+        queueMicrotask(() => { if (this.onload) this.onload(); });
+      }
+    },
+    Image: opts.Image || class MockImage {
+      set src(url) {
+        this._src = url;
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        queueMicrotask(() => {
+          if (String(url).startsWith("data:image/")) {
+            if (this.onload) this.onload();
+          } else if (this.onerror) {
+            this.onerror(new Error("invalid image"));
+          }
+        });
+      }
+      get src() { return this._src || ""; }
+    },
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -456,7 +512,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1681,30 +1737,132 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
   await new Promise((r) => setImmediate(r));
 });
 
-test("text attachment drop ignores images when vision_loaded is true and never reports image as binary", async () => {
-  const h = createHarness();
-  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-  const imgFile = { name: "shot.png", type: "image/png", size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer };
+test("unified #chat drop router handles text drops, image drops, mixed drops, and vision-disabled errors", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes(">DROP FILES OR IMAGES TO ATTACH</div>"), "Drop overlay should advertise both files and images");
 
-  // When vision_loaded=true, drop handler ignores image-only drop and does not call preventDefault or show binary notice.
+  const h = createHarness();
+  const enc = new TextEncoder();
+  const makeTextFile = (name, content, type = "text/plain") => {
+    const bytes = enc.encode(content);
+    return { name, type, size: bytes.length, arrayBuffer: async () => bytes.buffer };
+  };
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const makeImgFile = (name) => ({
+    name,
+    type: "image/png",
+    size: pngBytes.length,
+    arrayBuffer: async () => pngBytes.buffer,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  });
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // #composer should not own a separate drop listener now that #chat handles drops once.
+  assert.equal((h.byId.get("composer").listeners.get("drop") || []).length, 0);
+
+  // 1. Text drop on #chat attaches text file without triggering image attach error.
   h.api.setServerProps({ capabilities: { vision_loaded: true }, vision_loaded: true });
+  h.api.applyVisionProps({ modalities: { vision: true }, vision_loaded: true });
+  const chatEl = h.byId.get("chat");
+  chatEl.dispatchEvent({ type: "dragenter", preventDefault() {}, dataTransfer: { types: ["Files"] } });
+  assert.equal(chatEl.classList.contains("dragover"), true);
+
   let prevented = false;
-  h.byId.get("composer").dispatchEvent({
+  chatEl.dispatchEvent({
     type: "drop",
     preventDefault() { prevented = true; },
-    dataTransfer: { types: ["Files"], files: [imgFile] },
+    dataTransfer: { types: ["Files"], files: [makeTextFile("readme.txt", "hello world")] },
   });
-  await new Promise((r) => setImmediate(r));
-  assert.equal(prevented, false, "Image-only drop must not be intercepted when vision_loaded is true");
+  await flushAsync();
+  assert.equal(prevented, true);
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, 1);
+  assert.equal(h.api.getAttachments()[0].name, "readme.txt");
+  assert.ok(h.byId.get("text-attachments-list").innerHTML.includes("readme.txt"));
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 2. Image-only drop on #chat stages image when vision_loaded is true and never reports binary notice.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeImgFile("shot.png")] },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].name, "shot.png");
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 3. Mixed image + text drop on #chat attaches both without discarding either.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("diagram.png"), makeTextFile("notes.md", "# Notes")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[1].name, "diagram.png");
+  assert.equal(h.api.getAttachments().length, 2);
+  assert.equal(h.api.getAttachments()[1].name, "notes.md");
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 4. When vision_loaded=false, dropped images route to addImageFiles for the vision-disabled notice (not binary error),
+  //    while text files in the same drop still attach.
+  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
+  h.api.applyVisionProps({ modalities: { vision: false }, vision_loaded: false });
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("blocked.png"), makeTextFile("extra.js", "export const x = 1;")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2, "Blocked image must not be staged when vision is disabled");
+  assert.equal(h.api.getAttachments().length, 3, "Text file in mixed drop must still attach when vision is disabled");
+  assert.equal(h.api.getAttachments()[2].name, "extra.js");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
 
-  // When vision_loaded=false, image gets a clear text-only notice (not "is binary (not supported)").
-  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
-  await h.api.addTextFiles([imgFile], { fromDrop: false });
+  // 5. Click-to-attach image via addTextFiles(fromDrop: false) still shows image-specific notice (not binary error).
+  await h.api.addTextFiles([makeImgFile("picked.png")], { fromDrop: false });
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   const notice = h.byId.get("text-attach-notice-text").textContent;
   assert.ok(notice.includes("image file"), `Expected image-specific notice, got: ${notice}`);
   assert.ok(!notice.includes("is binary (not supported)"));
+
+  // 6. Drop while busy clears .dragover state and does not attach files.
+  h.api.setStaged([]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return { ok: true, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return { ok: true, json: async () => ({ count: 2, context_max: 4096 }) };
+  });
+  h.byId.get("input").value = "hold busy";
+  h.byId.get("composer").requestSubmit();
+  await flushAsync();
+  assert.equal(h.api.getBusy(), true);
+  const prevAttCount = h.api.getAttachments().length;
+  const prevStagedCount = h.api.getStaged().length;
+  chatEl.classList.add("dragover");
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeTextFile("ignored.txt", "nope"), makeImgFile("ignored.png")] },
+  });
+  await flushAsync();
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, prevAttCount);
+  assert.equal(h.api.getStaged().length, prevStagedCount);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await flushAsync();
 });
 
 test("save() handles IndexedDB QuotaExceededError by stripping raw attachment text and surfacing warning", async () => {
@@ -1918,6 +2076,130 @@ test("vision_encoding phase, live vision stats, and zero decode_tok_s render acc
   assert.equal(slotEl.innerHTML, "");
 });
 
+test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const fileInputMatch = html.match(/<input id="file-input"[^>]*accept="([^"]+)"/);
+  assert.ok(fileInputMatch, "Expected #file-input accept attribute");
+  assert.equal(
+    fileInputMatch[1],
+    "image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp"
+  );
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl || "data:application/octet-stream;base64,iVBORw0KGgo=";
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(val) {
+      this._src = val;
+      queueMicrotask(() => {
+        if (/^data:image\//i.test(val)) {
+          this.naturalWidth = 16;
+          this.naturalHeight = 12;
+          if (this.onload) this.onload();
+        } else if (this.onerror) {
+          this.onerror();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: MockImage });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: true, modalities: { vision: true } }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+
+  // Unsupported formats must be rejected with allowed-formats error and never staged.
+  for (const bad of [
+    { name: "diagram.svg", type: "image/svg+xml", size: 64 },
+    { name: "photo.avif", type: "image/avif", size: 64 },
+    { name: "scan.tiff", type: "image/tiff", size: 64 },
+    { name: "photo.heif", type: "image/heif", size: 64 },
+    { name: "photo.avif", type: "", size: 64 },
+  ]) {
+    assert.equal(h.api.isImageFile(bad), true, `${bad.name} should route as an image file`);
+    await h.api.addImageFiles([bad]);
+    assert.equal(h.api.getStaged().length, 0, `${bad.name} must not be staged`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+    const errText = h.byId.get("attach-err-msg").textContent;
+    for (const fmt of ["PNG", "JPEG", "WebP", "GIF", "HEIC", "BMP"]) {
+      assert.ok(errText.includes(fmt), `Expected ${fmt} in error message: ${errText}`);
+    }
+  }
+
+  // Valid PNG with empty file.type resolves image/png, normalizes data URL, and stages one tile.
+  const emptyMimePng = {
+    name: "photo.png",
+    type: "",
+    size: 128,
+    _dataUrl: "data:application/octet-stream;base64,iVBORw0KGgo=",
+  };
+  assert.equal(h.api.isImageFile(emptyMimePng), true);
+  assert.equal(h.api.resolveAllowedImageMime(emptyMimePng), "image/png");
+  await h.api.addImageFiles([emptyMimePng]);
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].type, "image/png");
+  assert.equal(h.api.getStaged()[0].dataUrl, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.api.safeImageUrl(h.api.getStaged()[0].dataUrl), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("saved vision chat blocks submit when vision_loaded is false and clears on new text-only chat", async () => {
+  const savedImg = {
+    id: 1,
+    name: "photo.png",
+    type: "image/png",
+    bytes: 68,
+    width: 1,
+    height: 1,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Describe this", images: [savedImg] },
+    { role: "assistant", content: "A tiny pixel." },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  assert.equal(h.byId.get("send").disabled, true, "#send must be disabled when history has images and vision is off");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true, "#attach-err must show vision-disabled notice");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // Attempting to submit must NOT append a user message or call /v1/chat/completions.
+  h.byId.get("input").value = "Follow-up question";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "Blocked submit must not add a user message");
+  assert.equal(chatCalls, 0, "Blocked submit must not call /v1/chat/completions");
+  assert.equal(h.byId.get("send").disabled, true);
+
+  // Starting a fresh text-only chat clears the alert and re-enables #send even with vision_loaded=false.
+  h.byId.get("newchat").click(); // arm confirmation
+  h.byId.get("newchat").click(); // confirm clear
+  assert.equal(h.api.getMsgs().length, 0);
+  assert.equal(h.byId.get("send").disabled, false, "#send must be enabled in a fresh text-only chat");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false, "#attach-err must clear on fresh chat");
+});
+
 test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
@@ -1947,9 +2229,10 @@ test("mobile header reflows status onto a full-width second row at <= 560px with
   );
   assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
 
-  // Preserve 860px single-row tablet rules and 44px touch targets.
+  // Preserve 860px single-row tablet rules and 44px touch targets via global --target-min token.
   assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
-  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?:root\s*\{\s*--target-min:\s*44px;\s*\}/);
 });
 
 test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
@@ -1983,4 +2266,464 @@ test("@media (forced-colors: active) styles overflow budget bar, invalid banners
   assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
+
+test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = style.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `Expected CSS rule for ${selector}`);
+    return m[2];
+  };
+
+  // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
+  const tabsBtn = rule(".tabs button");
+  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
+  assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
+
+  // Requirement 2: .tkv and .tkv-bar .row wrap without white-space: nowrap
+  assert.match(rule(".tkv"), /flex-wrap:\s*wrap/);
+  assert.doesNotMatch(rule(".tkv .k"), /white-space:\s*nowrap/);
+  assert.doesNotMatch(rule(".tkv .v"), /white-space:\s*nowrap/);
+  assert.match(rule(".tkv-bar .row"), /flex-wrap:\s*wrap/);
+
+  // Requirement 3: .field and .toggle-row use rem-based tracks bounded by percentage cap
+  assert.match(rule(".field"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*5\.5rem\s*,\s*\d+%\s*\)/);
+  assert.match(rule(".toggle-row"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*6rem\s*,\s*\d+%\s*\)/);
+
+  // Requirement 4: .tools-bar and .schema-bar wrap and .tstatus does not ellipsis-clip
+  assert.match(rule(".tools-bar"), /flex-wrap:\s*wrap/);
+  const tstatus = rule(".tools-bar .tstatus");
+  assert.doesNotMatch(tstatus, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(tstatus, /white-space:\s*nowrap/);
+  assert.match(rule(".schema-bar"), /flex-wrap:\s*wrap/);
+
+  // Requirement 5: .kv wraps so left-column labels do not collapse
+  assert.match(rule(".kv"), /flex-wrap:\s*wrap/);
+
+  // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
+  assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?--target-min:\s*44px/);
+});
+
+test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<dialog id="zoom-modal" aria-label="Image preview">'), "#zoom-modal must be a native <dialog>");
+  assert.ok(html.includes(".tile-thumb:focus-visible"), "Staged thumbnail buttons must style :focus-visible");
+  assert.ok(html.includes("#zoom-modal::backdrop"), "Native dialog must style ::backdrop");
+
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  const img = { id: 1, name: "diagram.png", bytes: 2048, width: 320, height: 240, dataUrl: "data:image/png;base64,AAAA" };
+  h.api.setStaged([img]);
+  h.api.renderTray();
+
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(trayHtml.includes('<button class="tile-thumb" type="button" data-zoom-staged="0" aria-label="Preview diagram.png">'));
+  assert.ok(trayHtml.includes('</button><button class="tile-rm" type="button" data-rm-staged="0" aria-label="Remove diagram.png">X</button>'));
+
+  const zModal = h.byId.get("zoom-modal");
+  const zClose = h.byId.get("zoom-close");
+  const zImg = h.byId.get("zoom-img");
+  const trigger = new MockElement("button");
+  trigger._ownerDocument = h.document;
+  trigger.isConnected = true;
+
+  // Opening via openZoom calls showModal() and focuses #zoom-close.
+  h.api.openZoom(img, trigger);
+  assert.equal(zModal.open, true);
+  assert.equal(zModal.showModalCalls, 1);
+  assert.equal(h.document.activeElement, zClose);
+  assert.equal(zImg.src, img.dataUrl);
+
+  // Global Escape listener must not clear inline editing while #zoom-modal is open.
+  const firstId = h.api.getMsgs()[0].id;
+  const editBtn = new MockElement("button");
+  editBtn.dataset.act = "edit";
+  editBtn.dataset.id = firstId;
+  editBtn.closest = () => editBtn;
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.ok(h.api.findInlineEditor(firstId), "Inline editor should be active before Escape");
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.ok(h.api.findInlineEditor(firstId), "Global Escape must not clear edit state while #zoom-modal is open");
+
+  // Closing restores focus to connected trigger and clears #zoom-img src attribute.
+  h.api.closeZoom();
+  assert.equal(zModal.open, false);
+  assert.equal(zModal.closeCalls, 1);
+  assert.equal(zImg.getAttribute("src"), null);
+  assert.equal(h.document.activeElement, trigger);
+
+  // If trigger is detached before close, focus falls back to #input.
+  h.api.openZoom(img, trigger);
+  trigger.isConnected = false;
+  h.api.closeZoom();
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("composer uses rem container query to stack actions and wraps #text-attachments-bar", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  // form#composer must declare inline-size container containment
+  assert.match(styleBlock, /form#composer\s*\{[^}]*container-type:\s*inline-size/i);
+
+  // @container query must use rem threshold and stack .composer-row with 44px touch targets
+  const containerIdx = styleBlock.search(/@container\s+composer\s*\(\s*max-width:\s*38rem\s*\)/);
+  assert.ok(containerIdx >= 0, "Expected @container composer (max-width: 38rem) rule");
+  const maxHeightIdx = styleBlock.indexOf("@media (max-height: 450px)");
+  const maxWidth860Idx = styleBlock.indexOf("@media (max-width: 860px)");
+  assert.ok(containerIdx > maxWidth860Idx, "@container rule must appear after @media (max-width: 860px)");
+  assert.ok(containerIdx < maxHeightIdx, "@container rule must appear before @media (max-height: 450px)");
+
+  const containerBlock = styleBlock.slice(containerIdx, maxHeightIdx);
+  assert.match(containerBlock, /\.composer-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(containerBlock, /#input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  assert.match(containerBlock, /min-width:\s*0/);
+  assert.match(containerBlock, /min-height:\s*44px/);
+  assert.match(containerBlock, /white-space:\s*normal/);
+
+  // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
+  assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Static markup checks (Requirements 1-5)
+  assert.match(html, /id="attach-text"[^>]*aria-label="Attach local text or code files"/);
+  assert.match(html, /id="attach"[^>]*aria-label="Attach images"/);
+  assert.match(html, /class="budget-track"[^>]*role="progressbar"[^>]*aria-label="Token budget usage"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"[^>]*aria-valuetext=/);
+  assert.match(html, /id="schema-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /id="tools-err"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /id="api-key-err"[^>]*role="alert"[^>]*hidden/);
+
+  const h = createHarness();
+
+  // Requirement 1: renderBudget updates aria-valuenow and aria-valuetext on #budget-track
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 10000, default_max_tokens: 2000 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 10000, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  const trackEl = h.byId.get("budget-track");
+  assert.equal(trackEl.getAttribute("aria-valuenow"), "20");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("2,000"));
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("8,000 REMAINING"));
+
+  // Requirement 2: renderToolsStatus toggles aria-invalid and aria-describedby on #tools-json
+  const toolsEl = h.byId.get("tools-json");
+  h.api.prefs.tools = "{bad json";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), "true");
+  assert.equal(toolsEl.getAttribute("aria-describedby"), "tools-err");
+  assert.equal(h.byId.get("tools-err").hidden, false);
+
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"get_weather"}}]';
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+  assert.equal(h.byId.get("tools-err").hidden, true);
+
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 3: updateSchemaUI toggles aria-invalid and aria-describedby on #schema-body
+  const schemaEl = h.byId.get("schema-body");
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  assert.equal(schemaEl.getAttribute("aria-describedby"), "schema-status");
+
+  h.api.prefs.schema_body = '{"type":"object"}';
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  h.api.prefs.output_format = "text";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 4: HTTP 401 from /props, /v1/stats, and /v1/chat/completions links #f-api-key to #api-key-err
+  const apiKeyEl = h.byId.get("f-api-key");
+  const apiKeyErrEl = h.byId.get("api-key-err");
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+  assert.ok(apiKeyErrEl.textContent.length > 0);
+
+  // Successful /props clears auth error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/stats sets error; 200 from /v1/stats clears it
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/chat/completions sets error (and finally's refreshStats also sees 401 until key is fixed)
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 2, context_max: 4096, remaining: 4094 }) };
+  });
+  h.byId.get("input").value = "hi";
+  h.byId.get("composer").requestSubmit();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  // Subsequent 200 from /props clears error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // Requirement 6: toolCallsHtml includes fnName in textarea and button aria-labels (single & multi-pending)
+  const singleMsg = {
+    id: "m1",
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"NYC"}' } }],
+  };
+  const singleHtml = h.api.toolCallsHtml(singleMsg, 0, false, [singleMsg]);
+  assert.ok(singleHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(singleHtml.includes('aria-label="Submit tool result for get_weather and continue"'));
+  assert.ok(singleHtml.includes('aria-label="Save tool result for get_weather"'));
+
+  const multiMsg = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "lookup_time", arguments: "{}" } },
+    ],
+  };
+  const multiHtml = h.api.toolCallsHtml(multiMsg, 0, false, [multiMsg]);
+  assert.ok(multiHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
+});
+
+test("web/index.html enforces global --target-min CSS tokens for buttons across desktop and coarse-pointer viewports", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Default --target-min in :root and global button base rule
+  assert.match(css, /:root\s*\{[^}]*--target-min:\s*24px;/, "Expected --target-min: 24px in :root");
+  assert.match(css, /button\s*\{\s*min-width:\s*var\(--target-min\);\s*min-height:\s*var\(--target-min\);\s*\}/, "Expected base button rule using --target-min");
+
+  // .tile-rm uses --target-min instead of hardcoded 20px dimensions
+  const tileRmMatch = css.match(/\.tile-rm\s*\{[^}]*\}/);
+  assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
+  assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
+  assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
+  const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
+  const coarseBlock = coarseMatch[1];
+  assert.match(coarseBlock, /:root\s*\{\s*--target-min:\s*44px;\s*\}/, "Expected --target-min: 44px in coarse-pointer media query");
+  assert.ok(coarseBlock.includes(".msg .tools .branch-pos"));
+  assert.ok(coarseBlock.includes("details.think summary"));
+  assert.ok(coarseBlock.includes("details.diag summary"));
+  assert.ok(coarseBlock.includes(".field input"));
+  assert.ok(coarseBlock.includes("min-height: var(--target-min)"));
+  assert.ok(!coarseBlock.includes("header .acts button"), "Redundant button selectors should be removed from coarse-pointer allowlist");
+
+  // On coarse/mobile viewports, .tile-rm sits beside .tile-thumb instead of overlapping it.
+  assert.match(coarseBlock, /\.tile-box\s*\{[^}]*display:\s*flex/, "Coarse/mobile .tile-box should lay out thumbnail and remove button side-by-side");
+  assert.match(coarseBlock, /\.tile-rm\s*\{[^}]*position:\s*static/, "Coarse/mobile .tile-rm must not overlay .tile-thumb");
+});
+
+test("mobile dock caps #input autosize, condenses #budget-bar, and preserves desktop and short-viewport rules", async () => {
+  const mkMatchMedia = ({ mobile = false, short = false } = {}) => {
+    const listeners = [];
+    const mq = (q) => ({
+      get matches() {
+        if (q.includes("max-width: 860px")) return mobile;
+        if (q.includes("max-height: 450px")) return short;
+        return false;
+      },
+      addEventListener: (_ev, fn) => listeners.push(fn),
+    });
+    return {
+      matchMedia: mq,
+      setState(next) {
+        if (next.mobile !== undefined) mobile = next.mobile;
+        if (next.short !== undefined) short = next.short;
+        for (const fn of listeners) fn();
+      },
+    };
+  };
+
+  // Mobile viewport (360x640): autosize caps at min(640*0.22, 96) = 96px and budget text is condensed.
+  const mm = mkMatchMedia({ mobile: true, short: false });
+  const h = createHarness([], { innerHeight: 640, matchMedia: mm.matchMedia });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 32768, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      return { ok: true, json: async () => ({ count: 2480, context_max: 32768, remaining: 26192 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  const input = h.byId.get("input");
+  input.scrollHeight = 400;
+  h.api.autosize();
+  assert.equal(input.style.height, "96px", "Mobile autosize must cap #input at 96px");
+
+  // Short-viewport fallback (max-height: 450px) caps at min(innerHeight * 0.25, 88).
+  mm.setState({ mobile: true, short: true });
+  assert.equal(input.style.height, "88px", "Short viewport autosize must cap #input at 88px");
+
+  // Desktop viewport (> 860px) caps at innerHeight * 0.4 and restores full budget text.
+  mm.setState({ mobile: false, short: false });
+  assert.equal(input.style.height, `${640 * 0.4}px`, "Desktop autosize must cap #input at 40% of innerHeight");
+  assert.ok(h.byId.get("budget-text").textContent.includes("REPLY MAX"), "Desktop budget text must show full REPLY MAX label");
+  assert.ok(h.byId.get("budget-rem").textContent.includes("REMAINING"), "Desktop budget remainder must show REMAINING");
+
+  // Switch back to mobile: budget bar condenses into single-line summary while #budget-track keeps full ARIA values.
+  mm.setState({ mobile: true, short: false });
+  assert.ok(h.byId.get("budget-text").textContent.includes("/ 32K TOK"), `Expected condensed 32K TOK label, got: ${h.byId.get("budget-text").textContent}`);
+  assert.ok(h.byId.get("budget-rem").textContent.endsWith("REM"), `Expected condensed REM label, got: ${h.byId.get("budget-rem").textContent}`);
+  const trackEl = h.byId.get("budget-track");
+  assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
+
+  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
+  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
+  assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
+  assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
+  assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
+});
+
+test("restoreFocus skips hidden, disabled, and detached controls and banner dismissals restore focus without background theft", () => {
+  const h = createHarness();
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  const attach = h.byId.get("attach");
+  const exportJson = h.byId.get("export-json");
+
+  // Hidden ancestor (#storage-bar.hidden === true), disabled, and disconnected candidates are skipped.
+  attach.disabled = true;
+  const detached = { isConnected: false, focus() { throw new Error("must not focus detached"); } };
+  const focused = h.api.restoreFocus([detached, "#export-json", "#attach", "#input"]);
+  assert.equal(focused, input);
+  assert.equal(h.document.activeElement, input);
+  attach.disabled = false;
+
+  // Background clearTextNotice() / setAttachError("") must NOT steal focus from another control.
+  send.focus();
+  h.api.clearTextNotice();
+  h.api.setAttachError("");
+  assert.equal(h.document.activeElement, send);
+
+  // Explicit banner dismiss clicks move focus to #input or #export-json.
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  send.focus();
+  h.byId.get("text-attach-notice-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  // Dismissing #storage-warn reveals #storage-bar and focuses #export-json.
+  h.api.enterStorageFallback(new Error("IndexedDB unavailable"));
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.equal(h.document.activeElement, exportJson);
+});
+
+test("mobile Escape closes the settings drawer and focuses #togglesettings while native #zoom-modal dialog retains higher priority", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile settings drawer.
+  toggle.click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Start an in-flight generation so we also verify Escape does not abort generation while #zoom-modal is open.
+  let aborted = false;
+  h.setFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+  }));
+  const genPromise = h.api.generate();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation should be busy");
+
+  // If native <dialog> #zoom-modal is open via showModal(), Escape closes it first without closing drawer or aborting generation.
+  zoomModal.showModal();
+  assert.equal(zoomModal.open, true);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(zoomModal.closeCalls, 1);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(aborted, false, "Escape while #zoom-modal is open must not abort generation");
+
+  // Next Escape closes the mobile settings drawer and returns focus to #togglesettings without aborting generation.
+  let prevented = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+  assert.equal(aborted, false, "Escape closing mobile drawer must not abort generation");
+
+  // Final Escape aborts the in-flight generation cleanly.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  await genPromise;
+  assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });

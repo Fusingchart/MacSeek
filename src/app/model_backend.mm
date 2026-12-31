@@ -195,6 +195,16 @@ static bool is_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>&
   return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 
+void ModelBackend::reset_kv_state() {
+  if (m_) m_->reset();
+  ckpt_.reset();
+  ckpt_toks_.clear();
+  ckpt_imgs_.clear();
+  hist_.clear();
+  context_used_.store(0, std::memory_order_relaxed);
+  hist_imgs_.clear();
+}
+
 bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
                                   const std::vector<int32_t>& raw_ids,
                                   std::vector<int32_t>& expanded_ids,
@@ -335,13 +345,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     hist_imgs_ = ckpt_imgs_;
     cached = ck;
   } else {
-    m_->reset();
-    ckpt_.reset();
-    ckpt_toks_.clear();
-    ckpt_imgs_.clear();
-    hist_.clear();
-    context_used_.store(0, std::memory_order_relaxed);
-    hist_imgs_.clear();
+    reset_kv_state();
   }
   {
     std::lock_guard<std::mutex> g(smu_);
@@ -400,9 +404,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     for (size_t i = prompt.size(); i-- > 0;) if (prompt[i] == assistant_id_) { cut = i + 1; break; }
   if (cut > cached && cut < prompt.size()) {
     std::vector<ds41::VlSpan> vsp;
-    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) return Finish::Error;
+    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) {
+      reset_kv_state();
+      return Finish::Error;
+    }
     if (m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
                     vsp.empty() ? nullptr : vsp.data(), (int)vsp.size()) < 0) {
+      reset_kv_state();
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
@@ -415,11 +423,13 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       pf_done_ = std::min(pf_total_, pf_base_offset_);
     }
     if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) {
+      reset_kv_state();
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
   } else {
     if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) {
+      reset_kv_state();
       set_error_if_empty(500, "server_error", "prefill failed");
       return Finish::Error;
     }
