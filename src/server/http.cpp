@@ -21,6 +21,7 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <system_error>
 
@@ -409,15 +410,52 @@ static bool origin_allowed(const std::string& origin, const std::vector<std::str
   return false;
 }
 
+static std::string sanitize_cors_request_headers(std::string_view raw) {
+  constexpr size_t kMaxInputBytes = 4096;
+  constexpr size_t kMaxTokenBytes = 128;
+  constexpr size_t kMaxTokenCount = 32;
+  constexpr size_t kMaxOutputBytes = 1024;
+  if (raw.empty() || raw.size() > kMaxInputBytes || has_cr_lf_nul(raw)) return {};
+
+  std::unordered_set<std::string> seen;
+  std::string out;
+  size_t count = 0;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t comma = raw.find(',', pos);
+    std::string_view item =
+        comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos);
+    std::string_view tok = trim_ows(item);
+    if (!tok.empty() && tok.size() <= kMaxTokenBytes && is_token(tok) &&
+        tok.find('*') == std::string_view::npos) {
+      std::string key = lower(std::string(tok));
+      if (seen.insert(std::move(key)).second) {
+        size_t add_len = (out.empty() ? 0 : 2) + tok.size();
+        if (count >= kMaxTokenCount || out.size() + add_len > kMaxOutputBytes) break;
+        if (!out.empty()) out += ", ";
+        out.append(tok.data(), tok.size());
+        count++;
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 static std::string cors_headers(const std::string& origin, const std::vector<std::string>& allowlist,
-                                bool is_preflight) {
+                                bool is_preflight, std::string_view req_headers = {}) {
   std::string h;
   if (origin_allowed(origin, allowlist)) {
     h += "Access-Control-Allow-Origin: " + origin + "\r\n";
-    h += "Vary: Origin\r\n";
     if (is_preflight) {
+      h += "Vary: Origin, Access-Control-Request-Headers\r\n";
       h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-      h += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+      std::string allow_headers = sanitize_cors_request_headers(req_headers);
+      if (allow_headers.empty()) allow_headers = "Authorization, Content-Type";
+      h += "Access-Control-Allow-Headers: " + allow_headers + "\r\n";
+    } else {
+      h += "Vary: Origin\r\n";
     }
   } else if (!allowlist.empty()) {
     h += "Vary: Origin\r\n";
@@ -664,9 +702,59 @@ class SseWriter {
 // Server
 // ---------------------------------------------------------------------------------------------------------------
 
-Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg) : tok_(t), be_(b), cfg_(std::move(cfg)) {
+namespace {
+
+uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+std::string make_instance_nonce() {
+  static std::atomic<uint64_t> instance_counter{0};
+  const uint64_t seq = instance_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t t_sys =
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+  const uint64_t t_steady =
+      static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const uint64_t pid = static_cast<uint64_t>(::getpid());
+
+  uint64_t r0 = 0;
+  uint64_t r1 = 0;
+  try {
+    std::random_device rd;
+    r0 = static_cast<uint64_t>(rd());
+    r1 = static_cast<uint64_t>(rd());
+  } catch (...) {
+    // Fall back to clock, PID, and process-wide atomic counter entropy if random_device throws.
+  }
+
+  uint64_t h = splitmix64(t_sys);
+  h = splitmix64(h ^ t_steady);
+  h = splitmix64(h ^ pid);
+  h = splitmix64(h ^ seq);
+  h = splitmix64(h ^ ((r0 << 32) ^ r1));
+
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[h & 0xfU];
+    h >>= 4;
+  }
+  return out;
+}
+
+}  // namespace
+
+Server::Server(const tok::Tokenizer& t, Backend& b, ServerConfig cfg)
+    : tok_(t), be_(b), cfg_(std::move(cfg)), id_nonce_(make_instance_nonce()) {
   if (cfg_.model_name.empty()) cfg_.model_name = be_.model_id();
   max_conns_ = std::max(1, cfg_.max_connections);
+}
+
+std::string Server::next_request_suffix() {
+  return id_nonce_ + "_" + std::to_string(++req_counter_);
 }
 Server::~Server() {
   stop();
@@ -1039,9 +1127,9 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
   const int wto = cfg_.write_timeout_ms;
   const std::string origin = rq.header("origin");
   if (rq.method == "OPTIONS") {
-    std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true) +
-                    "Content-Length: 0\r\n" + (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") +
-                    "\r\n";
+    const std::string req_hdrs = rq.header("access-control-request-headers");
+    std::string h = "HTTP/1.1 204 No Content\r\n" + cors_headers(origin, cfg_.cors_origins, true, req_hdrs) +
+                    (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") + "\r\n";
     return send_str(fd, h, wto);
   }
   const std::string cors_hdrs = cors_headers(origin, cfg_.cors_origins, false);
@@ -1170,6 +1258,13 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
     if (!mct->try_as_int<int>(p.max_tokens, 1))
       return fail("max_completion_tokens must be an integer >= 1");
   }
+  if (const Value* n = body.find("n"); n && !n->is_null()) {
+    int n_val = 1;
+    if (!n->try_as_int<int>(n_val, 1))
+      return fail("n must be an integer >= 1");
+    if (n_val > 1)
+      return fail("only n=1 is supported");
+  }
 
   auto parse_double_range = [&](const char* key, double& dst, double lo, double hi, bool lo_inclusive) -> bool {
     const Value* v = body.find(key);
@@ -1183,7 +1278,7 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   };
 
   if (!parse_double_range("temperature", p.temperature, 0.0, 2.0, true)) return false;
-  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, false)) return false;
+  if (!parse_double_range("top_p", p.top_p, 0.0, 1.0, true)) return false;
 
   if (const Value* v = body.find("top_k"); v && !v->is_null()) {
     if (!v->try_as_int<int>(p.top_k, 0)) return fail("top_k must be a non-negative integer");
@@ -1198,7 +1293,8 @@ bool parse_params(const Value& body, int default_max, int32_t n_vocab, GenParams
   if (rp && !rp->is_null()) {
     if (!rp->is_number()) return fail("repetition_penalty must be a positive finite number");
     const double d = rp->as_double();
-    if (!std::isfinite(d) || d <= 0.0) return fail("repetition_penalty must be > 0");
+    if (!std::isfinite(d) || d < 0.01 || d > 100.0)
+      return fail("repetition_penalty out of valid range");
     p.repetition_penalty = d;
   }
 
@@ -1380,15 +1476,28 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
     return send_response(fd, 400, error_json("request must include either 'messages' or 'content'"), keep_alive, cors_hdrs, wto);
 
   std::vector<int32_t> ids;
+  const size_t max_prompt = prompt_byte_limit();
   if (has_msgs) {
     chat::Options opt;
     std::string prompt;
     if (!chat::format_request(body, prompt, &err, &opt))
       return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+    if (prompt.size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(prompt.size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     ids = tok_.encode(prompt, true, false);
   } else {
     if (!content->is_string())
       return send_response(fd, 400, error_json("'content' must be a string"), keep_alive, cors_hdrs, wto);
+    if (content->str().size() > max_prompt) {
+      return send_response(fd, 413,
+                           error_json("prompt too large (" + std::to_string(content->str().size()) +
+                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
     const bool parse_special = body["parse_special"].as_bool(true);
     const bool add_special = body["add_special"].as_bool(false);
     ids = tok_.encode(content->str(), parse_special, add_special);
@@ -1397,17 +1506,32 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const long long count = (long long)ids.size();
   const long long ctx_max = (long long)be_.max_context();
   const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
+  const bool return_tokens = body["return_tokens"].as_bool(false);
 
-  Value r = Value::object();
-  r.set("count", Value(count));
-  r.set("context_max", Value(ctx_max));
-  r.set("remaining", Value(remaining));
-  if (body["return_tokens"].as_bool(false)) {
-    Value toks = Value::array();
-    for (int32_t id : ids) toks.push_back(Value((long long)id));
-    r.set("tokens", std::move(toks));
+  std::string resp;
+  resp.reserve(128 + (return_tokens ? ids.size() * 8 : 0));
+  auto append_int = [&](auto v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) resp.append(buf, (size_t)(ptr - buf));
+  };
+
+  resp += "{\"count\": ";
+  append_int(count);
+  resp += ", \"context_max\": ";
+  append_int(ctx_max);
+  resp += ", \"remaining\": ";
+  append_int(remaining);
+  if (return_tokens) {
+    resp += ", \"tokens\": [";
+    for (size_t i = 0; i < ids.size(); i++) {
+      if (i) resp += ", ";
+      append_int(ids[i]);
+    }
+    resp += ']';
   }
-  return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
+  resp += '}';
+  return send_response(fd, 200, resp, keep_alive, cors_hdrs, wto);
 }
 
 bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs) {
@@ -1458,8 +1582,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
-  const uint64_t req_id = ++req_counter_;
-  const std::string id = "chatcmpl-" + std::to_string(req_id);
+  const std::string req_suffix = next_request_suffix();
+  const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
   const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
@@ -1579,7 +1703,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
         for (const Value& tc : rep.tool_calls.arr()) {
           Value t = tc;
           t.set("index", Value(idx));
-          t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx)));
+          t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx)));
           idx++;
           tcs.push_back(std::move(t));
         }
@@ -1632,7 +1756,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
     int idx = 0;
     for (const Value& tc : rep.tool_calls.arr()) {
       Value t = Value::object();
-      t.set("id", Value("call_" + std::to_string(req_id) + "_" + std::to_string(idx++)));
+      t.set("id", Value("call_" + req_suffix + "_" + std::to_string(idx++)));
       t.set("type", Value("function"));
       t.set("function", tc["function"]);
       tcs.push_back(std::move(t));
@@ -1716,7 +1840,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive, c
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
   const bool stream = body["stream"].as_bool(false);
-  const std::string id = "cmpl-" + std::to_string(++req_counter_);
+  const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
   int n_gen = 0;

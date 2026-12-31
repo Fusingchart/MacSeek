@@ -251,6 +251,25 @@ bool read_resp(int fd, std::string& buf, Resp& r) {
   return true;
 }
 
+Resp http_req_hdr(int port, const std::string& method, const std::string& path,
+                  const std::vector<std::pair<std::string, std::string>>& hdrs,
+                  const std::string& body = "") {
+  Resp r;
+  int fd = connect_to(port);
+  if (fd < 0) return r;
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+  for (const auto& kv : hdrs) req += kv.first + ": " + kv.second + "\r\n";
+  if (!body.empty()) {
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  req += "\r\n" + body;
+  server::send_all(fd, req.data(), req.size());
+  std::string buf;
+  read_resp(fd, buf, r);
+  ::close(fd);
+  return r;
+}
+
 Resp http_req(int port, const std::string& method, const std::string& path, const std::string& body = "") {
   Resp r;
   int fd = connect_to(port);
@@ -545,12 +564,13 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     CHECK(srv.start());
     int port = srv.port();
 
-    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH)
+    // OPTIONS CORS preflight -> 204 (same-origin by default: no wildcard ACAO/ACAH, no Content-Length)
     Resp opt = http_req(port, "OPTIONS", "/v1/chat/completions");
     CHECK_EQ(opt.status, 204);
     std::string lh = lower_copy(opt.headers);
     CHECK(lh.find("access-control-allow-origin") == std::string::npos);
     CHECK(lh.find("access-control-allow-headers: *") == std::string::npos);
+    CHECK(lh.find("content-length") == std::string::npos);
     CHECK(opt.body.empty());
 
     // Missing UI -> 404 on / and /index.html
@@ -653,6 +673,115 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);
+
+    srv.stop();
+  }
+
+  // 1b. Scoped CORS preflight header validation, fallback, disallowed origin, and keep-alive reuse after 204
+  {
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.ui_path = "";
+    cfg.cors_origins = {"https://app.example"};
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    // Allowlisted preflight with SDK headers (x-stainless-*) + case-insensitive deduplication
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            "Authorization, Content-Type, x-stainless-os, x-stainless-lang, X-Stainless-OS"}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Access-Control-Allow-Origin: https://app.example\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+      CHECK(opt.headers.find(
+                "Access-Control-Allow-Headers: Authorization, Content-Type, x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+      CHECK(opt.body.empty());
+    }
+
+    // Malformed token filtering: drop '*', spaces, empty tokens, and keep valid tokens
+    {
+      Resp opt = http_req_hdr(
+          port, "OPTIONS", "/v1/chat/completions",
+          {{"Origin", "https://app.example"},
+           {"Access-Control-Request-Headers",
+            " , *, x-stainless-os, bad header, x-foo*bar, (paren), x-stainless-lang , "}});
+      CHECK_EQ(opt.status, 204);
+      CHECK(opt.headers.find("Vary: Origin, Access-Control-Request-Headers\r\n") != std::string::npos);
+      CHECK(opt.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(opt.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(opt.headers).find("content-length") == std::string::npos);
+    }
+
+    // All-invalid or overlong requested headers fall back to Authorization, Content-Type
+    {
+      Resp inv = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"},
+                               {"Access-Control-Request-Headers", "*, bad header, (invalid)"}});
+      CHECK_EQ(inv.status, 204);
+      CHECK(inv.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(inv.headers.find('*') == std::string::npos);
+      CHECK(lower_copy(inv.headers).find("content-length") == std::string::npos);
+
+      std::string overlong(5000, 'a');
+      Resp big = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://app.example"}, {"Access-Control-Request-Headers", overlong}});
+      CHECK_EQ(big.status, 204);
+      CHECK(big.headers.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos);
+      CHECK(lower_copy(big.headers).find("content-length") == std::string::npos);
+    }
+
+    // Disallowed origin: no ACAO/ACAH/ACAM, Vary: Origin, and no Content-Length on 204
+    {
+      Resp bad = http_req_hdr(port, "OPTIONS", "/v1/chat/completions",
+                              {{"Origin", "https://evil.example"},
+                               {"Access-Control-Request-Headers", "x-stainless-os, x-stainless-lang"}});
+      CHECK_EQ(bad.status, 204);
+      std::string lh = lower_copy(bad.headers);
+      CHECK(lh.find("access-control-allow-origin") == std::string::npos);
+      CHECK(lh.find("access-control-allow-headers") == std::string::npos);
+      CHECK(lh.find("access-control-allow-methods") == std::string::npos);
+      CHECK(bad.headers.find("Vary: Origin\r\n") != std::string::npos);
+      CHECK(lh.find("content-length") == std::string::npos);
+      CHECK(bad.body.empty());
+    }
+
+    // Keep-alive reuse after 204 No Content (without Content-Length) followed by GET /health
+    {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      std::string raw =
+          "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Origin: https://app.example\r\n"
+          "Access-Control-Request-Headers: x-stainless-os, x-stainless-lang\r\n\r\n"
+          "GET /health HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Connection: close\r\n\r\n";
+      server::send_all(fd, raw.data(), raw.size());
+      std::string buf;
+      Resp r1, r2;
+      CHECK(read_resp(fd, buf, r1) && r1.status == 204);
+      std::string lh1 = lower_copy(r1.headers);
+      CHECK(lh1.find("connection: keep-alive") != std::string::npos);
+      CHECK(lh1.find("content-length") == std::string::npos);
+      CHECK(r1.headers.find("Access-Control-Allow-Headers: x-stainless-os, x-stainless-lang\r\n") !=
+            std::string::npos);
+      CHECK(r1.body.empty());
+
+      CHECK(read_resp(fd, buf, r2) && r2.status == 200);
+      CHECK(lower_copy(r2.headers).find("connection: close") != std::string::npos);
+      CHECK_EQ(json::parse_or_null(r2.body)["status"].str(), std::string("ok"));
+      ::close(fd);
+    }
 
     srv.stop();
   }
@@ -806,6 +935,23 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     CHECK_NEAR(be.last_params.repetition_penalty, 1.25, 1e-9);
   }
 
+  // 3b. repetition_penalty and repeat_penalty bounds [0.01, 100.0]
+  for (const char* key : {"repetition_penalty", "repeat_penalty"}) {
+    for (double bad_val : {1e-50, 1e39, 0.009, 100.1}) {
+      json::Value rq = make_chat_req("hi");
+      rq.set(key, json::Value(bad_val));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 400);
+    }
+    for (double ok_val : {0.01, 100.0}) {
+      json::Value rq = make_chat_req("hi");
+      rq.set(key, json::Value(ok_val));
+      Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+      CHECK_EQ(r.status, 200);
+      CHECK_NEAR(be.last_params.repetition_penalty, ok_val, 1e-9);
+    }
+  }
+
   // 4. Array stop with empty-string filtering ("" must be ignored, earliest matching non-empty stop wins)
   {
     json::Value rq = make_chat_req("hi");
@@ -830,6 +976,69 @@ void test_parse_params_and_stop(const tok::Tokenizer& tk) {
     CHECK_EQ(r.status, 200);
     json::Value j = json::parse_or_null(r.body);
     CHECK_EQ(j["choices"][0]["message"]["content"].str(), std::string("alpha beta STOP1 gamma STOP2 delta"));
+  }
+
+  // 6. n parameter validation: omitted, null, and 1 succeed; other values return HTTP 400 invalid_request_error
+  {
+    auto make_comp_req = [](const std::string& prompt) {
+      json::Value rq = json::Value::object();
+      rq.set("prompt", json::Value(prompt));
+      return rq;
+    };
+
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      auto base_req = [&]() {
+        return std::string(path) == "/v1/chat/completions" ? make_chat_req("hi") : make_comp_req("hi");
+      };
+
+      // Omitted n -> 200
+      {
+        Resp r = http_req(port, "POST", path, base_req().dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+      // n: null -> 200
+      {
+        json::Value rq = base_req();
+        rq.set("n", json::Value());
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+      // n: 1 -> 200
+      {
+        json::Value rq = base_req();
+        rq.set("n", json::Value(1));
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 200);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["choices"].size(), (size_t)1);
+      }
+
+      // Invalid n values -> 400 invalid_request_error
+      std::vector<json::Value> bad_ns;
+      bad_ns.push_back(json::Value(0));
+      bad_ns.push_back(json::Value(-1));
+      bad_ns.push_back(json::Value(2));
+      bad_ns.push_back(json::Value(1.5));
+      bad_ns.push_back(json::Value("two"));
+      bad_ns.push_back(json::Value(true));
+      bad_ns.push_back(json::Value::array());
+      bad_ns.push_back(json::Value::object());
+      for (const json::Value& bn : bad_ns) {
+        json::Value rq = base_req();
+        rq.set("n", bn);
+        Resp r = http_req(port, "POST", path, rq.dump());
+        CHECK_EQ(r.status, 400);
+        json::Value j = json::parse_or_null(r.body);
+        CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+        if (bn.is_int() && bn.as_int() == 2) {
+          CHECK(j["error"]["message"].str().find("n=1") != std::string::npos);
+        }
+      }
+    }
   }
 
   srv.stop();
