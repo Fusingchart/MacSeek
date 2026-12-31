@@ -2,6 +2,8 @@
 // file, absolute offset) + typed metadata spot checks. Skips (exit 0) if the model files are absent.
 #include "gguf/gguf.hpp"
 #include "core/timer.hpp"
+#include "model/engram_hash.hpp"
+#include "store/engram.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -221,6 +223,97 @@ void test_malformed_and_bounds() {
     int probe_after = open("/dev/null", O_RDONLY);
     close(probe_after);
     CHECK(probe_before == probe_after, "fd leak on split constructor failure (%d vs %d)", probe_before, probe_after);
+  }
+
+  // expand_splits() rejects invalid split totals (00000 and > 1024)
+  check_throws([] { (void)ms::Gguf::expand_splits("/a/b-00001-of-00000.gguf"); }, "expand_splits 00000");
+  check_throws([] { (void)ms::Gguf::expand_splits("/a/b-00001-of-01025.gguf"); }, "expand_splits 01025");
+  CHECK(ms::Gguf::expand_splits("/a/b-00001-of-01024.gguf").size() == 1024, "expand_splits 1024");
+
+  // EngramHashParams::init() bounds and EngramHasher out-of-range token handling
+  {
+    std::vector<int64_t> tm(16), lm(8, 3), hv(48, 7), ho(48);
+    for (int i = 0; i < 16; i++) tm[(size_t)i] = i;
+    for (int i = 0; i < 48; i++) ho[(size_t)i] = (int64_t)i * 7;
+
+    ms::EngramHashParams p;
+    CHECK(p.init(tm, 2, lm, hv, ho, /*n_rows=*/336, /*vocab_size=*/16), "engram valid params");
+
+    {
+      auto bad_hv = hv;
+      bad_hv[5] = 0;
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, bad_hv, ho), "engram rejects zero prime");
+    }
+    {
+      auto bad_hv = hv;
+      bad_hv[5] = -3;
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, bad_hv, ho), "engram rejects negative prime");
+    }
+    {
+      auto bad_ho = ho;
+      bad_ho[5] = -1;
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, hv, bad_ho), "engram rejects negative offset");
+    }
+    {
+      auto bad_ho = ho;
+      bad_ho[5] = std::numeric_limits<int64_t>::max();
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, hv, bad_ho), "engram rejects offset+prime overflow");
+    }
+    {
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, hv, ho, /*n_rows=*/335, /*vocab_size=*/16), "engram rejects ho+hv > n_rows");
+    }
+    {
+      ms::EngramHashParams bp;
+      CHECK(!bp.init(tm, 2, lm, hv, ho, /*n_rows=*/336, /*vocab_size=*/17), "engram rejects short token_map");
+    }
+
+    // Out-of-range tokens in set_history() and hash_from() are treated as kDead
+    ms::EngramHasher h_oor(&p), h_mask(&p);
+    int32_t hist_oor[3] = {-5, 3, 999};
+    h_oor.set_history(hist_oor, 3, 3);
+    CHECK(h_oor.state().hist[0] == ms::EngramHasher::kDead &&
+          h_oor.state().hist[1] == 3 &&
+          h_oor.state().hist[2] == ms::EngramHasher::kDead, "engram set_history bounds");
+
+    int32_t toks_oor[4] = {1, -1, 16, std::numeric_limits<int32_t>::max()};
+    int32_t toks_ref[4] = {1, 0, 0, 0};
+    bool mask_ref[4] = {true, false, false, false};
+    uint32_t out_oor[4 * 48] = {}, out_ref[4 * 48] = {};
+    auto st_oor = h_oor.hash_from(ms::EngramHasher::State{}, toks_oor, 4, out_oor, nullptr);
+    auto st_ref = h_mask.hash_from(ms::EngramHasher::State{}, toks_ref, 4, out_ref, mask_ref);
+    CHECK(st_oor == st_ref && memcmp(out_oor, out_ref, sizeof out_oor) == 0, "engram hash_from out-of-range == kDead");
+  }
+
+  // EngramFetcher rejects row_bytes whose worst-case single-row aligned read exceeds IoPool scratch
+  {
+    int fd = open("/dev/null", O_RDONLY);
+    CHECK(fd >= 0, "open /dev/null");
+    if (fd >= 0) {
+      ms::EngramOptions exact_o;
+      exact_o.threads = 1;
+      exact_o.cache_bytes = 0;
+      exact_o.mode = ms::EngramReadMode::Exact;
+      exact_o.max_merge = 64u << 10;  // scratch = 81920 B
+      {
+        ms::EngramFetcher ok_f(fd, 0, 81920, 1, exact_o);
+        CHECK(ok_f.row_bytes() == 81920, "engram exact max scratch fit");
+      }
+      check_throws([&] { ms::EngramFetcher f(fd, 0, 81921, 1, exact_o); }, "engram exact oversized row_bytes");
+
+      ms::EngramOptions p16_o = exact_o;
+      p16_o.mode = ms::EngramReadMode::Page16K;
+      {
+        ms::EngramFetcher ok_f(fd, 0, 65536, 1, p16_o);
+        CHECK(ok_f.row_bytes() == 65536, "engram 16k max scratch fit");
+      }
+      check_throws([&] { ms::EngramFetcher f(fd, 0, 65538, 1, p16_o); }, "engram 16k oversized row_bytes");
+      close(fd);
+    }
   }
 }
 

@@ -2,6 +2,7 @@
 // Commands and flags are defined in src/core/cli.{hpp,cpp} (shared with tests/test_cli.cpp).
 // Model-backed commands (gen, bench, logits, snapshot, profile) live in src/app/model_cmds.mm.
 // -m defaults to $MACSEEK_MODEL / auto-detected split 1 (holds metadata + tokenizer).
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
@@ -27,6 +29,21 @@ using namespace ms;
 namespace ms { std::unique_ptr<server::Backend> make_model_backend(const tok::Tokenizer& t, const std::string& id); }
 
 namespace {
+
+template <typename T>
+bool parse_exact_int(std::string_view s, T& out) {
+  if (s.empty()) return false;
+  T v{};
+  auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+  out = v;
+  return true;
+}
+
+int parse_int_or(std::string_view s, int fallback) {
+  int v = fallback;
+  return parse_exact_int(s, v) ? v : fallback;
+}
 
 bool read_file(const std::string& path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
@@ -93,7 +110,7 @@ int cmd_tokenize(const cli::ParsedArgs& a) {
   auto tk = load_tok(a);
   const bool special = !a.flag("--no-parse-special");
   if (a.has("--bench")) {
-    int n = atoi(a.get("--bench").c_str());
+    int n = parse_int_or(a.get("--bench"), 0);
     double best = 1e30;
     size_t nt = 0;
     for (int i = 0; i < std::max(1, n); i++) {
@@ -193,8 +210,9 @@ int cmd_chat_format(const cli::ParsedArgs& a) {
   if (a.has("--thinking-mode")) body.set("thinking_mode", json::Value(a.get("--thinking-mode")));
   if (a.has("--effort")) {
     std::string e = a.get("--effort");
-    bool num = !e.empty() && e.find_first_not_of("0123456789") == std::string::npos;
-    body.set("reasoning_effort", num ? json::Value((long long)atoll(e.c_str())) : json::Value(e));
+    long long ev = 0;
+    bool num = !e.empty() && e[0] != '-' && parse_exact_int(e, ev);
+    body.set("reasoning_effort", num ? json::Value(ev) : json::Value(e));
   }
   if (a.flag("--no-drop-thinking")) body.set("drop_thinking", json::Value(false));
   if (a.flag("--no-gen-prompt")) body.set("add_generation_prompt", json::Value(false));
@@ -232,8 +250,8 @@ int cmd_serve(const cli::ParsedArgs& a) {
   }
   server::ServerConfig cfg;
   cfg.host = a.get("--host", "127.0.0.1");
-  cfg.port = atoi(a.get("--port", "8080").c_str());
-  if (a.has("--max-tokens")) cfg.default_max_tokens = atoi(a.get("--max-tokens").c_str());
+  cfg.port = parse_int_or(a.get("--port", "8080"), 0);
+  if (a.has("--max-tokens")) cfg.default_max_tokens = parse_int_or(a.get("--max-tokens"), 0);
   if (a.has("--api-key")) {
     cfg.api_key = a.get("--api-key");
   } else if (const char* env_key = getenv("MACSEEK_API_KEY")) {

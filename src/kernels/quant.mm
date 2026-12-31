@@ -242,7 +242,7 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
 void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                    bool accumulate);
 namespace {
-struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate; };
+struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
 struct MmTile { int tm, tn, nsg, nbuf; };
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
@@ -305,19 +305,21 @@ void encode_deq_f16(Enc& e, QType t, const Buffer& W, int rows, int cols, const 
   e.dispatch_threads(cols / epl, rows, 1, 64, 1);
 }
 void encode_mm_f16(Enc& e, const Buffer& w16, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
-                   bool accumulate, int x_stride) {
+                   bool accumulate, int x_stride, int y_stride, bool y_f16) {
   QMmArgs args{(uint32_t)n, (uint32_t)rows, (uint32_t)cols, (uint32_t)(cols * 2),
-               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)rows, accumulate ? 1u : 0u};
+               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)(y_stride ? y_stride : rows),
+               accumulate ? 1u : 0u, y_f16 ? 1u : 0u};
   e.set_pipeline("q_mm_f16_64x128");
   e.set_buffer(0, w16); e.set_buffer(1, X16); e.set_buffer(2, Y);
   e.set_value(3, args);
   e.dispatch_groups((rows + 127) / 128, (n + 63) / 64, 1, 128);
 }
 void encode_matmul_h_direct(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y,
-                            int n, bool accumulate, int x_stride) {
+                            int n, bool accumulate, int x_stride, int y_stride, bool y_f16) {
   const char* kn = kname(t);
   QMmArgs args{(uint32_t)n, (uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols),
-               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)rows, accumulate ? 1u : 0u};
+               (uint32_t)(x_stride ? x_stride : cols), (uint32_t)(y_stride ? y_stride : rows),
+               accumulate ? 1u : 0u, y_f16 ? 1u : 0u};
   std::string fn;
   int tm, tn, nsg;
   if (block_elems(t) == 1) {  // dense: right operand straight from device memory
@@ -346,17 +348,17 @@ void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count)
 }
 
 void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
-                     bool accumulate, int x_stride) {
+                     bool accumulate, int x_stride, int y_stride, bool y_f16) {
   check_matmul_args(t, rows, cols, n);
   if (should_predeq(t, rows, cols, n)) {  // dequantize W once to half (shared module scratch; barriers around it), then the dense GEMM
     Buffer& w16 = deq_scratch(e, (size_t)rows * cols * 2);
     e.barrier();
     encode_deq_f16(e, t, W, rows, cols, w16);
     e.barrier();
-    encode_mm_f16(e, w16, rows, cols, X16, Y, n, accumulate, x_stride);
+    encode_mm_f16(e, w16, rows, cols, X16, Y, n, accumulate, x_stride, y_stride, y_f16);
     return;
   }
-  encode_matmul_h_direct(e, t, W, rows, cols, X16, Y, n, accumulate, x_stride);
+  encode_matmul_h_direct(e, t, W, rows, cols, X16, Y, n, accumulate, x_stride, y_stride, y_f16);
 }
 
 void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
@@ -402,14 +404,16 @@ void encode_matmul_h_batch(Enc& e, const MatmulHItem* items, int count, int n) {
       e.barrier();
       for (int k = sb.begin; k < sb.end; k++) {
         const MatmulHItem& it = items[predeq_idx[k]];
-        encode_mm_f16(e, scratch.sub(offs[k], bytes[k]), it.rows, it.cols, it.X16, it.Y, n, it.accumulate, it.x_stride);
+        encode_mm_f16(e, scratch.sub(offs[k], bytes[k]), it.rows, it.cols, it.X16, it.Y, n, it.accumulate,
+                      it.x_stride, it.y_stride, it.y_f16);
       }
     }
   }
   // Dispatch non-predeq items without barriers (they do not touch deq_scratch and overlap concurrently with the last wave).
   for (int idx : direct_idx) {
     const MatmulHItem& it = items[idx];
-    encode_matmul_h_direct(e, it.t, it.W, it.rows, it.cols, it.X16, it.Y, n, it.accumulate, it.x_stride);
+    encode_matmul_h_direct(e, it.t, it.W, it.rows, it.cols, it.X16, it.Y, n, it.accumulate,
+                           it.x_stride, it.y_stride, it.y_f16);
   }
 }
 
@@ -793,6 +797,8 @@ bool moe_layout_check_enabled() { static const bool v = env_int("MACSEEK_MOEP_LA
 struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
+// optimized register-path QDeqq (2 KB TG-staged IQ2_S, vectorized loads, 4 specializations) and TK=64 down (0 = baseline default, 1 = opt-in)
+bool moe_deqq_opt() { static const bool v = env_int("MACSEEK_MOEP_DEQQ_OPT", 0) != 0; return v; }
 // register-path launch shapes (bench_qmatmul --real), "TMxTNkTKsNSG" ("0" = class off). Token-tile classes of 64, 48,
 // 32 and 16 tokens: an expert with m tokens gets ceil(m/64) tiles (one weight dequantization per tile), full 64-token
 // tiles plus the smallest class that holds the remainder (tensor work padded to 16 rows). Defaults per routed type
@@ -803,10 +809,11 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
       {"MACSEEK_MOEP_RGU64", "MACSEEK_MOEP_RGU48", "MACSEEK_MOEP_RGU", "MACSEEK_MOEP_RGU16"},
       {"MACSEEK_MOEP_RD64", "MACSEEK_MOEP_RD48", "MACSEEK_MOEP_RD", "MACSEEK_MOEP_RD16"}};
   const int tk_gu = (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::Q1_0) ? 64 : 32;
+  const int tk_dn = (moe_deqq_opt() && (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::Q1_0)) ? 64 : 32;
   static const MoeRKern dg[kMoeTileCls] = {{64, 16, 0, 4}, {48, 16, 0, 4}, {32, 32, 0, 4}, {16, 32, 0, 4}};
-  static const MoeRKern dd[kMoeTileCls] = {{64, 32, 32, 4}, {48, 32, 32, 4}, {32, 64, 32, 4}, {16, 64, 32, 4}};
+  static const MoeRKern dd[kMoeTileCls] = {{64, 32, 0, 4}, {48, 32, 0, 4}, {32, 64, 0, 4}, {16, 64, 0, 4}};
   MoeRKern d = down ? dd[cls] : dg[cls];
-  if (!down && d.tm) d.tk = tk_gu;
+  if (d.tm) d.tk = down ? tk_dn : tk_gu;
   std::string v = env_str(envs[down][cls], "");
   if (v == "0") return MoeRKern{0, 0, 0, 0};
   if (!v.empty()) sscanf(v.c_str(), "%dx%dk%ds%d", &d.tm, &d.tn, &d.tk, &d.nsg);
@@ -814,7 +821,10 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
 }
 struct QMoePArgs { uint32_t n, total, dim, inter, rb_gu, rb_d, k_per_token; };
 // device copy of the IQ grid tables for the register-path kernels (QMoeTbl in quant_moe_prefill.metal):
-// IQ1_S/IQ1_M (8192 uint) | IQ2_XXS (1024) | IQ2_XS (2048) | IQ2_S (4096) | IQ3_XXS (512) | IQ3_S (1024).
+//   MACSEEK_MOEP_DEQQ_OPT=1 (52 KB): IQ1_S (8192 uint) | IQ2_XXS (1024) | IQ2_XS (2048) | IQ2_S 2-bit packed (512) |
+//                                    IQ3_XXS (512) | IQ3_S (1024).
+//   MACSEEK_MOEP_DEQQ_OPT=0 (66 KB): IQ1_S (8192 uint) | IQ2_XXS (1024) | IQ2_XS (2048) | IQ2_S half (4096) |
+//                                    IQ3_XXS (512) | IQ3_S (1024).
 const Buffer& moe_tables() {
   static const Buffer b = [] {
     static const uint32_t g1[] = {Q_IQ1S_GRID_HALF_VALUES}, g2[] = {Q_IQ2XXS_GRID_HALF_VALUES},
@@ -823,11 +833,27 @@ const Buffer& moe_tables() {
     static_assert(sizeof(g1) == 8192 * 4 && sizeof(g2) == 1024 * 4 && sizeof(g2x) == 2048 * 4 &&
                       sizeof(g2s) == 4096 * 4 && sizeof(g3xxs) == 512 * 4 && sizeof(g3s) == 1024 * 4,
                   "grid table sizes");
-    Buffer t = Device::get().alloc(sizeof(g1) + sizeof(g2) + sizeof(g2x) + sizeof(g2s) + sizeof(g3xxs) + sizeof(g3s),
+    const bool opt = moe_deqq_opt();
+    uint8_t g2s_p[2048];
+    if (opt) {
+      auto code2 = [](uint16_t h) -> uint8_t {
+        if (h == 0x4800u) return 0u;  // 8.0h
+        if (h == 0x4e40u) return 1u;  // 25.0h
+        return 2u;                    // 43.0h (0x5160u)
+      };
+      for (size_t i = 0; i < 2048; i++) {
+        const uint32_t lo = g2s[2 * i], hi = g2s[2 * i + 1];
+        g2s_p[i] = (uint8_t)(code2(lo & 0xFFFFu) | (code2(lo >> 16) << 2) |
+                             (code2(hi & 0xFFFFu) << 4) | (code2(hi >> 16) << 6));
+      }
+    }
+    const size_t g2s_bytes = opt ? sizeof(g2s_p) : sizeof(g2s);
+    Buffer t = Device::get().alloc(sizeof(g1) + sizeof(g2) + sizeof(g2x) + g2s_bytes + sizeof(g3xxs) + sizeof(g3s),
                                    "quant.moe.tbl");
     uint8_t* p = (uint8_t*)t.cpu();
     auto cp = [&](const void* src, size_t n) { memcpy(p, src, n); p += n; };
-    cp(g1, sizeof(g1)); cp(g2, sizeof(g2)); cp(g2x, sizeof(g2x)); cp(g2s, sizeof(g2s));
+    cp(g1, sizeof(g1)); cp(g2, sizeof(g2)); cp(g2x, sizeof(g2x));
+    if (opt) cp(g2s_p, sizeof(g2s_p)); else cp(g2s, sizeof(g2s));
     cp(g3xxs, sizeof(g3xxs)); cp(g3s, sizeof(g3s));
     return t;
   }();
@@ -1014,9 +1040,23 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
     deq16(a.t_shared, a.shared.up, kExpertInter, kExpertDim, (size_t)kExpertInter * kExpertDim * 2);
   }
   e.barrier();
-  auto rname = [&](const char* kind, const char* kn, const MoeRKern& k) {
-    return std::string(kind) + kn + "_" + std::to_string(k.tm) + "x" + std::to_string(k.tn) + "k" + std::to_string(k.tk) +
-           "s" + std::to_string(k.nsg);
+  const bool deqq_opt = moe_deqq_opt();
+  auto moe_has_base = [](QType t) {
+    return t == QType::IQ2_S || t == QType::IQ3_XXS || t == QType::IQ3_S || t == QType::Q1_0 ||
+           t == QType::MXFP4 || t == QType::Q4_K || t == QType::Q3_K || t == QType::Q2_K;
+  };
+  auto moe_tg_bytes = [&](QType t) -> size_t {
+    if (t == QType::IQ3_XXS) return 2048;
+    if (t == QType::IQ2_S) return deqq_opt ? 2048 : 16;
+    if (t == QType::IQ2_XXS || t == QType::IQ3_S) return 4096;
+    if (t == QType::IQ2_XS) return 8192;
+    return 16;
+  };
+  auto rname = [&](const char* kind, const char* kn, QType t, const MoeRKern& k) {
+    std::string s = std::string(kind) + kn + "_" + std::to_string(k.tm) + "x" + std::to_string(k.tn) + "k" +
+                    std::to_string(k.tk) + "s" + std::to_string(k.nsg);
+    if (!deqq_opt && moe_has_base(t)) s += "_base";
+    return s;
   };
   // 2) gate + up + swiglu -> H (all dispatches of a phase run concurrently)
   auto gu = [&](const char* kn, QType t, const Buffer& tl, int nt, const MoeRKern& k) {
@@ -1026,9 +1066,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
     e.set_buffer(4, b_ptrs); e.set_buffer(5, b_offs); e.set_buffer(6, tl);
     if (path == 1) {
       e.set_buffer(7, moe_tables());
-      e.set_threadgroup_memory(0, t == QType::IQ3_XXS ? 2048 : (t == QType::IQ2_XXS || t == QType::IQ3_S) ? 4096 :
-                                  t == QType::IQ2_XS ? 8192 : 16);
-      e.set_pipeline(rname("q_moe_rgu_", kn, k).c_str());
+      e.set_threadgroup_memory(0, moe_tg_bytes(t));
+      e.set_pipeline(rname("q_moe_rgu_", kn, t, k).c_str());
       const int per_tg = k.tn * k.nsg;
       e.dispatch_groups((kExpertInter + per_tg - 1) / per_tg, nt, 1, 32 * k.nsg);
     } else {
@@ -1059,9 +1098,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
     e.set_buffer(4, b_ptrs); e.set_buffer(5, b_offs); e.set_buffer(6, tl);
     if (path == 1) {
       e.set_buffer(7, moe_tables());
-      e.set_threadgroup_memory(0, t == QType::IQ3_XXS ? 2048 : (t == QType::IQ2_XXS || t == QType::IQ3_S) ? 4096 :
-                                  t == QType::IQ2_XS ? 8192 : 16);
-      e.set_pipeline(rname("q_moe_rdown_", kn, k).c_str());
+      e.set_threadgroup_memory(0, moe_tg_bytes(t));
+      e.set_pipeline(rname("q_moe_rdown_", kn, t, k).c_str());
       const int per_tg = k.tn * k.nsg;
       e.dispatch_groups((kExpertDim + per_tg - 1) / per_tg, nt, 1, 32 * k.nsg);
     } else {
@@ -1075,7 +1113,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   if (sh_dense) {  // shared down was dequantized into W16 slot 2 during phase 2; run concurrently with routed down
     if (!(skip & 16)) {
       QMmArgs mm{(uint32_t)n, (uint32_t)kExpertDim, (uint32_t)kExpertInter, (uint32_t)(kExpertInter * 2),
-                 (uint32_t)kExpertInter, (uint32_t)kExpertDim, 0u};
+                 (uint32_t)kExpertInter, (uint32_t)kExpertDim, 0u, 0u};
       e.set_pipeline("q_mm_f16_64x128");
       e.set_buffer(0, s_w16.sub((size_t)2 * kExpertInter * kExpertDim * 2, (size_t)kExpertDim * kExpertInter * 2));
       e.set_buffer(1, s_h.sub((size_t)total * kExpertInter * 2, (size_t)n * kExpertInter * 2));
@@ -1089,10 +1127,10 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   e.barrier();
   // 4) deterministic reduction into Y
   if (skip & 32) return;
-  uint32_t hs = a.has_shared ? 1u : 0u;
+  uint32_t rflags = (a.has_shared ? 1u : 0u) | (a.overwrite ? 2u : 0u);
   e.set_pipeline("q_moe_reduce");
   e.set_buffer(0, s_z); e.set_buffer(1, a.Y); e.set_value(2, args);
-  e.set_buffer(3, a.slot_of.buf ? a.slot_of : a.scratch); e.set_value(4, hs);
+  e.set_buffer(3, a.slot_of.buf ? a.slot_of : a.scratch); e.set_value(4, rflags);
   e.dispatch_threads(kExpertDim / 4, n, 1, 64, 1);
 }
 

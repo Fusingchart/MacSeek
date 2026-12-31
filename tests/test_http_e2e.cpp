@@ -2393,6 +2393,108 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 8: HTTP JSON parse caps (/v1/chat/completions, /tokenize, /v1/completions)
+// ---------------------------------------------------------------------------------------------------------------
+void test_json_parse_caps(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("ok");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto make_int_array = [](size_t n) {
+    std::string s;
+    s.reserve(n * 2 + 2);
+    s += '[';
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += '2';
+    }
+    s += ']';
+    return s;
+  };
+  auto make_many_keys = [](size_t n, const std::string& extra_fields) {
+    std::string s = "{";
+    if (!extra_fields.empty()) {
+      s += extra_fields;
+      s += ',';
+    }
+    for (size_t i = 0; i < n; i++) {
+      if (i) s += ',';
+      s += "\"k" + std::to_string(i) + "\":0";
+    }
+    s += '}';
+    return s;
+  };
+
+  // /v1/chat/completions: reject > 65536 nodes and > 4096 keys with 400 before backend generation
+  {
+    std::string too_many_nodes =
+        std::string(R"({"messages":[{"role":"user","content":"hi"}],"extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    std::string too_many_keys = make_many_keys(4097, R"("messages":[{"role":"user","content":"hi"}])");
+    Resp r2 = http_req(srv.port(), "POST", "/v1/chat/completions", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 0);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/chat/completions",
+                         R"({"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /tokenize: reject > 65536 nodes and > 4096 keys with 400, accept valid payload with 200
+  {
+    std::string too_many_nodes =
+        std::string(R"({"content":"hi","extra":)") + make_int_array(65537) + "}";
+    Resp r1 = http_req(srv.port(), "POST", "/tokenize", too_many_nodes);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_keys = make_many_keys(4097, R"("content":"hi")");
+    Resp r2 = http_req(srv.port(), "POST", "/tokenize", too_many_keys);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/tokenize", R"({"content":"hello"})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 1);
+  }
+
+  // /v1/completions: reject > 4096 keys and > scaled max_nodes (ctx=131072 -> budget 135168) with 400,
+  // while allowing legitimate token-ID prompt arrays > 65536 elements.
+  {
+    std::string too_many_keys = make_many_keys(4097, R"("prompt":"hi")");
+    Resp r1 = http_req(srv.port(), "POST", "/v1/completions", too_many_keys);
+    CHECK_EQ(r1.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string too_many_nodes = std::string(R"({"prompt":)") + make_int_array(136000) + "}";
+    Resp r2 = http_req(srv.port(), "POST", "/v1/completions", too_many_nodes);
+    CHECK_EQ(r2.status, 400);
+    CHECK_EQ(be.call_count, 1);
+
+    std::string valid_tokens = std::string(R"({"prompt":)") + make_int_array(70000) + R"(,"max_tokens":4})";
+    Resp r_toks = http_req(srv.port(), "POST", "/v1/completions", valid_tokens);
+    CHECK_EQ(r_toks.status, 200);
+    CHECK_EQ(be.call_count, 2);
+    CHECK_EQ(be.last_prompt.size(), (size_t)70000);
+
+    Resp r_ok = http_req(srv.port(), "POST", "/v1/completions", R"({"prompt":"hello","max_tokens":4})");
+    CHECK_EQ(r_ok.status, 200);
+    CHECK_EQ(be.call_count, 3);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2406,6 +2508,7 @@ int main() {
   test_completions_validation(*tk);
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
+  test_json_parse_caps(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
