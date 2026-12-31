@@ -241,6 +241,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MVN_SG` | `0` (auto) | `src/kernels/quant.mm` | `matvec_n` simdgroups per threadgroup override (`0` = auto). |
 | `MACSEEK_MVB_NR` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` rows per thread override (`0` = auto). |
 | `MACSEEK_MVB_NSG` | `0` (auto) | `src/kernels/quant.mm` | Exact-verify `q_mv_b` simdgroups per threadgroup override (`0` = auto). |
+| `MACSEEK_MVB_KQUANT_EXACT` | `1` | `src/kernels/quant.mm` | Enable single-unpack `dot_b` reuse in `q_mv_b` for `Q4_K`, `Q3_K`, and `Q2_K` (`0` = fall back to per-token `Q::dot`). |
+| `MACSEEK_QUANT_ALU_LUT` | `0` | `src/kernels/quant.mm`, `src/kernels/quant_blocks.h` | Opt-in branchless ALU sign/grid computation for `Q1_0`, `IQ2_XXS`, and `IQ2_XS` (`0` = baseline constant-memory LUTs, `1` = branchless ALU). |
 | `MACSEEK_MM_TILE` | `""` (auto by `n`) | `src/kernels/quant.mm` | Fused matmul tile override (`TMxTN_bNB[_sNSG]`, e.g. `128x64_b2_s4`). |
 | `MACSEEK_MM_PREDEQ_N` | `512` | `src/kernels/quant.mm` | Minimum `n` to pre-dequantize weights to F16 for dense GEMM (`0` = never). |
 | `MACSEEK_MOE_GU_NR` | `2` | `src/kernels/quant.mm` | Decode routed MoE gate+up rows per thread. |
@@ -261,14 +263,15 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
+| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations) and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline kernels and `TK=32` down shapes, `1` = optimized). |
 | `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
 | `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
 | `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD64` | `64x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD48` | `48x32k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD` | `32x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD16` | `16x64k32s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
 
 ---
 

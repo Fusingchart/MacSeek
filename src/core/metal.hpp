@@ -3,6 +3,7 @@
 // include this header; .mm files can use the ObjC accessors (MACSEEK_OBJC section).
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,9 +34,12 @@ class Device {
   bool   add_resident(const std::vector<Buffer>& bufs);
   void   remove_resident(const std::vector<Buffer>& bufs);
   void   flush_shader_cache();                // persist any newly compiled pipelines to MTLBinaryArchive
+  ~Device();
+  Device(const Device&) = delete;
+  Device& operator=(const Device&) = delete;
  private:
   Device();
-  struct Impl; Impl* p;
+  struct Impl; std::unique_ptr<Impl> p;
 };
 
 // Process-wide encode counters (profiling: dispatches, barrier calls, barriers that follow at least one dispatch,
@@ -50,6 +54,8 @@ class Enc {
   explicit Enc(bool open_encoder);  // false: no compute encoder yet (call begin_encoder()/between before dispatching)
   void enqueue();         // reserve this command buffer's place in the queue now (commit later)
   ~Enc();                 // commits + waits if still open
+  Enc(const Enc&) = delete;
+  Enc& operator=(const Enc&) = delete;
   void set_pipeline(const char* fn);
   void set_pipeline(void* pso);
   void set_buffer(int idx, const Buffer& b);
@@ -73,7 +79,7 @@ class Enc {
   void* encoder();        // id<MTLComputeCommandEncoder>
   void* cmdbuf();         // id<MTLCommandBuffer>
  private:
-  struct Impl; Impl* p;
+  struct Impl; std::unique_ptr<Impl> p;
 };
 
 }  // namespace ms
