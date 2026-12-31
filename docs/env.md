@@ -224,6 +224,9 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_PF2_QBLOCK` | `64` | `src/kernels/attn.mm` | Queries per pipelined block in folded two-pass prefill attention. |
 | `MACSEEK_ATTN_PF2_PACKED` | `0` | `src/kernels/attn.mm` | Opt-in `<= 16 KiB` packed threadgroup-SRAM folded two-pass prefill attention kernels (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`; `0` = baseline, `1` = packed). |
 | `MACSEEK_ATTN_PF_IDX_QBLOCK` | `256` | `src/kernels/attn.mm` | Queries per pipelined block in prefill candidate-union indexer (`0` = whole chunk). |
+| `MACSEEK_ATTN_PF_IDX_OPT` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in prefill indexer optimization path: causal tile skip in `attn_idx_score_pf2`, dense query blocking, and `k = 2048` filtered merge (`0` = baseline, `1` = opt-in). |
+| `MACSEEK_ATTN_PF_DENSE_QBLOCK` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in dense prefill index layers (L2/8/14/20) query block size (e.g. `128`; `0` = whole chunk; gated by `MACSEEK_ATTN_PF_IDX_OPT=1`). |
+| `MACSEEK_ATTN_PF_MFILTER_2048` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in Layer 20 `BS` running top-2048 threshold-filtered merge in `attn_topk_merge_f` (`0` = baseline, `1` = opt-in; gated by `MACSEEK_ATTN_PF_IDX_OPT=1` and `MACSEEK_ATTN_PF_MFILTER=1`). |
 
 ### Architecture kernels (hyper-connections and router)
 

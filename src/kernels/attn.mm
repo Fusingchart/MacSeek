@@ -26,7 +26,7 @@ struct FinalUArgs { int k, sc_stride, cand_stride, start, ratio, mode; };
 struct CompactArgs { int n, k, cap, per_tg; };
 struct FinalArgs { int n, k, list_mode; };
 struct IdxQArgs { int start, n, actq; };
-struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows; };
+struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows, causal_skip; };
 struct MergeArgs { int n, k, cnt, ld_s, base, first; };
 struct UnionArgs { int n, mask_words, cap; };
 struct IdxPfListArgs { int start, n, ratio, kc0, kc, ld_s, mask_words, cap, qrows; };
@@ -54,10 +54,9 @@ Options Options::from_env() {
   o.pf_score_reg = env_int("MACSEEK_ATTN_PF_SCORE_REG", 1) != 0;
   o.pf_fold_softmax = env_int("MACSEEK_ATTN_PF_FOLD", 1) != 0;
 
-  o.pf_merge_filter = env_int("MACSEEK_ATTN_PF_MFILTER", 1) != 0;
   o.pf2_qblock = pf2_qblock_from_env(o.pf2_qblock);
   o.pf2_packed = pf2_packed_from_env(o.pf2_packed);
-  o.pf_idx_qblock = (int)env_int("MACSEEK_ATTN_PF_IDX_QBLOCK", o.pf_idx_qblock);
+  apply_pf_idx_opt_env(o);
   return o;
 }
 
@@ -673,7 +672,7 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
   }
   auto merge = [&](const Buffer& src, const Buffer& k_, const Buffer& i_, const Buffer& c_, int k, int cnt, int ld, int base, int first) {
     MergeArgs a{n, k, cnt, ld, base, first};
-    e.set_pipeline(s.opt.pf_merge_filter && k <= 512 ? "attn_topk_merge_f" : "attn_topk_merge");
+    e.set_pipeline(use_pf_merge_filter(s.opt, k) ? "attn_topk_merge_f" : "attn_topk_merge");
     e.set_buffer(0, src); e.set_buffer(1, k_); e.set_buffer(2, i_); e.set_buffer(3, c_); e.set_value(4, a);
     e.dispatch_groups(n, 1, 1, 1024);
   };
@@ -682,12 +681,11 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
     if (cs) merge(s.BS, s.Bk, s.Bi, s.Bc, kCandBlocks, 0, KC / 8, 0, 1);
     e.barrier();
   }
-  // Query blocking (pf_idx_qblock > 0): the score/merge chain of each key chunk runs per block of QBQ queries, two
-  // blocks in flight (stage t: one block's scorer, the other block's merge, no barrier between them), so each block's
-  // score rows S are still cache-resident when its merge reads them. 0: whole chunk at once.
-  // (Used for the candidate-union layers only: measured -9% there; no gain on the dense layers, whose scorer is
-  // compute-bound.)
-  const int QBQ = um && s.opt.pf_idx_qblock > 0 ? std::max(2, s.opt.pf_idx_qblock / 2 * 2) : n;
+  // Query blocking: the score/merge chain of each key chunk runs per block of QBQ queries, two blocks in flight
+  // (stage t: one block's scorer, the other block's merge, no barrier between them), so each block's score rows S/BS
+  // stay SLC-resident when its merge reads them. Candidate-union layers use pf_idx_qblock; dense layers use
+  // pf_dense_qblock when pf_idx_opt is enabled (0: whole chunk at once).
+  const int QBQ = effective_pf_idx_qblock(s.opt, um, n);
   const int nblk = (n + QBQ - 1) / QBQ;
   auto run_blocks = [&](int nch, auto&& score, auto&& mrg) {
     auto step = [&](int b, int t) { if (t & 1) mrg(b, t >> 1); else score(b, t >> 1); };
@@ -744,7 +742,8 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
     const int nch = (len_max + KC - 1) / KC;
     auto score = [&](int b, int ch) {
       const int q0 = qoff(b), nb = qcnt(b), kc0 = ch * KC, c = std::min(KC, len_max - kc0), nt = (nb + 1) / 2;
-      IdxPfArgs a{start + q0, nb, r, kc0, c, KC, um ? 1 : 0, s.mask_words, cs ? 1 : 0, s.cap[sl] + kRowPad, nt * 64};
+      IdxPfArgs a{start + q0, nb, r, kc0, c, KC, um ? 1 : 0, s.mask_words, cs ? 1 : 0, s.cap[sl] + kRowPad, nt * 64,
+                  s.opt.pf_idx_opt ? 1 : 0};
       e.set_pipeline(s.pf_score_reg_ok ? "attn_idx_score_pf2" : "attn_idx_score_pf");
       e.set_buffer(0, s.Qi.sub((size_t)q0 * kIH * kID * 2, (size_t)nt * 2 * kIH * kID * 2));
       e.set_buffer(1, s.wq.sub((size_t)q0 * kIH * 4, (size_t)nb * kIH * 4)); e.set_buffer(2, s.ikey[sl]);
@@ -757,7 +756,7 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
                     int base, int first) {
       const int q0 = qoff(b), nb = qcnt(b);
       MergeArgs a{nb, k, cnt, ld, base, first};
-      e.set_pipeline(s.opt.pf_merge_filter && k <= 512 ? "attn_topk_merge_f" : "attn_topk_merge");
+      e.set_pipeline(use_pf_merge_filter(s.opt, k) ? "attn_topk_merge_f" : "attn_topk_merge");
       e.set_buffer(0, src.sub((size_t)q0 * ld * 4, (size_t)nb * ld * 4));
       e.set_buffer(1, k_.sub((size_t)q0 * k * 4, (size_t)nb * k * 4)); e.set_buffer(2, i_.sub((size_t)q0 * k * 4, (size_t)nb * k * 4));
       e.set_buffer(3, c_.sub((size_t)q0 * 4, (size_t)nb * 4)); e.set_value(4, a);

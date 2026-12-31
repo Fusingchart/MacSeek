@@ -2,12 +2,14 @@
 // Attention module host API (MacSeek). See docs/modules/attn.md for layouts, semantics and numbers.
 // All encode_* functions only encode into the given Enc (no commit / wait). They insert the barriers they need
 // internally and end with a barrier, so outputs are safe to consume by the next dispatch.
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <vector>
+#include "core/env.hpp"
 #include "core/metal.hpp"
 
 namespace ms::attn {
@@ -53,9 +55,39 @@ struct Options {
   bool pf2_packed = false;  // folded path: <= 16 KiB threadgroup SRAM variants (attn_pf2_scores_packed / attn_pf2_pv_packed). env MACSEEK_ATTN_PF2_PACKED
   int pf_idx_qblock = 256;  // prefill candidate-union layers: score/merge per block of this many queries, 2 blocks in
                             // flight (score rows stay cache-resident; 0: whole chunk). env MACSEEK_ATTN_PF_IDX_QBLOCK
+  bool pf_idx_opt = false;  // opt-in prefill indexer optimization path: causal tile skip in attn_idx_score_pf2,
+                            // dense query blocking, and k=2048 filtered merge (0: baseline). env MACSEEK_ATTN_PF_IDX_OPT
+  int pf_dense_qblock = 0;  // opt-in dense prefill index layers (L2/8/14/20): queries per block (e.g. 128), 2 blocks
+                            // in flight so S+BS stay within 24-32 MiB SLC (0: whole chunk). env MACSEEK_ATTN_PF_DENSE_QBLOCK
+  bool pf_merge_filter_2048 = false;  // opt-in prefill Layer 20 BS running top-k merge (k=2048) threshold-filtered
+                                      // compaction (exact). env MACSEEK_ATTN_PF_MFILTER_2048
   int pf_heads_tg = 8;     // heads per sparse-attention threadgroup, prefill (8: 128 threads | 16: 256 threads). env MACSEEK_ATTN_PF_HEADS
   static Options from_env();
 };
+
+// Portable prefill-indexer optimization helpers (shared by attn.mm and CPU reference tests).
+inline void apply_pf_idx_opt_env(Options& o) {
+  o.pf_merge_filter = env_int("MACSEEK_ATTN_PF_MFILTER", o.pf_merge_filter ? 1 : 0) != 0;
+  o.pf_idx_qblock = (int)env_int("MACSEEK_ATTN_PF_IDX_QBLOCK", o.pf_idx_qblock);
+  o.pf_idx_opt = env_int("MACSEEK_ATTN_PF_IDX_OPT", o.pf_idx_opt ? 1 : 0) != 0;
+  o.pf_dense_qblock = (int)env_int("MACSEEK_ATTN_PF_DENSE_QBLOCK", o.pf_dense_qblock);
+  o.pf_merge_filter_2048 = env_int("MACSEEK_ATTN_PF_MFILTER_2048", o.pf_merge_filter_2048 ? 1 : 0) != 0;
+}
+
+inline int effective_pf_idx_qblock(const Options& o, bool is_cand_union_layer, int n) {
+  const int raw = is_cand_union_layer ? o.pf_idx_qblock : (o.pf_idx_opt ? o.pf_dense_qblock : 0);
+  return raw > 0 ? std::max(2, raw / 2 * 2) : n;
+}
+
+inline bool use_pf_merge_filter(const Options& o, int k) {
+  if (!o.pf_merge_filter) return false;
+  if (k <= kTopk) return true;
+  return o.pf_idx_opt && o.pf_merge_filter_2048 && k <= kCandBlocks;
+}
+
+inline bool pf2_tile_causally_empty(int start, int q0, int ratio, int kc0, int tg_x) {
+  return kc0 + tg_x * 128 >= (start + q0 + 2) / ratio;
+}
 
 // Portable parsers for MACSEEK_ATTN_PF2_PACKED and MACSEEK_ATTN_PF2_QBLOCK (shared by Options::from_env and CPU tests).
 inline bool parse_pf2_packed_str(const char* v, bool dflt = false) {
