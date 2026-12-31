@@ -4,14 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <thread>
 #include <type_traits>
-#include <unistd.h>
 
 #include "core/env.hpp"
 #include "core/model_path.hpp"
@@ -64,14 +65,12 @@ struct Model::Impl {
   Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
-  Buffer pids, pw;                   // (unused)
   Buffer plog;                       // decode: router logits of layers l+1..l+D applied to layer l's FFN input
   Buffer plog_n;
   Buffer dbg, dbg2;                        // MACSEEK_DBG_DUMP: per-layer FFN input x (after attention) / layer output x
   Buffer erow_b[2]; int erow_cur = 0;   // engram row buffers: current chunk / next chunk prefetch
   struct EPend { bool active = false; const int32_t* toks = nullptr; int n = 0, pos = 0, b = 0; EngramHasher::State next_state; EngramFetcher::Ticket t0, t1; } epend;
   Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts
-  arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)
   bool weights_resident = false;
   bool cache_flushed = false;
   MemStatus mem_base;
@@ -611,8 +610,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.logits = A((size_t)cfg_.vocab * 4, "logits");
   P.amax_i = A(64, "amax_i"); P.amax_v = A(64, "amax_v");
   P.topk_v = A(64 * 4, "topk_v"); P.topk_i = A(64 * 4, "topk_i"); P.topk_lse = A(64, "topk_lse");
-  P.pids = A(64, "pids"); P.pw = A(64, "pw"); P.plog = A(4 * 384 * 4, "plog"); P.plog_n = AS(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
-  P.asc2 = arch::Scratch::create(64, 1);
+  P.plog = A(4 * 384 * 4, "plog"); P.plog_n = AS(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
   P.moe_dec_scratch = A(q::moe_decode_scratch_bytes(), "moe_dec");
   const int total = (int)n * 6;
   for (int i = 0; i < 2; i++) {
@@ -685,7 +683,8 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     sc.cap = settle_cap;
     sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
     sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
-    ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
+    ms0 = settle_memory(ms0, sc, [] { return mem_status(); },
+                        [](int us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); });
     breq.mem = ms0;
     budget = compute_arena_budget(breq);
   }
@@ -752,10 +751,6 @@ bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset,
     }
   }
   return true;
-}
-
-bool Model::attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err) {
-  return attach_vision_projector(vision_, std::move(ve), cfg_.dim, err);
 }
 
 void Model::reset() {
