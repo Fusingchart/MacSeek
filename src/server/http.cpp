@@ -1915,6 +1915,26 @@ struct TextStream {
   }
 };
 
+constexpr size_t kHttpJsonMaxNodes = 65536;
+constexpr size_t kHttpJsonMaxCompletionNodes = 300000;
+constexpr size_t kHttpJsonMaxObjectKeys = 4096;
+
+json::ParseOptions http_json_parse_options(size_t max_nodes = kHttpJsonMaxNodes) {
+  json::ParseOptions opt;
+  opt.max_nodes = max_nodes;
+  opt.max_object_keys = kHttpJsonMaxObjectKeys;
+  return opt;
+}
+
+size_t completion_json_max_nodes(int max_ctx) {
+  size_t budget = kHttpJsonMaxNodes;
+  if (max_ctx > 0) {
+    const size_t ctx_nodes = static_cast<size_t>(max_ctx) + 4096;
+    if (ctx_nodes > budget) budget = ctx_nodes;
+  }
+  return std::min(budget, kHttpJsonMaxCompletionNodes);
+}
+
 }  // namespace
 
 size_t Server::prompt_byte_limit() const {
@@ -1927,7 +1947,7 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
 
   const Value* msgs = body.find("messages");
@@ -2002,7 +2022,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
   chat::Options opt;
   std::string prompt;
@@ -2295,7 +2315,8 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   const int wto = cfg_.write_timeout_ms;
   Value body;
   std::string err;
-  if (!json::parse(rq.body, body, &err) || !body.is_object())
+  if (!json::parse(rq.body, body, &err, http_json_parse_options(completion_json_max_nodes(be_.max_context()))) ||
+      !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
   std::vector<int32_t> ids;
   const Value& pr = body["prompt"];

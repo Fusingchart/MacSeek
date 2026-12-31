@@ -212,10 +212,12 @@ struct ArchNormParams {
   float eps;
   uint has_weight;
   uint in_stride;    // floats between rows of x
-  uint out_stride;   // floats between rows of y
+  uint out_stride;   // elements (floats or halves) between rows of y
+  uint out_f16;      // 0: device float* y, 1: device half* y
+  uint pad;
 };
 
-// y = x * rsqrt(mean(x^2) + eps) * w. One threadgroup per row. y may alias x.
+// y = x * rsqrt(mean(x^2) + eps) * w. One threadgroup per row. y may alias x when !out_f16.
 kernel void arch_rmsnorm(device const float* x [[buffer(0)]],
                          device const float* w [[buffer(1)]],
                          device float* y [[buffer(2)]],
@@ -227,12 +229,17 @@ kernel void arch_rmsnorm(device const float* x [[buffer(0)]],
                          ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float scratch[32];
   device const float* xr = x + (ulong)row * p.in_stride;
-  device float* yr = y + (ulong)row * p.out_stride;
   float ss = 0.0f;
   for (uint i = tid; i < p.dim; i += T) ss += xr[i] * xr[i];
   ss = arch_tg_sum(ss, scratch, sg, lane, T / 32);
   float r = rsqrt(ss / float(p.dim) + p.eps);
-  for (uint i = tid; i < p.dim; i += T) yr[i] = xr[i] * r * (p.has_weight ? w[i] : 1.0f);
+  if (p.out_f16) {
+    device half* yh = (device half*)y + (ulong)row * p.out_stride;
+    for (uint i = tid; i < p.dim; i += T) yh[i] = half(xr[i] * r * (p.has_weight ? w[i] : 1.0f));
+  } else {
+    device float* yr = y + (ulong)row * p.out_stride;
+    for (uint i = tid; i < p.dim; i += T) yr[i] = xr[i] * r * (p.has_weight ? w[i] : 1.0f);
+  }
 }
 
 // Same, one simdgroup per row (small dims, e.g. 128/512): grid ceil(n_rows/8) x 256.
@@ -246,12 +253,17 @@ kernel void arch_rmsnorm_sg(device const float* x [[buffer(0)]],
   uint row = tg * 8 + sg;
   if (row >= p.n_rows) return;
   device const float* xr = x + (ulong)row * p.in_stride;
-  device float* yr = y + (ulong)row * p.out_stride;
   float ss = 0.0f;
   for (uint i = lane; i < p.dim; i += 32) ss += xr[i] * xr[i];
   ss = simd_sum(ss);
   float r = rsqrt(ss / float(p.dim) + p.eps);
-  for (uint i = lane; i < p.dim; i += 32) yr[i] = xr[i] * r * (p.has_weight ? w[i] : 1.0f);
+  if (p.out_f16) {
+    device half* yh = (device half*)y + (ulong)row * p.out_stride;
+    for (uint i = lane; i < p.dim; i += 32) yh[i] = half(xr[i] * r * (p.has_weight ? w[i] : 1.0f));
+  } else {
+    device float* yr = y + (ulong)row * p.out_stride;
+    for (uint i = lane; i < p.dim; i += 32) yr[i] = xr[i] * r * (p.has_weight ? w[i] : 1.0f);
+  }
 }
 
 // Bandwidth reference for bench_arch: out[g] = sum of a contiguous slice (float4 loads, 8 per thread in flight).
