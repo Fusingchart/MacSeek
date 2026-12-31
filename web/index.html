@@ -4493,7 +4493,8 @@ function scheduleBudget(immediate = false) {
 }
 
 // ---------- generation ----------
-let busy = false, ctrl = null, poll = null;
+let busy = false, ctrl = null;
+let statsTimer = null, statsInFlight = false, statsPending = false, statsPromise = null, prefillTarget = null;
 function setBusy(b) {
   if (b) { resetNewchatConfirm(); clearImportConfirm(); }
   busy = b;
@@ -4679,17 +4680,8 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   else render();
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
-  poll = setInterval(async () => {
-    try {
-      const r = await apiFetch("/v1/stats");
-      if (!r.ok) return;
-      const s = await r.json();
-      if (s && s.phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done) && first == null) {
-        a.progress = `${Math.round(s.prefill_done).toLocaleString()} / ${Math.round(s.prefill_total).toLocaleString()}`;
-        a.progressPct = (100 * s.prefill_done) / s.prefill_total; renderSoon();
-      }
-    } catch {}
-  }, 700);
+  prefillTarget = a;
+  scheduleStats();
   try {
     const reqBody = continueNode ? buildBody({ continueNode: a }) : buildBody({ excludeId: a.id });
     const r = await apiFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody), signal: ctrl.signal });
@@ -4747,8 +4739,15 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
           if (ch && ch.delta) {
             const hasToolDelta = Array.isArray(ch.delta.tool_calls) && ch.delta.tool_calls.length > 0;
             if (ch.delta.reasoning_content || ch.delta.content || hasToolDelta) {
-              if (first == null) first = performance.now() - t0;
+              if (first == null) {
+                first = performance.now() - t0;
+                if (prefillTarget === a) {
+                  prefillTarget = null;
+                  scheduleStats();
+                }
+              }
               delete a.progress;
+              delete a.progressPct;
             }
             if (ch.delta.reasoning_content) {
               if (continuePostThink) a.content += ch.delta.reasoning_content;
@@ -4803,7 +4802,8 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       a.meta = sanitizeMeta(Object.assign({}, a.meta, { finish: "stopped" })) || { finish: "stopped" };
     }
   } finally {
-    clearInterval(poll); delete a.progress; delete a.progressPct;
+    if (prefillTarget === a) prefillTarget = null;
+    delete a.progress; delete a.progressPct;
     const finalMeta = sanitizeMeta(Object.assign({}, a.meta, { ttft: first }));
     if (finalMeta) a.meta = finalMeta;
     else delete a.meta;
@@ -5075,33 +5075,61 @@ function setAuthError(active, msg = "401 Unauthorized — API key required") {
     }
   }
 }
-async function refreshStats() {
-  try {
-    const r = await apiFetch("/v1/stats");
-    if (r.status === 401) {
-      authRequired = true;
-      $("#dot").className = "dot off";
-      $("#phase").textContent = "AUTH REQUIRED";
-      if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
-      setAuthError(true);
-      renderApiBox();
-      return;
-    }
-    if (!r.ok) throw new Error("http " + r.status);
-    const s = await r.json();
-    if (!s || typeof s !== "object") throw new Error("bad stats");
-    if (authRequired) {
-      authRequired = false;
-      if (!busy) $("#hint-left").textContent = "READY";
-      setAuthError(false);
-      renderApiBox();
-      if (!serverProps) loadProps();
-    } else {
-      setAuthError(false);
-    }
+function scheduleStats() {
+  if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+  if (document.hidden || statsInFlight) return;
+  const delay = prefillTarget ? 700 : 1500;
+  statsTimer = setTimeout(() => {
+    statsTimer = null;
+    refreshStats({ fromTimer: true });
+  }, delay);
+}
+function refreshStats({ fromTimer = false } = {}) {
+  if (document.hidden) {
+    if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+    return Promise.resolve();
+  }
+  if (statsInFlight) {
+    if (!fromTimer) statsPending = true;
+    return statsPromise || Promise.resolve();
+  }
+  if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+  statsInFlight = true;
+  statsPromise = (async () => {
+    try {
+      do {
+        statsPending = false;
+        try {
+          const r = await apiFetch("/v1/stats");
+          if (r.status === 401) {
+            authRequired = true;
+            $("#dot").className = "dot off";
+            $("#phase").textContent = "AUTH REQUIRED";
+            if (!busy) $("#hint-left").textContent = "API KEY REQUIRED — SET IN SETTINGS";
+            setAuthError(true);
+            renderApiBox();
+            continue;
+          }
+          if (!r.ok) throw new Error("http " + r.status);
+          const s = await r.json();
+          if (!s || typeof s !== "object") throw new Error("bad stats");
+          if (authRequired) {
+            authRequired = false;
+            if (!busy) $("#hint-left").textContent = "READY";
+            setAuthError(false);
+            renderApiBox();
+            if (!serverProps) loadProps();
+          } else {
+            setAuthError(false);
+          }
 
-    const phase = typeof s.phase === "string" && s.phase ? s.phase : null;
-    const isBusy = phase === "prefill" || phase === "decode";
+          const phase = typeof s.phase === "string" && s.phase ? s.phase : null;
+          if (prefillTarget && phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
+            prefillTarget.progress = `${Math.round(s.prefill_done).toLocaleString()} / ${Math.round(s.prefill_total).toLocaleString()}`;
+            prefillTarget.progressPct = (100 * s.prefill_done) / s.prefill_total;
+            renderSoon();
+          }
+          const isBusy = phase === "prefill" || phase === "decode";
     $("#dot").className = "dot" + (isBusy ? " busy" : "");
     if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
       $("#phase").textContent = `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%`;
@@ -5228,11 +5256,26 @@ async function refreshStats() {
       if (alertEl) alertEl.hidden = true;
     }
     renderBudget();
-  } catch {
-    $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
-  }
+        } catch {
+          $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
+        }
+      } while (statsPending && !document.hidden);
+    } finally {
+      statsInFlight = false;
+      statsPromise = null;
+      statsPending = false;
+      scheduleStats();
+    }
+  })();
+  return statsPromise;
 }
-setInterval(refreshStats, 1500);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+  } else {
+    refreshStats();
+  }
+});
 
 // ---------- server props & capabilities ----------
 let curlTimer = null;
