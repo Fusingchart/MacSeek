@@ -17,6 +17,13 @@ bool matmul_supported(QType t);
 bool moe_routed_supported(QType t);
 bool moe_shared_supported(QType t);
 
+namespace detail {
+const char* kname(QType t);
+const char* moe_routed_name(QType t);
+const char* moe_shared_name(QType t);
+const char* mm_moe_name(QType t);
+}  // namespace detail
+
 // Launch shape encode_matvec would use for this matrix (auto table + MACSEEK_MV_* overrides): splitting a matrix into
 // row chunks that all use this shape (chunk rows a multiple of nr*rsg) gives bit-identical rows.
 MvCfg matvec_cfg(QType t, int rows, int cols);
@@ -177,6 +184,15 @@ inline int select_moe_prefill_path(int requested_path, int env_path, bool layout
 // the GPU's cooperative-tensor layout matches q_coop_deq. Returns false when MACSEEK_MOEP_PATH != 1 or the layout
 // differs (encode_moe_prefill falls back to path 0).
 bool moe_prefill_layout_ok();
+// Batched startup layout-probe handle for q_moe_layout_check (MACSEEK_BATCH_LAYOUT_PROBES=1).
+// encode_moe_prefill_layout_probe() encodes q_moe_layout_check into `e` without waiting; after caller calls
+// e.wait(), finish_moe_prefill_layout_probe() reads back and caches the result and releases temporary buffers.
+struct MoeLayoutProbe {
+  Buffer x, z, r;
+  bool active = false;
+};
+MoeLayoutProbe encode_moe_prefill_layout_probe(Enc& e);
+void finish_moe_prefill_layout_probe(MoeLayoutProbe& probe);
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a);
 
 }  // namespace ms::q

@@ -282,11 +282,6 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
   e.dispatch_groups(n, 1, 1, 1024);
 }
 
-bool engram_row_supported(int gtype) {
-  return gtype == 20 || gtype == 12 || gtype == 11 || gtype == 10 || gtype == 13 || gtype == 14 || gtype == 8 ||
-         gtype == 30 || gtype == 43;
-}
-
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   ARCH_PSO(p_iq4, "arch_iq4nl_rows");
   ARCH_PSO(p_q4k, "arch_q4k_rows");
@@ -320,10 +315,6 @@ void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buff
 
 void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   encode_engram_rows(e, 20, src, row_stride, dst, n_rows);
-}
-
-bool embed_supported(int gtype) {
-  return gtype == 14 || gtype == 13 || gtype == 8 || gtype == 30 || gtype == 1;
 }
 
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
