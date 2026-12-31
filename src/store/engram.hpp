@@ -27,7 +27,8 @@ struct EngramOptions {
   size_t cache_bytes = 512ull << 20;    // row cache (0 = off); SPEC: <= 1 GiB
   bool nocache = true;                  // F_NOCACHE fd (do not let 103 GiB of random pages churn the page cache)
   uint32_t max_merge = 64 << 10;        // page modes: max bytes of one merged read
-  static EngramOptions from_env();      // MACSEEK_ENGRAM_THREADS, MACSEEK_ENGRAM_MODE=exact|4k|16k, MACSEEK_ENGRAM_CACHE_MB
+  bool cache_opt = true;                // exact set counts + fast range reduction (MACSEEK_ENGRAM_CACHE_OPT=0 rollback)
+  static EngramOptions from_env();      // MACSEEK_ENGRAM_THREADS, MACSEEK_ENGRAM_MODE=exact|4k|16k, MACSEEK_ENGRAM_CACHE_MB, MACSEEK_ENGRAM_CACHE_OPT
 };
 
 struct EngramStats {
@@ -59,12 +60,18 @@ class EngramFetcher {
 
   uint32_t row_bytes() const { return row_bytes_; }
   uint64_t n_rows() const { return n_rows_; }
+  size_t cache_sets() const { return (size_t)n_sets_; }
   GType type() const { return type_; }
   const EngramOptions& options() const { return o_; }
   EngramStats stats() const;
   void reset_stats();
 
  private:
+  friend struct EngramFetcherTestPeer;
+  struct alignas(128) Stripe {
+    std::mutex mu;
+    uint32_t clock = 0;
+  };
   void init();
   void cache_put(uint64_t row, const char* data);
   int fd_ = -1;
@@ -79,8 +86,7 @@ class EngramFetcher {
   std::vector<uint64_t> keys_;          // row + 1 (0 = empty)
   std::vector<uint32_t> ages_;
   std::vector<char> data_;
-  std::unique_ptr<std::mutex[]> locks_;
-  std::atomic<uint32_t> clock_{0};
+  std::unique_ptr<Stripe[]> stripes_;
   mutable std::mutex smu_;
   EngramStats st_;
 };
