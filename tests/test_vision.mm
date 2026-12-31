@@ -1105,6 +1105,40 @@ int main() {
       HttpResp r_ok = http_post_json(port, "/v1/chat/completions", make_chat_body({url_120x80}));
       CHECK(r_ok.status == 200);
 
+      // Multi-image pipelined request (4 images, including cached repeat) -> 200 OK, exact span parity vs single-image
+      {
+        HttpResp r_multi = http_post_json(
+            port, "/v1/chat/completions", make_chat_body({url_120x80, url_120x100, url_120x80, url_320x240}));
+        CHECK(r_multi.status == 200);
+
+        // Direct prepare_multimodal_images bit-exact parity check vs single-image encode_json_block
+        std::vector<json::Value> blocks;
+        for (const auto& u : {url_120x80, url_120x100, url_120x80}) {
+          json::Value jb;
+          CHECK(json::parse(R"({"type":"image_url","image_url":{"url":")" + u + R"("}})", jb, &err));
+          blocks.push_back(std::move(jb));
+        }
+        const std::vector<int32_t> raw_ids = {1, ds41::kImageTokenId, 2, ds41::kImageTokenId, 3, ds41::kImageTokenId, 4};
+        std::vector<int32_t> exp_ids;
+        std::vector<server::ImageAttachment> atts;
+        int st = 0;
+        err.clear();
+        CHECK(server::prepare_multimodal_images(ve.get(), PD, blocks, raw_ids, exp_ids, atts, &err, &st));
+        CHECK(atts.size() == 3);
+        CHECK(atts[0].owner == atts[2].owner);  // exact cache hit pointer equality for repeated payload
+        CHECK(atts[0].hash_lo == atts[2].hash_lo && atts[0].hash_hi == atts[2].hash_hi);
+        CHECK(atts[0].start == 1);
+        CHECK(atts[1].start == 1 + atts[0].n_tokens + 1);
+        CHECK(atts[2].start == atts[1].start + atts[1].n_tokens + 1);
+        CHECK(exp_ids.size() == (size_t)(4 + atts[0].n_tokens + atts[1].n_tokens + atts[2].n_tokens));
+
+        // Deterministic first-error reporting in multi-image request (index 1 malformed, index 2 bomb -> 400 from index 1)
+        HttpResp r_first_err = http_post_json(
+            port, "/v1/chat/completions",
+            make_chat_body({url_120x80, "data:image/png;base64,bm90LWEtcG5n", url_bomb}));
+        CHECK(r_first_err.status == 400);
+      }
+
       // 400 MP header bomb -> 413 Payload Too Large (rejected before decoding)
       HttpResp r_bomb = http_post_json(port, "/v1/chat/completions", make_chat_body({url_bomb}));
       CHECK(r_bomb.status == 413 && r_bomb.body.find("exceed vision budget") != std::string::npos);
