@@ -1379,11 +1379,12 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   if (!has_msgs && !has_content)
     return send_response(fd, 400, error_json("request must include either 'messages' or 'content'"), keep_alive, cors_hdrs, wto);
 
+  const bool return_tokens = body["return_tokens"].as_bool(false);
   std::vector<int32_t> ids;
   if (has_msgs) {
     chat::Options opt;
     std::string prompt;
-    if (!chat::format_request(body, prompt, &err, &opt))
+    if (!chat::format_request(std::move(body), prompt, &err, &opt))
       return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
     ids = tok_.encode(prompt, true, false);
   } else {
@@ -1402,7 +1403,7 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   r.set("count", Value(count));
   r.set("context_max", Value(ctx_max));
   r.set("remaining", Value(remaining));
-  if (body["return_tokens"].as_bool(false)) {
+  if (return_tokens) {
     Value toks = Value::array();
     for (int32_t id : ids) toks.push_back(Value((long long)id));
     r.set("tokens", std::move(toks));
@@ -1416,10 +1417,19 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
   std::string err;
   if (!json::parse(rq.body, body, &err) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
+  const bool stream = body["stream"].as_bool(false);
+  const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
+  GenParams gp;
+  std::string params_err;
+  const bool params_ok = parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &params_err);
+  std::vector<std::string> stops;
+  std::string stop_err;
+  const bool stop_ok = params_ok && parse_stop(body, stops, &stop_err);
+
   chat::Options opt;
   std::string prompt;
   std::vector<Value> image_blocks;
-  if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
+  if (!chat::format_request(std::move(body), prompt, &err, &opt, &image_blocks))
     return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
   const size_t max_prompt = prompt_byte_limit();
   if (prompt.size() > max_prompt) {
@@ -1429,12 +1439,10 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
                          keep_alive, cors_hdrs, wto);
   }
   const bool thinking = opt.thinking_mode == "thinking";
-  GenParams gp;
-  if (!parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &err))
-    return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
-  std::vector<std::string> stops;
-  if (!parse_stop(body, stops, &err))
-    return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+  if (!params_ok)
+    return send_response(fd, 400, error_json(params_err), keep_alive, cors_hdrs, wto);
+  if (!stop_ok)
+    return send_response(fd, 400, error_json(stop_err), keep_alive, cors_hdrs, wto);
   std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   std::vector<int32_t> ids;
   if (!image_blocks.empty()) {
@@ -1455,8 +1463,6 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const s
                                     std::to_string(max_ctx) + ")",
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
-  const bool stream = body["stream"].as_bool(false);
-  const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
   const uint64_t req_id = ++req_counter_;
   const std::string id = "chatcmpl-" + std::to_string(req_id);
