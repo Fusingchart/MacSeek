@@ -43,6 +43,23 @@ class MockNode {
     this.childNodes.push(node);
     return node;
   }
+  insertBefore(node, refNode) {
+    if (!refNode) return this.appendChild(node);
+    if (node.nodeType === 11) {
+      const moved = [...node.childNodes];
+      for (const c of moved) this.insertBefore(c, refNode);
+      return node;
+    }
+    if (node.parentNode) {
+      const oldIdx = node.parentNode.childNodes.indexOf(node);
+      if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
+    }
+    const idx = this.childNodes.indexOf(refNode);
+    if (idx < 0) throw new Error("NotFoundError: reference node is not a child");
+    node.parentNode = this;
+    this.childNodes.splice(idx, 0, node);
+    return node;
+  }
   append(...nodes) {
     for (const n of nodes) this.appendChild(n);
   }
@@ -93,6 +110,59 @@ class MockFragment extends MockNode {
   }
 }
 
+const VOID_HTML_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+
+function parseTopLevelHtml(html) {
+  const s = String(html);
+  if (!s) return [];
+  const nodes = [];
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== "<") {
+      const next = s.indexOf("<", i);
+      const end = next === -1 ? s.length : next;
+      nodes.push(new MockText(s.slice(i, end)));
+      i = end;
+      continue;
+    }
+    const openMatch = s.slice(i).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?>/);
+    if (!openMatch) {
+      nodes.push(new MockText(s.slice(i)));
+      break;
+    }
+    const tag = openMatch[1].toLowerCase();
+    const attrStr = openMatch[2] || "";
+    const openEnd = i + openMatch[0].length;
+    let blockEnd = openEnd;
+    if (!VOID_HTML_TAGS.has(tag) && !openMatch[0].endsWith("/>")) {
+      let depth = 1;
+      const tagRe = new RegExp(`<(/?)(${tag})(?=[\\s/>])[^>]*>`, "gi");
+      tagRe.lastIndex = openEnd;
+      let m;
+      while ((m = tagRe.exec(s)) !== null) {
+        if (m[1] === "/") depth--;
+        else if (!m[0].endsWith("/>")) depth++;
+        if (depth === 0) {
+          blockEnd = tagRe.lastIndex;
+          break;
+        }
+      }
+      if (depth !== 0) blockEnd = s.length;
+    }
+    const raw = s.slice(i, blockEnd);
+    const el = new MockElement(tag);
+    el._rawOuterHTML = raw;
+    const clsMatch = attrStr.match(/\bclass="([^"]*)"/);
+    if (clsMatch) el.className = clsMatch[1];
+    nodes.push(el);
+    i = blockEnd;
+  }
+  return nodes;
+}
+
 class MockElement extends MockNode {
   constructor(tagName) {
     super(1, tagName);
@@ -107,6 +177,7 @@ class MockElement extends MockNode {
     this.clientHeight = 1000;
     this._open = false;
     this._rawInnerHTML = null;
+    this._rawOuterHTML = null;
     this.innerHTMLWrites = 0;
     this.isConnected = true;
     this._ownerDocument = null;
@@ -156,6 +227,11 @@ class MockElement extends MockNode {
     if (k.startsWith("data-")) delete this.dataset[k.slice(5)];
   }
   get innerHTML() {
+    if (this._rawOuterHTML !== null && this.childNodes.length === 0) {
+      const gt = this._rawOuterHTML.indexOf(">");
+      const close = this._rawOuterHTML.lastIndexOf("</");
+      return gt >= 0 && close > gt ? this._rawOuterHTML.slice(gt + 1, close) : "";
+    }
     if (this._rawInnerHTML !== null && this.childNodes.length === 0) {
       return this._rawInnerHTML;
     }
@@ -165,11 +241,15 @@ class MockElement extends MockNode {
   }
   set innerHTML(html) {
     this.innerHTMLWrites++;
+    this._rawOuterHTML = null;
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
-    this._rawInnerHTML = String(html);
+    const s = String(html);
+    this._rawInnerHTML = s;
+    for (const node of parseTopLevelHtml(s)) this.appendChild(node);
   }
   get outerHTML() {
+    if (this._rawOuterHTML !== null) return this._rawOuterHTML;
     const tag = this.tagName.toLowerCase();
     const attrs = [];
     if (this.className) attrs.push(`class="${this.className}"`);
@@ -182,6 +262,9 @@ class MockElement extends MockNode {
     return `<${tag}${attrStr}>${this.innerHTML}</${tag}>`;
   }
   get textContent() {
+    if (this._rawOuterHTML !== null && this.childNodes.length === 0) {
+      return this._rawOuterHTML.replace(/<[^>]+>/g, "");
+    }
     if (this._rawInnerHTML !== null && this.childNodes.length === 0) {
       return this._rawInnerHTML.replace(/<[^>]+>/g, "");
     }
@@ -189,6 +272,7 @@ class MockElement extends MockNode {
   }
   set textContent(v) {
     this._rawInnerHTML = null;
+    this._rawOuterHTML = null;
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
     const s = String(v);
@@ -359,6 +443,10 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
+    "sidebar-export-md", "sidebar-import-json", "import-json-input",
+    "storage-import-notice", "storage-import-notice-text", "storage-import-notice-close",
+    "storage-import-confirm", "storage-import-confirm-text",
+    "storage-import-confirm-ok", "storage-import-confirm-cancel",
     "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
@@ -380,7 +468,10 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("sidebar-tabs").append(tabSettingsBtn, tabEngineBtn);
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
+  byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-confirm").hidden = true;
   byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -390,20 +481,31 @@ function createHarness(initialMsgs = [], opts = {}) {
   if (Array.isArray(initialMsgs) ? initialMsgs.length : initialMsgs) {
     storage.set("macseek.chat", JSON.stringify(initialMsgs));
   }
+  if (opts.prefs !== undefined) {
+    storage.set("macseek.prefs", typeof opts.prefs === "string" ? opts.prefs : JSON.stringify(opts.prefs));
+  }
 
   const rafQueue = [];
   let nextRafId = 1;
+  let nowMs = 0;
   const timers = new Map();
   let nextTimerId = 1;
+  let intervalCalls = 0;
   const docListeners = new Map();
 
   const document = {
-    visibilityState: "visible",
+    hidden: Boolean(opts.hidden),
+    get visibilityState() { return this.hidden ? "hidden" : "visible"; },
+    set visibilityState(v) { this.hidden = (v === "hidden"); },
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
     activeElement: null,
     execCommand: () => false,
-    createElement: (tag) => new MockElement(tag),
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      el._ownerDocument = document;
+      return el;
+    },
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
@@ -434,19 +536,45 @@ function createHarness(initialMsgs = [], opts = {}) {
   for (const el of byId.values()) el._ownerDocument = document;
   byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
 
-  let fetchImpl = async () => ({
+  let fetchImpl = opts.fetch || (async () => ({
     ok: true,
     json: async () => ({
       phase: "idle", model: "test", context_used: 0, context_max: 4096, requests: 0, last: {},
     }),
-  });
+  }));
 
   const copied = [];
+  const downloads = [];
+  const blobUrls = new Map();
+  let nextBlobId = 1;
   let clipboardImpl = async (t) => copied.push(t);
+  const origCreateEl = document.createElement;
+  document.createElement = (tag) => {
+    const el = origCreateEl(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const origClick = el.click.bind(el);
+      el.click = () => {
+        if (el.download && el.href && blobUrls.has(el.href)) {
+          downloads.push({ download: el.download, blob: blobUrls.get(el.href) });
+        }
+        origClick();
+      };
+    }
+    return el;
+  };
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
     innerHeight: opts.innerHeight ?? 900,
+    Blob,
+    URL: opts.URL || {
+      createObjectURL: (blob) => {
+        const u = `blob:mock/${nextBlobId++}`;
+        blobUrls.set(u, blob);
+        return u;
+      },
+      revokeObjectURL: (u) => { blobUrls.delete(u); },
+    },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -456,7 +584,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     navigator: {
       clipboard: { writeText: (t) => clipboardImpl(t) },
     },
-    matchMedia: opts.matchMedia || (() => ({ matches: false, addEventListener: () => {} })),
+    matchMedia: opts.matchMedia || ((q) => ({ matches: Boolean(opts.mobile && String(q).includes("max-width: 860px")), addEventListener: () => {} })),
     requestAnimationFrame: (cb) => {
       const id = nextRafId++;
       rafQueue.push({ id, cb, cancelled: false });
@@ -466,11 +594,15 @@ function createHarness(initialMsgs = [], opts = {}) {
       const entry = rafQueue.find((r) => r.id === id);
       if (entry) entry.cancelled = true;
     },
-    setInterval: () => 1,
+    setInterval: () => {
+      intervalCalls++;
+      return 1;
+    },
     clearInterval: () => {},
-    setTimeout: (fn, ms) => {
+    setTimeout: (fn, ms = 0) => {
       const id = nextTimerId++;
-      timers.set(id, { fn, ms });
+      const delay = Math.max(0, Number(ms) || 0);
+      timers.set(id, { id, fn, ms: delay, fireAt: nowMs + delay });
       return id;
     },
     clearTimeout: (id) => {
@@ -479,7 +611,29 @@ function createHarness(initialMsgs = [], opts = {}) {
     performance,
     AbortController,
     TextDecoder,
-    TextEncoder,
+    TextEncoder: "TextEncoder" in opts ? opts.TextEncoder : TextEncoder,
+    Blob: opts.Blob || Blob,
+    FileReader: opts.FileReader || class MockFileReader {
+      readAsDataURL(file) {
+        this.result = (file && file.dataUrl) || `data:${(file && file.type) || "application/octet-stream"};base64,AA==`;
+        queueMicrotask(() => { if (this.onload) this.onload(); });
+      }
+    },
+    Image: opts.Image || class MockImage {
+      set src(url) {
+        this._src = url;
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        queueMicrotask(() => {
+          if (String(url).startsWith("data:image/")) {
+            if (this.onload) this.onload();
+          } else if (this.onerror) {
+            this.onerror(new Error("invalid image"));
+          }
+        });
+      }
+      get src() { return this._src || ""; }
+    },
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -487,14 +641,16 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
     log: byId.get("log"),
     byId,
     document,
+    vmJSON: vm.runInContext("JSON", context),
     copied,
+    downloads,
     setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
@@ -512,6 +668,29 @@ function createHarness(initialMsgs = [], opts = {}) {
       const entries = [...timers.entries()];
       timers.clear();
       for (const [, t] of entries) t.fn();
+    },
+    advanceTimersBy: async (deltaMs) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let next = null;
+        for (const t of timers.values()) {
+          if (t.fireAt <= target && (!next || t.fireAt < next.fireAt || (t.fireAt === next.fireAt && t.id < next.id))) {
+            next = t;
+          }
+        }
+        if (!next) break;
+        nowMs = next.fireAt;
+        timers.delete(next.id);
+        next.fn();
+        await new Promise((r) => setImmediate(r));
+      }
+      nowMs = target;
+    },
+    getTimers: () => [...timers.values()].map(({ id, ms, fireAt }) => ({ id, ms, fireAt })),
+    getIntervalCount: () => intervalCalls,
+    setHidden: (hidden) => {
+      document.hidden = Boolean(hidden);
+      document.dispatchEvent({ type: "visibilitychange" });
     },
     pendingTimerCount: () => timers.size,
     pendingRafCount: () => rafQueue.filter((r) => !r.cancelled).length,
@@ -1292,6 +1471,121 @@ test("error responses parse JSON error.message, promote finish_reason=error, and
   });
   await h.api.generate();
   assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+
+  // Dismiss failed message before testing mid-stream SSE error frames
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // HTTP 400 with structured error.code === "context_length_exceeded" and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "Input rejected by backend", type: "invalid_request_error", code: "context_length_exceeded" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const codeErrMsg = h.api.getMsgs()[1];
+  assert.equal(codeErrMsg.error, "Input rejected by backend");
+  assert.equal(codeErrMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes("TRIM OLDEST"));
+
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Mid-stream SSE j.error frame (no choices array) with structured code and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Prefill rejected", type: "invalid_request_error", code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const sseOverflowMsg = h.api.getMsgs()[1];
+  assert.equal(sseOverflowMsg.error, "Prefill rejected");
+  assert.equal(sseOverflowMsg.errorOverflow, true);
+  const sseOverflowHtml = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(sseOverflowHtml.includes("ERROR · Prefill rejected"));
+  assert.ok(sseOverflowHtml.includes('data-act="trim-retry"'));
+  assert.ok(sseOverflowHtml.includes("TRIM OLDEST"));
+
+  // Continue on a node with stale errorOverflow clears errorOverflow when subsequent stream succeeds
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate({ continueNode: sseOverflowMsg });
+  assert.equal(sseOverflowMsg.error, undefined);
+  assert.equal(sseOverflowMsg.errorOverflow, undefined);
+  assert.equal(sseOverflowMsg.content, "Recovered");
+
+  // Mid-stream SSE j.error after partial reasoning and content preserves partial output above error banner
+  const h2 = createHarness([{ role: "user", content: "explain" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking step 1" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Partial reply" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Vision span slice failed", type: "server_error" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const partialMsg = h2.api.getMsgs()[1];
+  assert.equal(partialMsg.reasoning, "Thinking step 1");
+  assert.equal(partialMsg.content, "Partial reply");
+  assert.equal(partialMsg.error, "Vision span slice failed");
+  assert.equal(partialMsg.errorOverflow, false);
+  const partialErrHtml = h2.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(partialErrHtml.includes("ERROR · Vision span slice failed"));
+  assert.ok(partialErrHtml.includes('data-act="retry"'));
+  assert.ok(partialErrHtml.includes('data-act="dismiss"'));
+  assert.equal(partialErrHtml.includes('data-act="trim-retry"'), false);
+
+  // Mid-stream SSE j.error edge cases: plain string and object missing message
+  const h3 = createHarness([{ role: "user", content: "edge 1" }]);
+  h3.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: "plain string backend failure" })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h3.api.generate();
+  assert.equal(h3.api.getMsgs()[1].error, "plain string backend failure");
+  assert.equal(h3.api.getMsgs()[1].errorOverflow, false);
+
+  const h4 = createHarness([{ role: "user", content: "edge 2" }]);
+  h4.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: { code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h4.api.generate();
+  assert.equal(h4.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+  assert.equal(h4.api.getMsgs()[1].errorOverflow, true);
 });
 
 test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
@@ -1514,9 +1808,10 @@ test("vision props load from /props without overwriting #hint-left or rerenderin
   assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
 });
 
-test("image dataUrl validation rejects non-data:image URLs and escapes attribute values", () => {
+test("image dataUrl validation rejects non-raster/malformed data URLs and escapes attribute values", () => {
   const xssUrl = 'data:image/png;base64,AA" onload="alert(1)';
   const badUrl = "javascript:alert(1)";
+  const validUrl = "data:image/png;base64,iVBORw0KGgo=";
   const h = createHarness([
     {
       role: "user",
@@ -1524,25 +1819,32 @@ test("image dataUrl validation rejects non-data:image URLs and escapes attribute
       images: [
         { id: 1, name: "bad.png", bytes: 10, width: 10, height: 10, dataUrl: badUrl },
         { id: 2, name: 'x"y.png', bytes: 20, width: 10, height: 10, dataUrl: xssUrl },
+        { id: 3, name: 'ok"name.png', bytes: 30, width: 10, height: 10, dataUrl: validUrl },
       ],
     },
   ]);
 
   assert.equal(h.api.safeImageUrl(badUrl), "");
   assert.equal(h.api.safeImageUrl("https://evil.example/x.png"), "");
-  assert.equal(h.api.safeImageUrl(xssUrl), xssUrl);
+  assert.equal(h.api.safeImageUrl(xssUrl), "");
+  assert.equal(h.api.safeImageUrl(validUrl), validUrl);
 
   const bodyHtml = h.log.children[0].querySelector(".body").innerHTML;
   assert.ok(!bodyHtml.includes("javascript:"), "Non-data:image URL must be omitted");
-  assert.ok(!bodyHtml.includes('" onload="'), "Quotes in dataUrl must be HTML-escaped");
-  assert.ok(bodyHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!bodyHtml.includes("onload="), "Malformed base64 dataUrl must be rejected");
+  assert.ok(bodyHtml.includes(validUrl), "Valid raster dataUrl must be preserved");
+  assert.ok(bodyHtml.includes("ok&quot;name.png"), "Image name attributes must be HTML-escaped");
 
-  // Tray tiles also escape dataUrl.
-  h.api.setStaged([{ id: 3, name: "t.png", bytes: 10, width: 8, height: 8, dataUrl: xssUrl }]);
+  // Tray tiles also reject malformed dataUrl and escape names.
+  h.api.setStaged([
+    { id: 4, name: 't"x.png', bytes: 10, width: 8, height: 8, dataUrl: xssUrl },
+    { id: 5, name: "good.png", bytes: 10, width: 8, height: 8, dataUrl: validUrl },
+  ]);
   h.api.renderTray();
   const trayHtml = h.byId.get("tray-tiles").innerHTML;
-  assert.ok(!trayHtml.includes('" onload="'));
-  assert.ok(trayHtml.includes("data:image/png;base64,AA&quot; onload=&quot;alert(1)"));
+  assert.ok(!trayHtml.includes("onload="));
+  assert.ok(trayHtml.includes(validUrl));
+  assert.ok(trayHtml.includes("t&quot;x.png"));
 
   // CSS contains no hardcoded light-mode hexes from pre-theme PR #17.
   const html = fs.readFileSync(HTML_PATH, "utf8");
@@ -1715,30 +2017,132 @@ test("copy and copy-code work while busy and fall back to execCommand when clipb
   await new Promise((r) => setImmediate(r));
 });
 
-test("text attachment drop ignores images when vision_loaded is true and never reports image as binary", async () => {
-  const h = createHarness();
-  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-  const imgFile = { name: "shot.png", type: "image/png", size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer };
+test("unified #chat drop router handles text drops, image drops, mixed drops, and vision-disabled errors", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes(">DROP FILES OR IMAGES TO ATTACH</div>"), "Drop overlay should advertise both files and images");
 
-  // When vision_loaded=true, drop handler ignores image-only drop and does not call preventDefault or show binary notice.
+  const h = createHarness();
+  const enc = new TextEncoder();
+  const makeTextFile = (name, content, type = "text/plain") => {
+    const bytes = enc.encode(content);
+    return { name, type, size: bytes.length, arrayBuffer: async () => bytes.buffer };
+  };
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const makeImgFile = (name) => ({
+    name,
+    type: "image/png",
+    size: pngBytes.length,
+    arrayBuffer: async () => pngBytes.buffer,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  });
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // #composer should not own a separate drop listener now that #chat handles drops once.
+  assert.equal((h.byId.get("composer").listeners.get("drop") || []).length, 0);
+
+  // 1. Text drop on #chat attaches text file without triggering image attach error.
   h.api.setServerProps({ capabilities: { vision_loaded: true }, vision_loaded: true });
+  h.api.applyVisionProps({ modalities: { vision: true }, vision_loaded: true });
+  const chatEl = h.byId.get("chat");
+  chatEl.dispatchEvent({ type: "dragenter", preventDefault() {}, dataTransfer: { types: ["Files"] } });
+  assert.equal(chatEl.classList.contains("dragover"), true);
+
   let prevented = false;
-  h.byId.get("composer").dispatchEvent({
+  chatEl.dispatchEvent({
     type: "drop",
     preventDefault() { prevented = true; },
-    dataTransfer: { types: ["Files"], files: [imgFile] },
+    dataTransfer: { types: ["Files"], files: [makeTextFile("readme.txt", "hello world")] },
   });
-  await new Promise((r) => setImmediate(r));
-  assert.equal(prevented, false, "Image-only drop must not be intercepted when vision_loaded is true");
+  await flushAsync();
+  assert.equal(prevented, true);
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, 1);
+  assert.equal(h.api.getAttachments()[0].name, "readme.txt");
+  assert.ok(h.byId.get("text-attachments-list").innerHTML.includes("readme.txt"));
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 2. Image-only drop on #chat stages image when vision_loaded is true and never reports binary notice.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeImgFile("shot.png")] },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].name, "shot.png");
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 3. Mixed image + text drop on #chat attaches both without discarding either.
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("diagram.png"), makeTextFile("notes.md", "# Notes")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[1].name, "diagram.png");
+  assert.equal(h.api.getAttachments().length, 2);
+  assert.equal(h.api.getAttachments()[1].name, "notes.md");
+  assert.equal(h.byId.get("attach-err-msg").textContent, "");
+
+  // 4. When vision_loaded=false, dropped images route to addImageFiles for the vision-disabled notice (not binary error),
+  //    while text files in the same drop still attach.
+  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
+  h.api.applyVisionProps({ modalities: { vision: false }, vision_loaded: false });
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [makeImgFile("blocked.png"), makeTextFile("extra.js", "export const x = 1;")],
+    },
+  });
+  await flushAsync();
+  assert.equal(h.api.getStaged().length, 2, "Blocked image must not be staged when vision is disabled");
+  assert.equal(h.api.getAttachments().length, 3, "Text file in mixed drop must still attach when vision is disabled");
+  assert.equal(h.api.getAttachments()[2].name, "extra.js");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), false);
 
-  // When vision_loaded=false, image gets a clear text-only notice (not "is binary (not supported)").
-  h.api.setServerProps({ capabilities: { vision_loaded: false }, vision_loaded: false });
-  await h.api.addTextFiles([imgFile], { fromDrop: false });
+  // 5. Click-to-attach image via addTextFiles(fromDrop: false) still shows image-specific notice (not binary error).
+  await h.api.addTextFiles([makeImgFile("picked.png")], { fromDrop: false });
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   const notice = h.byId.get("text-attach-notice-text").textContent;
   assert.ok(notice.includes("image file"), `Expected image-specific notice, got: ${notice}`);
   assert.ok(!notice.includes("is binary (not supported)"));
+
+  // 6. Drop while busy clears .dragover state and does not attach files.
+  h.api.setStaged([]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return { ok: true, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return { ok: true, json: async () => ({ count: 2, context_max: 4096 }) };
+  });
+  h.byId.get("input").value = "hold busy";
+  h.byId.get("composer").requestSubmit();
+  await flushAsync();
+  assert.equal(h.api.getBusy(), true);
+  const prevAttCount = h.api.getAttachments().length;
+  const prevStagedCount = h.api.getStaged().length;
+  chatEl.classList.add("dragover");
+  chatEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { types: ["Files"], files: [makeTextFile("ignored.txt", "nope"), makeImgFile("ignored.png")] },
+  });
+  await flushAsync();
+  assert.equal(chatEl.classList.contains("dragover"), false);
+  assert.equal(h.api.getAttachments().length, prevAttCount);
+  assert.equal(h.api.getStaged().length, prevStagedCount);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await flushAsync();
 });
 
 test("save() handles IndexedDB QuotaExceededError by stripping raw attachment text and surfacing warning", async () => {
@@ -2085,6 +2489,1690 @@ test("stats drift, in-flight guard, visibilitychange, currentModel fallback, and
   assert.equal(h.api.prefs.max_tokens, 6144);
 });
 
+test("Reset Defaults omits max_tokens from persisted prefs so server default_max_tokens still syncs after reload", async () => {
+  const h1 = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  h1.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m1", n_ctx: 8192, default_max_tokens: 2048 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m1", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h1.api.loadProps();
+  assert.equal(h1.api.prefs.max_tokens, 2048);
+
+  // User edits max_tokens -> persisted to macseek.prefs and survives reload.
+  const maxTokInput = h1.byId.get("f-max_tokens");
+  maxTokInput.value = "777";
+  maxTokInput.dispatchEvent({ type: "input", target: maxTokInput });
+  const savedAfterEdit = JSON.parse(h1.storage.get("macseek.prefs"));
+  assert.equal(savedAfterEdit.max_tokens, 777);
+
+  const hReloadCustom = createHarness([], { prefs: savedAfterEdit });
+  await new Promise((r) => setImmediate(r));
+  hReloadCustom.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m2", n_ctx: 16384, default_max_tokens: 6144 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m2", context_used: 0, context_max: 16384, requests: 0, last: {} }) };
+  });
+  await hReloadCustom.api.loadProps();
+  assert.equal(hReloadCustom.api.prefs.max_tokens, 777, "User-edited max_tokens must survive reload");
+
+  // Click Reset Defaults -> max_tokens is omitted from persisted prefs so reload syncs with server default_max_tokens.
+  hReloadCustom.byId.get("resetdefaults").click();
+  const savedAfterReset = JSON.parse(hReloadCustom.storage.get("macseek.prefs"));
+  assert.equal(Object.prototype.hasOwnProperty.call(savedAfterReset, "max_tokens"), false, "Reset Defaults must not persist max_tokens as user-edited");
+
+  const hReloadAfterReset = createHarness([], { prefs: savedAfterReset });
+  await new Promise((r) => setImmediate(r));
+  hReloadAfterReset.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, status: 200, json: async () => ({ model: "m3", n_ctx: 32768, default_max_tokens: 8192 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m3", context_used: 0, context_max: 32768, requests: 0, last: {} }) };
+  });
+  await hReloadAfterReset.api.loadProps();
+  assert.equal(hReloadAfterReset.api.prefs.max_tokens, 8192, "After reload following Reset Defaults, server default_max_tokens must sync");
+});
+
+test("offline and 401 transitions clear stale serverProps vision capabilities and gate #attach until recovery", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let mode = "online";
+  h.setFetch(async (url) => {
+    const u = String(url);
+    if (mode === "offline") throw new Error("ECONNREFUSED");
+    if (mode === "401") return { ok: false, status: 401, json: async () => ({ error: { message: "Unauthorized" } }) };
+    if (u.endsWith("/props")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "vision-model",
+          n_ctx: 16384,
+          modalities: { vision: true },
+          vision_loaded: true,
+          vision_limits: { max_images_per_request: 4 },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "vision-model", context_used: 0, context_max: 16384, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+  assert.equal(h.api.isVisionLoaded(), true);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Transition to OFFLINE -> stale vision capabilities must be cleared and #attach disabled.
+  mode = "offline";
+  await h.api.refreshStats();
+  assert.equal(h.api.getServerProps(), null);
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after OFFLINE");
+  assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while OFFLINE");
+
+  // Recover online -> vision re-enables.
+  mode = "online";
+  await h.api.refreshStats();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isVisionLoaded(), true);
+  assert.equal(h.byId.get("attach").disabled, false);
+
+  // Transition to 401 -> stale vision capabilities must be cleared and #attach disabled.
+  mode = "401";
+  await h.api.refreshStats();
+  assert.equal(h.api.getServerProps(), null);
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after 401");
+  assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while AUTH REQUIRED");
+});
+
+test("stats scheduler enforces single-flight deduplication and coalesces pending refreshes on slow responses", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.getIntervalCount(), 0, "web/index.html must not register any setInterval timers");
+
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let statsCalls = 0;
+  const resolvers = [];
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      const payload = await new Promise((resolve) => resolvers.push(resolve));
+      inFlight--;
+      return { ok: true, json: async () => payload };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Start one slow /v1/stats request, then fire multiple overlapping explicit refreshStats() calls.
+  const p1 = h.api.refreshStats();
+  const p2 = h.api.refreshStats();
+  const p3 = h.api.refreshStats();
+  assert.equal(statsCalls, 1, "Only one /v1/stats request may be in flight at a time");
+  assert.equal(h.getTimers().length, 0, "No stats timer should be scheduled while a fetch is in flight");
+
+  // Resolve first request -> coalesced statsPending triggers exactly one trailing fetch.
+  resolvers.shift()({ phase: "decode", decode_tok_s: 10.0, model: "m", context_used: 10, context_max: 4096, requests: 1, last: {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statsCalls, 2, "Multiple overlapping explicit refreshes must coalesce into one trailing fetch");
+  assert.equal(maxConcurrent, 1, "Concurrent /v1/stats fetches must never exceed 1");
+
+  // Resolve trailing request -> all awaiting callers complete with the latest DOM state and 1500 ms timer is armed.
+  resolvers.shift()({ phase: "idle", model: "m", context_used: 20, context_max: 4096, requests: 2, last: {} });
+  await Promise.all([p1, p2, p3]);
+  assert.equal(h.byId.get("phase").textContent, "IDLE");
+  assert.equal(h.byId.get("e-ctx").textContent, "20 / 4,096");
+  assert.equal(h.byId.get("e-req").textContent, "2");
+  assert.equal(h.getTimers().length, 1);
+  assert.equal(h.getTimers()[0].ms, 1500);
+});
+
+test("stats scheduler polls at 700 ms during prefill, switches immediately to 1500 ms on first token, and makes 40 calls over 60 s decode", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let statsPhase = "prefill";
+  let prefillDone = 512;
+  let statsCalls = 0;
+  let prefillStatsCalls = 0;
+  let decodeStatsCalls = 0;
+
+  const enc = new TextEncoder();
+  const sseQueue = [];
+  let releaseRead = null;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: true,
+        body: {
+          getReader() {
+            return {
+              read() {
+                if (sseQueue.length) return Promise.resolve(sseQueue.shift());
+                return new Promise((resolve) => { releaseRead = resolve; });
+              },
+            };
+          },
+        },
+      };
+    }
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      if (statsPhase === "prefill") {
+        prefillStatsCalls++;
+        return {
+          ok: true,
+          json: async () => ({
+            phase: "prefill",
+            prefill_done: prefillDone,
+            prefill_total: 2048,
+            model: "ds41",
+            context_used: 0,
+            context_max: 4096,
+            requests: 1,
+            last: {},
+          }),
+        };
+      }
+      decodeStatsCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          phase: "decode",
+          generated: decodeStatsCalls,
+          decode_tok_s: 15.0,
+          model: "ds41",
+          context_used: 500,
+          context_max: 4096,
+          requests: 1,
+          last: {},
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Start generation (stays in prefill until we release first token).
+  h.byId.get("input").value = "Long prompt";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+
+  // Scheduler must switch to 700 ms cadence while prefillTarget is active.
+  assert.ok(h.getTimers().some((t) => t.ms === 700), "Expected 700 ms timer during prefill");
+  await h.advanceTimersBy(700);
+  h.flushRaf();
+  assert.equal(prefillStatsCalls, 1);
+  const activeMsg = h.api.getMsgs()[h.api.getMsgs().length - 1];
+  assert.equal(activeMsg.progress, "512 / 2,048");
+  assert.equal(activeMsg.progressPct, 25);
+
+  prefillDone = 1536;
+  await h.advanceTimersBy(700);
+  h.flushRaf();
+  assert.equal(prefillStatsCalls, 2);
+  assert.equal(activeMsg.progress, "1,536 / 2,048");
+  assert.equal(activeMsg.progressPct, 75);
+
+  // First streamed token arrives -> immediately clears prefillTarget/progress and switches to 1500 ms cadence.
+  statsPhase = "decode";
+  const pushChunk = (chunk) => {
+    const item = chunk === null ? { value: undefined, done: true } : { value: enc.encode(chunk), done: false };
+    if (releaseRead) {
+      const fn = releaseRead;
+      releaseRead = null;
+      fn(item);
+    } else {
+      sseQueue.push(item);
+    }
+  };
+  pushChunk(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello" } }] })}\n\n`);
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+
+  assert.equal(activeMsg.progress, undefined);
+  assert.equal(activeMsg.progressPct, undefined);
+  assert.ok(!h.getTimers().some((t) => t.ms === 700), "700 ms prefill timer must stop immediately on first token");
+  assert.ok(h.getTimers().some((t) => t.ms === 1500), "1500 ms decode timer must be active after first token");
+
+  // Simulate 60 s of decode: 60000 / 1500 = 40 /v1/stats calls, zero discarded 700 ms polls.
+  const callsBeforeDecode = statsCalls;
+  await h.advanceTimersBy(60_000);
+  assert.equal(statsCalls - callsBeforeDecode, 40, "60 s decode must emit exactly 40 /v1/stats calls at 1500 ms");
+  assert.equal(decodeStatsCalls, 40);
+  assert.equal(h.byId.get("phase").textContent, "DECODE 15.0 TOK/S");
+
+  // Complete stream and confirm final refreshStats() fires.
+  pushChunk(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+  pushChunk(`data: [DONE]\n\n`);
+  pushChunk(null);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), false);
+  assert.equal(statsCalls - callsBeforeDecode, 41, "Completion should trigger one final refreshStats()");
+  assert.equal(h.getIntervalCount(), 0);
+});
+
+test("stats scheduler pauses when document.hidden is true (0 requests over 60 s) and refreshes immediately on visibilitychange", async () => {
+  // Tab opened while already hidden makes zero initial requests and schedules zero timers.
+  let hiddenStartCalls = 0;
+  const hHidden = createHarness([], { hidden: true });
+  hHidden.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) hiddenStartCalls++;
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+  await hHidden.advanceTimersBy(60_000);
+  assert.equal(hiddenStartCalls, 0);
+  assert.equal(hHidden.getTimers().length, 0);
+
+  // Visible tab pauses immediately when hidden and resumes immediately when visible again.
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+  let statsCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/stats")) {
+      statsCalls++;
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 123, context_max: 4096, requests: statsCalls, last: {} }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // Hide tab -> pending 1500 ms timer is cleared; 60 s hidden produces 0 requests.
+  assert.equal(h.getTimers().length, 1);
+  h.setHidden(true);
+  assert.equal(h.getTimers().length, 0, "Pending stats timer must be cleared when document becomes hidden");
+  await h.advanceTimersBy(60_000);
+  assert.equal(statsCalls, 0, "Hidden tab must send 0 /v1/stats requests over 60 s");
+
+  // Explicit refreshStats() while hidden is also a no-op.
+  await h.api.refreshStats();
+  assert.equal(statsCalls, 0);
+
+  // Unhide tab -> immediate refreshStats() runs and re-arms 1500 ms timer.
+  h.setHidden(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statsCalls, 1, "Becoming visible must trigger an immediate /v1/stats refresh");
+  assert.equal(h.byId.get("e-ctx").textContent, "123 / 4,096");
+  assert.equal(h.byId.get("e-req").textContent, "1");
+  assert.equal(h.getTimers().length, 1);
+  assert.equal(h.getTimers()[0].ms, 1500);
+});
+
+test("aborting generation before first token clears prefillTarget and restores 1500 ms polling", async () => {
+  const h = createHarness();
+  await new Promise((r) => setImmediate(r));
+
+  let abortSignal = null;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      abortSignal = opts.signal;
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Abort me";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.getTimers().some((t) => t.ms === 700), "Expected 700 ms timer during prefill before abort");
+
+  // Abort via Escape before any token arrives.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getBusy(), false);
+  assert.ok(!h.getTimers().some((t) => t.ms === 700), "700 ms timer must not persist after prefill abort");
+  assert.ok(h.getTimers().some((t) => t.ms === 1500), "Scheduler must return to 1500 ms after abort");
+});
+
+test("serializeTree() byte cache stays exact across add, edit, generate, dismiss, branch switch, delete, trim, and clear", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const enc = new TextEncoder();
+  const assertExactBytes = (label) => {
+    const { data, bytes } = h.api.serializeTree();
+    const expected = enc.encode(JSON.stringify(data)).length;
+    assert.equal(bytes, expected, `serializeTree().bytes mismatch at ${label}`);
+    assert.equal(h.api.getStorageState().bytes, expected, `storageState.bytes mismatch at ${label}`);
+  };
+
+  // 1. Add user node with multi-byte UTF-8 + attachment
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Hello 世界 🚀 café",
+    attachments: [{ name: "notes.txt", size: 24, text: "line 1\n日本語テスト", tokens: 8, exact: true }],
+  });
+  await h.api.save();
+  assertExactBytes("initial user add");
+
+  // 2. Streaming generation completion mutates assistant node in place
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking… 🧠" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer: αβγ" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  await h.api.getPersistQueue();
+  assertExactBytes("after generate completion");
+
+  // 3. Error dismiss mutates assistant node in place
+  const activePath = h.api.getMsgs();
+  const a1 = activePath[1];
+  a1.error = "Temporary backend timeout";
+  a1.errorOverflow = false;
+  h.api.invalidateNodeBytes(a1);
+  await h.api.save();
+  assertExactBytes("with error before dismiss");
+
+  const dismissBtn = { dataset: { act: "dismiss", id: a1.id, i: "1" }, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  await h.api.getPersistQueue();
+  assert.equal(a1.error, undefined);
+  assertExactBytes("after error dismiss");
+
+  // 4. Add sibling branch (simulating inline edit / regen) and switch branches
+  const a2 = h.api.addNode(u1.id, { role: "assistant", content: "Second branch reply 🌟" });
+  await h.api.save();
+  assertExactBytes("after sibling branch add");
+
+  const prevBtn = { dataset: { act: "prev", id: a2.id, i: "1" }, closest: () => prevBtn };
+  h.log.dispatchEvent({ type: "click", target: prevBtn });
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getTree().activeLeafId, a1.id);
+  assertExactBytes("after branch switch prev");
+
+  const nextBtn = { dataset: { act: "next", id: a1.id, i: "1" }, closest: () => nextBtn };
+  h.log.dispatchEvent({ type: "click", target: nextBtn });
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getTree().activeLeafId, a2.id);
+  assertExactBytes("after branch switch next");
+
+  // 5. Add second turn and trim oldest turn
+  const u2 = h.api.addNode(a2.id, { role: "user", content: "Follow-up" });
+  h.api.addNode(u2.id, { role: "assistant", content: "Follow-up reply" });
+  await h.api.save();
+  assertExactBytes("after second turn");
+
+  h.api.trimOldestTurn(false);
+  await h.api.save();
+  assertExactBytes("after trimOldestTurn");
+
+  // 6. Delete subtree
+  const delBtn = { dataset: { act: "del", id: h.api.getMsgs()[1].id, i: "1" }, closest: () => delBtn };
+  h.log.dispatchEvent({ type: "click", target: delBtn });
+  await h.api.getPersistQueue();
+  assertExactBytes("after deleteSubtree");
+
+  // 7. Clear chat (#newchat double-click)
+  const newchat = h.byId.get("newchat");
+  newchat.click();
+  newchat.click();
+  await h.api.getPersistQueue();
+  assertExactBytes("after clear chat");
+  assert.ok(h.byId.get("e-storage").textContent.startsWith("IDB · "));
+});
+
+test("branch switches and child additions do not re-stringify unchanged image or attachment nodes", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const imgSentinel = "data:image/png;base64," + "A".repeat(4096);
+  const attSentinel = "ATTACHMENT_PAYLOAD_" + "B".repeat(4096);
+
+  const rootUser = h.api.addNode(null, {
+    role: "user",
+    content: "Inspect these",
+    images: [{ id: "img1", name: "photo.png", type: "image/png", bytes: 4096, width: 100, height: 100, dataUrl: imgSentinel }],
+    attachments: [{ name: "huge.txt", size: 4096, text: attSentinel, tokens: 1000, exact: true }],
+  });
+  const branchA = h.api.addNode(rootUser.id, { role: "assistant", content: "Branch A" });
+  const branchB = h.api.addNode(rootUser.id, { role: "assistant", content: "Branch B" });
+  await h.api.save();
+  // Let startup async tasks (initStorage/loadProps) settle before spying on JSON.stringify.
+  await new Promise((r) => setImmediate(r));
+
+  // Spy on JSON.stringify inside the VM context.
+  const origStringify = h.vmJSON.stringify;
+  const serializedPayloads = [];
+  h.vmJSON.stringify = function (val, ...rest) {
+    const out = origStringify.call(this, val, ...rest);
+    serializedPayloads.push(out);
+    return out;
+  };
+
+  try {
+    // Switch branch B -> A -> B (mutates rootUser.lastChildId via markPathToRoot)
+    h.api.getTree().activeLeafId = branchA.id;
+    h.api.markPathToRoot(branchA.id);
+    await h.api.save();
+
+    h.api.getTree().activeLeafId = branchB.id;
+    h.api.markPathToRoot(branchB.id);
+    await h.api.save();
+
+    // Add a new sibling branch under rootUser (mutates rootUser.children & rootUser.lastChildId)
+    h.api.addNode(rootUser.id, { role: "assistant", content: "Branch C" });
+    await h.api.save();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  for (const raw of serializedPayloads) {
+    assert.ok(!raw.includes(imgSentinel), "Unchanged image node must not be re-stringified on branch switch or child add");
+    assert.ok(!raw.includes(attSentinel), "Unchanged attachment node must not be re-stringified on branch switch or child add");
+  }
+
+  const { data, bytes } = h.api.serializeTree();
+  const expected = new TextEncoder().encode(JSON.stringify(data)).length;
+  assert.equal(bytes, expected);
+});
+
+test("exportTranscript() calls JSON.stringify once and strips transient progress fields", () => {
+  const blobParts = [];
+  class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.type = opts && opts.type;
+      blobParts.push(...parts);
+    }
+  }
+  const h = createHarness([], {
+    Blob: MockBlob,
+    URL: { createObjectURL: () => "blob:test-export", revokeObjectURL: () => {} },
+  });
+  const u = h.api.addNode(null, { role: "user", content: "Export me" });
+  const a = h.api.addNode(u.id, { role: "assistant", content: "Done", progress: "10 / 20", progressPct: 50 });
+
+  const origStringify = h.vmJSON.stringify;
+  let stringifyCalls = 0;
+  h.vmJSON.stringify = function (...args) {
+    stringifyCalls++;
+    return origStringify.apply(this, args);
+  };
+  try {
+    h.api.exportTranscript();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  assert.equal(stringifyCalls, 1, "exportTranscript() must call JSON.stringify exactly once");
+  assert.equal(blobParts.length, 1);
+  const parsed = JSON.parse(blobParts[0]);
+  assert.equal(parsed.version, 2);
+  assert.equal(parsed.nodes[a.id].content, "Done");
+  assert.equal(parsed.nodes[a.id].progress, undefined);
+  assert.equal(parsed.nodes[a.id].progressPct, undefined);
+});
+
+test("stripAttachmentTextFromTreeData() on quota fallback updates storageState.bytes without re-stringifying unstripped nodes", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 3000 });
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  const imgSentinel = "data:image/png;base64," + "Z".repeat(512);
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Keep image",
+    images: [{ id: "img1", name: "a.png", type: "image/png", bytes: 512, width: 10, height: 10, dataUrl: imgSentinel }],
+  });
+  h.api.addNode(u1.id, {
+    role: "user",
+    content: "Large attachment",
+    attachments: [{ name: "big.txt", size: 5000, text: "x".repeat(5000), tokens: 1250, exact: true }],
+  });
+
+  // Prime cache for both nodes and let startup async tasks settle.
+  h.api.serializeTree();
+  await new Promise((r) => setImmediate(r));
+
+  const origStringify = h.vmJSON.stringify;
+  const serializedPayloads = [];
+  h.vmJSON.stringify = function (val, ...rest) {
+    const out = origStringify.call(this, val, ...rest);
+    serializedPayloads.push(out);
+    return out;
+  };
+  try {
+    await h.api.save();
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const expectedCompactBytes = new TextEncoder().encode(JSON.stringify(storedTree)).length;
+  assert.equal(h.api.getStorageState().bytes, expectedCompactBytes, "storageState.bytes must match compacted payload");
+  for (const raw of serializedPayloads) {
+    assert.ok(!raw.includes(imgSentinel), "Unstripped image node must not be re-stringified during quota compaction");
+  }
+});
+
+test("serializeTree() falls back to string .length when TextEncoder is unavailable", () => {
+  const h = createHarness([], { TextEncoder: undefined });
+  h.api.addNode(null, { role: "user", content: "こんにちは 🚀" });
+  const { data, bytes } = h.api.serializeTree();
+  assert.equal(bytes, JSON.stringify(data).length);
+});
+
+test("inline edit preserves and deep-clones assistant tool_calls including tool-only turns with empty content", async () => {
+  const toolCalls = [
+    { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } },
+  ];
+  const h = createHarness([
+    { role: "user", content: "What is the weather?" },
+    { role: "assistant", content: "", tool_calls: toolCalls },
+  ]);
+
+  const origAssistant = h.api.getMsgs()[1];
+  assert.equal(origAssistant.role, "assistant");
+  assert.equal(origAssistant.content, "");
+  assert.equal(origAssistant.tool_calls.length, 1);
+
+  // Enter inline edit on the tool-only assistant message and save with empty content.
+  const editBtn = { dataset: { act: "edit", id: origAssistant.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  const ta1 = h.api.findInlineEditor(origAssistant.id);
+  assert.ok(ta1, "Expected inline editor textarea for assistant message");
+  ta1.value = "";
+  const saveBtn1 = { dataset: { act: "save-edit", id: origAssistant.id }, closest: () => saveBtn1 };
+  h.log.dispatchEvent({ type: "click", target: saveBtn1 });
+  await new Promise((r) => setImmediate(r));
+
+  const sibling1 = h.api.getMsgs()[1];
+  assert.notEqual(sibling1.id, origAssistant.id, "Empty-content save must succeed for tool-only assistant turn");
+  assert.equal(sibling1.content, "");
+  assert.deepEqual(JSON.parse(JSON.stringify(sibling1.tool_calls)), toolCalls);
+  assert.notStrictEqual(sibling1.tool_calls, origAssistant.tool_calls, "tool_calls array must be cloned");
+  assert.notStrictEqual(sibling1.tool_calls[0], origAssistant.tool_calls[0], "tool_call object must be cloned");
+  assert.notStrictEqual(sibling1.tool_calls[0].function, origAssistant.tool_calls[0].function, "nested function object must be cloned");
+
+  // Mutating original branch's tool_calls must not affect the new sibling branch.
+  origAssistant.tool_calls[0].function.arguments = '{"city":"NYC"}';
+  assert.equal(sibling1.tool_calls[0].function.arguments, '{"city":"SF"}');
+
+  // Editing with non-empty text also preserves tool_calls.
+  const editBtn2 = { dataset: { act: "edit", id: sibling1.id }, closest: () => editBtn2 };
+  h.log.dispatchEvent({ type: "click", target: editBtn2 });
+  const ta2 = h.api.findInlineEditor(sibling1.id);
+  ta2.value = "Checking forecast...";
+  const saveBtn2 = { dataset: { act: "save-edit", id: sibling1.id }, closest: () => saveBtn2 };
+  h.log.dispatchEvent({ type: "click", target: saveBtn2 });
+  await new Promise((r) => setImmediate(r));
+
+  const sibling2 = h.api.getMsgs()[1];
+  assert.notEqual(sibling2.id, sibling1.id);
+  assert.equal(sibling2.content, "Checking forecast...");
+  assert.deepEqual(JSON.parse(JSON.stringify(sibling2.tool_calls)), toolCalls);
+});
+
+test("SAVE & SEND, tool-submit, tool-continue-all, and tool-continue enforce overflow guards with includeDraft=false and submitChecking", async () => {
+  const h = createHarness([
+    { role: "user", content: "hi" },
+  ]);
+  let chatCalls = 0;
+  let tokenizePayloads = [];
+  let releaseTokenize = null;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      tokenizePayloads.push(body);
+      if (releaseTokenize) {
+        await new Promise((resolve) => {
+          const fn = releaseTokenize;
+          releaseTokenize = () => { fn(); resolve(); };
+        });
+      }
+      const totalChars = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count: totalChars, context_max: 100, remaining: Math.max(0, 100 - totalChars) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  // Unrelated overflowing composer draft must NOT block SAVE & SEND on a short edit.
+  h.byId.get("input").value = "d".repeat(250);
+  const u0 = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "short edit";
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Unrelated #input draft must not block SAVE & SEND");
+  assert.ok(tokenizePayloads.some((p) => p.messages.every((m) => !String(m.content).includes("dddddddd"))));
+
+  // Overflowing SAVE & SEND keeps the edited node saved but blocks generate().
+  const u1 = h.api.getMsgs()[0];
+  const editBtn2 = { dataset: { act: "edit", id: u1.id }, closest: () => editBtn2 };
+  h.log.dispatchEvent({ type: "click", target: editBtn2 });
+  const bigPrompt = "x".repeat(150);
+  h.api.findInlineEditor(u1.id).value = bigPrompt;
+  const saveSendBtn2 = { dataset: { act: "save-send", id: u1.id }, closest: () => saveSendBtn2 };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn2 });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing SAVE & SEND must not call /v1/chat/completions");
+  assert.equal(h.api.isOverflow(), true);
+  assert.equal(h.api.getMsgs()[0].content, bigPrompt, "Edited node must remain saved on overflow");
+
+  // Reset to a short conversation with tool_calls for tool-submit / tool-continue-all / tool-continue.
+  h.api.setMsgs([
+    { role: "user", content: "run tools" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  const aNode = h.api.getMsgs()[1];
+
+  // tool-submit with overflowing tool result keeps the saved tool node and skips generate().
+  h.api.toolDrafts[`${aNode.id}:c1`] = "t".repeat(150);
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: aNode.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing tool-submit must block generate()");
+  assert.equal(h.api.isOverflow(), true);
+  assert.equal(h.api.getMsgs().length, 3, "Tool node from tool-submit must remain saved");
+  assert.equal(h.api.getMsgs()[2].role, "tool");
+
+  // tool-continue on an already overflowing path must also block generate().
+  const toolContBtn = { dataset: { act: "tool-continue", id: aNode.id }, closest: () => toolContBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(chatCalls, 1, "Overflowing tool-continue must block generate()");
+
+  // tool-continue-all with overflowing tool results keeps saved tool nodes and blocks generate().
+  h.api.setMsgs([
+    { role: "user", content: "run tools" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  const aNode2 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode2.id}:c1`] = "a".repeat(60);
+  h.api.toolDrafts[`${aNode2.id}:c2`] = "b".repeat(60);
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: aNode2.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing tool-continue-all must block generate()");
+  assert.equal(h.api.getMsgs().length, 4, "Both tool nodes from tool-continue-all must remain saved");
+
+  // Concurrent tool-submit clicks while /v1/tokenize is pending must be guarded by submitChecking.
+  h.api.setMsgs([
+    { role: "user", content: "run tool" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }],
+    },
+  ]);
+  h.api.render();
+  const aNode3 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode3.id}:c1`] = "short";
+  let released = false;
+  releaseTokenize = () => { released = true; };
+  const submitBtnA = { dataset: { act: "tool-submit", id: aNode3.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? submitBtnA : null) };
+  h.log.dispatchEvent({ type: "click", target: submitBtnA });
+  // Second click before /v1/tokenize resolves should be ignored by submitChecking.
+  h.log.dispatchEvent({ type: "click", target: submitBtnA });
+  assert.equal(h.api.getMsgs().length, 3, "Concurrent tool-submit must not add duplicate tool node");
+  const doneFn = releaseTokenize;
+  releaseTokenize = null;
+  doneFn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(released, true);
+  assert.equal(chatCalls, 2, "Non-overflowing tool-submit should proceed even with overflowing #input draft");
+});
+
+test("vision validation blocks SAVE & SEND and tool-submit when history contains images and vision is disabled", async () => {
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 16, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "describe", images: [img] },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+    },
+  ]);
+  let chatCalls = 0;
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), false);
+
+  // tool-submit keeps tool node, shows attach-err, and skips generate().
+  const aNode = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode.id}:c1`] = "result";
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: aNode.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "tool-submit must be blocked when history has images and vision is disabled");
+  assert.equal(h.api.getMsgs().length, 3, "Tool node must remain saved when vision guard blocks send");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // SAVE & SEND on the image user message keeps the edited sibling, shows attach-err, and skips generate().
+  const uNode = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: uNode.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(uNode.id).value = "describe again";
+  const saveSendBtn = { dataset: { act: "save-send", id: uNode.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "SAVE & SEND must be blocked when history has images and vision is disabled");
+  assert.equal(h.api.getMsgs()[0].content, "describe again", "Edited user node must remain saved");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+});
+
+test("blocked SAVE & SEND still refreshes token budget for newly saved active path", async () => {
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 16, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "short", images: [img] },
+  ]);
+  let tokenizeCalls = 0;
+  let lastTokenizedContent = "";
+  let chatCalls = 0;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      tokenizeCalls++;
+      const body = JSON.parse(opts.body);
+      const first = body.messages && body.messages[0];
+      lastTokenizedContent = typeof first?.content === "string"
+        ? first.content
+        : (Array.isArray(first?.content) ? first.content.map((b) => b.text || "").join("") : "");
+      return { ok: true, json: async () => ({ count: lastTokenizedContent.length, context_max: 4096 }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  const beforeCalls = tokenizeCalls;
+
+  const uNode = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: uNode.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(uNode.id).value = "updated prompt after blocked save-send";
+  const saveSendBtn = { dataset: { act: "save-send", id: uNode.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "Vision-disabled guard must still block generate()");
+  assert.ok(tokenizeCalls > beforeCalls, "Blocked SAVE & SEND must still trigger scheduleBudget(true) to refresh budget");
+  assert.equal(lastTokenizedContent, "updated prompt after blocked save-send");
+  assert.equal(h.api.getBudgetState().count, "updated prompt after blocked save-send".length);
+});
+
+test("invalid tools JSON or schema blocks SAVE & SEND, tool-submit, and tool-continue-all before mutating tree", async () => {
+  const h = createHarness([
+    { role: "user", content: "original prompt" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  // Configure invalid tools JSON.
+  h.api.prefs.tools = "{invalid json";
+  h.api.renderToolsStatus();
+
+  const u0 = h.api.getMsgs()[0];
+  const a0 = h.api.getMsgs()[1];
+
+  // SAVE & SEND must NOT create a new sibling node when tools JSON is invalid.
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "mutated prompt";
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(Object.keys(h.api.getTree().nodes).length, 2, "SAVE & SEND must not mutate tree when tools JSON is invalid");
+  assert.equal(h.api.getMsgs()[0].content, "original prompt");
+  assert.equal(chatCalls, 0);
+
+  // tool-submit must NOT add a tool node or clear toolDrafts when tools JSON is invalid.
+  h.api.toolDrafts[`${a0.id}:c1`] = "draft1";
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: a0.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "tool-submit must not add tool node when tools JSON is invalid");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c1`], "draft1", "tool-submit must preserve tool draft when blocked pre-mutation");
+
+  // Fix tools JSON, break JSON schema, and verify tool-continue-all does NOT mutate tree.
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{not valid schema";
+  h.api.updateSchemaUI();
+  h.api.toolDrafts[`${a0.id}:c2`] = "draft2";
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: a0.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "tool-continue-all must not add tool nodes when schema is invalid");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c1`], "draft1");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c2`], "draft2");
+  assert.equal(chatCalls, 0);
+});
+
+test("copy handler copies full serialized user prompt including text attachments", async () => {
+  const toolCalls = [{ id: "call_1", type: "function", function: { name: "ping", arguments: "{}" } }];
+  const h = createHarness([
+    {
+      role: "user",
+      content: "",
+      attachments: [{ name: "only.txt", size: 11, text: "hello world" }],
+    },
+    {
+      role: "user",
+      content: "Please review",
+      attachments: [{ name: "app.js", size: 12, text: "const x = 1;" }],
+    },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: toolCalls,
+    },
+    {
+      role: "tool",
+      tool_call_id: "call_1",
+      content: '{"ok":true}',
+    },
+  ]);
+
+  const path = h.api.getMsgs();
+
+  // Attachment-only user message copies formatted attachment block (not empty string).
+  const copy0 = { dataset: { act: "copy", id: path[0].id }, textContent: "COPY", closest: () => copy0 };
+  h.log.dispatchEvent({ type: "click", target: copy0 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[0], "### File: only.txt\n```txt\nhello world\n```");
+
+  // User message with attachment + text copies both via serializeUserText.
+  const copy1 = { dataset: { act: "copy", id: path[1].id }, textContent: "COPY", closest: () => copy1 };
+  h.log.dispatchEvent({ type: "click", target: copy1 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[1], "### File: app.js\n```js\nconst x = 1;\n```\n\nPlease review");
+
+  // Assistant tool-only message keeps JSON tool_calls fallback.
+  const copy2 = { dataset: { act: "copy", id: path[2].id }, textContent: "COPY", closest: () => copy2 };
+  h.log.dispatchEvent({ type: "click", target: copy2 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[2], JSON.stringify(toolCalls, null, 2));
+
+  // Tool message keeps raw content.
+  const copy3 = { dataset: { act: "copy", id: path[3].id }, textContent: "COPY", closest: () => copy3 };
+  h.log.dispatchEvent({ type: "click", target: copy3 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[3], '{"ok":true}');
+});
+
+test("streaming freezes completed markdown blocks with stable DOM identity and flattens tail on finalization", () => {
+  const h = createHarness();
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const contentSlot = h.log.children[0].querySelector(".slot-content");
+
+  // Frame 1: heading + first paragraph + blank line commits both blocks, leaving empty tail.
+  a.content += "# Overview\nFirst paragraph.\n\n";
+  h.api.patchActiveMessage();
+  assert.equal(contentSlot.innerHTMLWrites, 0, ".slot-content.innerHTML must not be rewritten during incremental streaming");
+  const headingNode = contentSlot.children[0];
+  const paraNode = contentSlot.children[1];
+  const tailNode = contentSlot.querySelector(".slot-content-tail");
+  assert.equal(headingNode.tagName, "H1");
+  assert.equal(paraNode.tagName, "P");
+  assert.ok(tailNode, "Expected .slot-content-tail during live streaming");
+
+  // Frame 2: open code fence stays in tail while committed nodes keep identity.
+  a.content += "```js\nconst x = 1;\n";
+  h.api.patchActiveMessage();
+  assert.strictEqual(contentSlot.children[0], headingNode, "Committed heading must keep DOM identity");
+  assert.strictEqual(contentSlot.children[1], paraNode, "Committed paragraph must keep DOM identity");
+  assert.strictEqual(contentSlot.children[2], tailNode, "Tail container must keep DOM identity");
+  assert.ok(tailNode.innerHTML.includes("const x = 1;"));
+
+  // Frame 3: closing fence commits <pre>, and a trailing paragraph stays in tail.
+  a.content += "```\n\nFinal **summary**";
+  h.api.patchActiveMessage();
+  const preNode = contentSlot.children[2];
+  assert.strictEqual(contentSlot.children[0], headingNode);
+  assert.strictEqual(contentSlot.children[1], paraNode);
+  assert.equal(preNode.tagName, "PRE");
+  assert.strictEqual(contentSlot.children[3], tailNode);
+  assert.equal(tailNode.innerHTML, "<p>Final <b>summary</b></p>");
+
+  // Frame 4: appending to trailing paragraph updates only tailNode without touching committed nodes.
+  a.content += " line.";
+  h.api.patchActiveMessage();
+  assert.strictEqual(contentSlot.children[0], headingNode);
+  assert.strictEqual(contentSlot.children[1], paraNode);
+  assert.strictEqual(contentSlot.children[2], preNode);
+  assert.equal(tailNode.innerHTML, "<p>Final <b>summary</b> line.</p>");
+
+  // Finalization flattens tailNode directly into .slot-content and matches md(a.content) exactly.
+  h.api.finalizeActiveMessage();
+  assert.equal(contentSlot.querySelector(".slot-content-tail"), null, "Finalized message must not retain .slot-content-tail");
+  assert.strictEqual(contentSlot.children[0], headingNode, "Committed heading must survive finalization");
+  assert.strictEqual(contentSlot.children[1], paraNode, "Committed paragraph must survive finalization");
+  assert.strictEqual(contentSlot.children[2], preNode, "Committed <pre> must survive finalization");
+  assert.equal(contentSlot.children[3].tagName, "P");
+  assert.equal(contentSlot.innerHTML, h.api.md(a.content));
+});
+
+test("incremental streaming resets cleanly on prefix rewrite or content clear", () => {
+  const h = createHarness();
+  const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(a, 0, true);
+  const contentSlot = h.log.children[0].querySelector(".slot-content");
+
+  a.content = "# Original\nBody\n\nTail";
+  h.api.patchActiveMessage();
+  assert.equal(contentSlot.children[0].tagName, "H1");
+
+  // Non-monotonic prefix replacement must reset committed blocks and re-render accurately.
+  a.content = "## Replaced\nNew body";
+  h.api.patchActiveMessage();
+  h.api.finalizeActiveMessage();
+  assert.equal(contentSlot.innerHTML, h.api.md("## Replaced\nNew body"));
+
+  // Re-open live streaming and clear content to empty string.
+  const b = h.api.addNode(a.id, { role: "assistant", content: "", reasoning: "" });
+  h.api.appendMessage(b, 1, true);
+  const slotB = h.log.children[1].querySelector(".slot-content");
+  b.content = "# Temp\n\nText";
+  h.api.patchActiveMessage();
+  b.content = "";
+  h.api.patchActiveMessage();
+  h.api.finalizeActiveMessage();
+  assert.equal(slotB.innerHTML, "");
+});
+
+test("JSON export and import round-trip restores branching tree, sibling branches, and activeLeafId", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  // Build a branching tree: u1 -> a1 -> u2, plus sibling branch u1 -> a2 (active)
+  const u1 = h.api.addNode(null, { role: "user", content: "First question" });
+  const a1 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 1" });
+  h.api.addNode(a1.id, { role: "user", content: "Follow-up on branch 1" });
+  const a2 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 2", reasoning: "Branch 2 thought" });
+
+  h.byId.get("sidebar-export-json").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.json");
+  const exportedJson = await h.downloads[0].blob.text();
+
+  // Clear chat via two-step NEW button.
+  h.byId.get("newchat").click();
+  h.byId.get("newchat").click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length, 0);
+
+  // Import exported JSON into empty chat (applies immediately without confirmation).
+  await h.api.importTranscriptFile({ size: exportedJson.length, text: async () => exportedJson });
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  const restoredTree = h.api.getTree();
+  assert.equal(Object.keys(restoredTree.nodes).length, 4);
+  assert.equal(restoredTree.activeLeafId, a2.id);
+  assert.equal(restoredTree.nodes[u1.id].children.length, 2);
+  const activePath = h.api.getMsgs();
+  assert.equal(activePath.length, 2);
+  assert.equal(activePath[0].content, "First question");
+  assert.equal(activePath[1].content, "Answer branch 2");
+  // Persisted to IndexedDB
+  const stored = idb.stores.get("transcripts").get("active");
+  assert.equal(stored.activeLeafId, a2.id);
+  assert.equal(Object.keys(stored.nodes).length, 4);
+});
+
+test("JSON import rejects malformed, empty, or oversized payloads without altering active conversation", async () => {
+  const h = createHarness([{ role: "user", content: "Keep me" }]);
+  const beforeId = h.api.getMsgs()[0].id;
+
+  // Malformed JSON
+  await h.api.importTranscriptFile({ size: 12, text: async () => "{not valid!!" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("INVALID JSON"));
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.api.getMsgs()[0].id, beforeId);
+
+  // Empty object {}
+  await h.api.importTranscriptFile({ size: 2, text: async () => "{}" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("UNRECOGNIZED"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Tree with zero valid nodes
+  const zeroNodes = JSON.stringify({ version: 2, nodes: { bad: { role: "bogus" } }, rootIds: [], activeLeafId: null });
+  await h.api.importTranscriptFile({ size: zeroNodes.length, text: async () => zeroNodes });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("NO VALID MESSAGES"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Oversized file (> 32 MB)
+  await h.api.importTranscriptFile({ size: 40 * 1024 * 1024, text: async () => "[]" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("EXCEEDS"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Dismiss notice
+  h.byId.get("storage-import-notice-close").click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+});
+
+test("JSON import on non-empty chat requires confirmation, cancels on Escape/Cancel, and blocks while busy", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Existing message" }], { indexedDB: idb.indexedDB });
+  h.api.toolDrafts.call_1 = "unsaved draft";
+  h.api.setStaged([{ id: 1, name: "a.png", type: "image/png", bytes: 10, width: 1, height: 1, dataUrl: "data:image/png;base64,AA==" }]);
+
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported prompt" },
+    { role: "assistant", content: "Imported answer" },
+  ]);
+
+  // Blocked while busy
+  h.api.setBusy(true);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, true);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+  h.api.setBusy(false);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, false);
+
+  // Non-empty chat shows confirmation first
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Escape cancels cleanly
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and cancel via Cancel button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  h.byId.get("storage-import-confirm-cancel").click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and confirm via Replace button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs().length, 2);
+  assert.equal(h.api.getMsgs()[0].content, "Imported prompt");
+  assert.equal(h.api.getMsgs()[1].content, "Imported answer");
+  assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+  assert.equal(h.api.getStaged().length, 0);
+});
+
+test("exportMarkdown downloads macseek-transcript.md for active branch only with dynamic fences and attachment status", async () => {
+  const h = createHarness();
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Check these files",
+    attachments: [
+      { name: "snippet.md", size: 42, text: "Here is ```js\ncode()\n``` inside\n", tokens: 12, exact: true },
+      { name: "omitted.log", size: 1500000, textOmitted: true, tokens: 38420, exact: false },
+    ],
+  });
+  // Inactive sibling branch (must NOT appear in Markdown export)
+  h.api.addNode(u1.id, { role: "assistant", content: "INACTIVE BRANCH REPLY" });
+  // Active branch with reasoning, tool call, tool result, and final answer
+  const a2 = h.api.addNode(u1.id, {
+    role: "assistant",
+    reasoning: "Thinking with ```triple``` backticks",
+    content: "Running tool now.",
+    tool_calls: [{ id: "call_42", type: "function", function: { name: "get_stats", arguments: '{"detail":"```full```"}' } }],
+  });
+  const t1 = h.api.addNode(a2.id, { role: "tool", tool_call_id: "call_42", content: '{"ok":true,"note":"```done```"}' });
+  h.api.addNode(t1.id, { role: "assistant", content: "All checks passed." });
+
+  h.byId.get("sidebar-export-md").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.md");
+  const mdText = await h.downloads[0].blob.text();
+
+  assert.ok(mdText.includes("# MacSeek Transcript"));
+  assert.ok(mdText.includes("## 01 · User"));
+  assert.ok(mdText.includes("### Attachment: snippet.md"));
+  assert.ok(mdText.includes("````md\nHere is ```js\ncode()\n``` inside\n````"), "Attachment with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Attachment: omitted.log"));
+  assert.ok(mdText.includes("> [Attachment content omitted from saved storage]"));
+  assert.ok(!mdText.includes("INACTIVE BRANCH REPLY"), "Inactive sibling branches must be excluded from Markdown export");
+  assert.ok(mdText.includes("### Reasoning"));
+  assert.ok(mdText.includes("````text\nThinking with ```triple``` backticks\n````"), "Reasoning with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Tool Call: get_stats (`call_42`)"));
+  assert.ok(mdText.includes("## 03 · Tool Result · get_stats (`call_42`)"));
+  assert.ok(mdText.includes("All checks passed."));
+});
+
+test("reloaded attachment chips with textOmitted render OMITTED badge and accessible title", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  h1.api.addNode(null, {
+    role: "user",
+    content: "Summarize trace",
+    attachments: [{ name: "bench_200k_trace.log", size: 1468006, text: "x".repeat(5000), tokens: 38420, exact: false }],
+  });
+  await h1.api.save();
+
+  // Simulate reload from IndexedDB where textOmitted: true was stored.
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const h2 = createHarness(storedTree);
+  const firstMsgHtml = h2.log.children[0].innerHTML;
+  assert.ok(firstMsgHtml.includes('class="msg-text-att-chip omitted"'), "Omitted attachment chip should have omitted class");
+  assert.ok(firstMsgHtml.includes('title="Attachment content was omitted from saved storage after quota fallback"'), "Omitted chip must have accessible title");
+  assert.ok(firstMsgHtml.includes('<span class="msg-text-att-badge">OMITTED</span>'), "Omitted chip must render OMITTED badge");
+
+  // Non-omitted attachment chip should NOT render the OMITTED badge.
+  const h3 = createHarness([{
+    role: "user",
+    content: "Normal file",
+    attachments: [{ name: "notes.txt", size: 120, text: "hello", tokens: 5, exact: true }],
+  }]);
+  const normalHtml = h3.log.children[0].innerHTML;
+  assert.ok(normalHtml.includes('class="msg-text-att-chip"'));
+  assert.ok(!normalHtml.includes("msg-text-att-badge"));
+  assert.ok(!normalHtml.includes("OMITTED"));
+});
+
+test("JSON import sanitizes crafted meta XSS payloads, drops unsafe SVG/AVIF images, and resets composer draft", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const svgUrl = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+  const avifUrl = "data:image/avif;base64,AAAAIGZ0eXBhdmlm";
+  const h = createHarness([{ role: "user", content: "Old chat" }]);
+  h.byId.get("input").value = "Unsent composer draft";
+
+  const craftedPayload = JSON.stringify({
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: {
+        id: "n1",
+        parentId: null,
+        role: "user",
+        content: "Imported prompt",
+        children: ["n2"],
+        lastChildId: "n2",
+        images: [
+          { id: 1, name: "evil.svg", type: "image/svg+xml", bytes: 40, width: 10, height: 10, dataUrl: svgUrl },
+          { id: 2, name: "bad.avif", type: "image/avif", bytes: 40, width: 10, height: 10, dataUrl: avifUrl },
+          { id: 3, name: "safe.png", type: "image/png", bytes: 40, width: 10, height: 10, dataUrl: validPng },
+        ],
+      },
+      n2: {
+        id: "n2",
+        parentId: "n1",
+        role: "assistant",
+        content: "Imported reply",
+        children: [],
+        lastChildId: null,
+        meta: {
+          ttft: "<img src=x onerror=alert(1)>",
+          t: {
+            prompt_n: "<svg/onload=alert(2)>",
+            cache_n: 4,
+            predicted_n: 7,
+            prompt_per_second: "bad",
+            predicted_per_second: 12.5,
+          },
+          finish: "<img src=x onerror=alert(3)>",
+        },
+      },
+    },
+  });
+
+  await h.api.importTranscriptFile({ size: craftedPayload.length, text: async () => craftedPayload });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.byId.get("input").value, "", "Composer draft must be cleared on import");
+
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].images.length, 1, "Unsafe SVG and AVIF images must be stripped during JSON import");
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[1].meta.ttft, undefined);
+  assert.equal(msgs[1].meta.t.prompt_n, undefined);
+  assert.equal(msgs[1].meta.t.cache_n, 4);
+  assert.equal(msgs[1].meta.t.predicted_n, 7);
+  assert.equal(msgs[1].meta.t.prompt_per_second, undefined);
+  assert.equal(msgs[1].meta.t.predicted_per_second, 12.5);
+
+  const metaDom = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!metaDom.includes("<img"), "Imported meta.finish must not inject raw HTML");
+  assert.ok(!metaDom.includes("<svg"), "Imported meta.t.prompt_n must not inject raw HTML");
+  assert.ok(metaDom.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"), "Imported meta.finish must be HTML-escaped");
+});
+
+test("crafted meta fields are sanitized in sanitizeNodeData, SSE chunks, and metaHtml", async () => {
+  const craftedMeta = {
+    ttft: "<img src=x onerror=alert(1)>",
+    t: {
+      prompt_n: "<svg/onload=alert(1)>",
+      cache_n: "<script>alert(2)</script>",
+      predicted_n: "<b>bad</b>",
+      prompt_per_second: "Infinity",
+      predicted_per_second: NaN,
+      extra: "ignored",
+    },
+    finish: "<img src=x onerror=alert(3)>",
+    evil: "<script>alert(4)</script>",
+  };
+
+  // Persisted storage with crafted meta should strip invalid numeric fields and keep only safe values.
+  const h = createHarness([
+    { role: "user", content: "Hi" },
+    { role: "assistant", content: "Hello", meta: craftedMeta },
+  ]);
+
+  const sanitized = h.api.sanitizeNodeData({ role: "assistant", content: "x", meta: craftedMeta });
+  assert.deepEqual(JSON.parse(JSON.stringify(sanitized.meta)), { finish: "<img src=x onerror=alert(3)>" });
+
+  // Valid numeric fields survive sanitizeNodeData while malformed ones are dropped.
+  const mixed = h.api.sanitizeNodeData({
+    role: "assistant",
+    content: "ok",
+    meta: {
+      ttft: 450,
+      t: { prompt_n: 12, cache_n: "<b>1</b>", predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+      finish: "length",
+    },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(mixed.meta)), {
+    ttft: 450,
+    t: { prompt_n: 12, predicted_n: 8, prompt_per_second: 100.5, predicted_per_second: 25.25 },
+    finish: "length",
+  });
+
+  // Direct metaHtml() call coerces numeric fields and escapes finish.
+  const directHtml = h.api.metaHtml(craftedMeta);
+  assert.ok(!directHtml.includes("<img"), "Raw HTML in finish must be escaped");
+  assert.ok(!directHtml.includes("<svg"), "Crafted prompt_n must not be rendered");
+  assert.ok(!directHtml.includes("<script"), "Crafted cache_n must not be rendered");
+  assert.ok(!directHtml.includes("NaN"), "Invalid numbers must not render NaN");
+  assert.ok(directHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"), "Escaped finish text should be rendered");
+
+  // Rendered DOM node for persisted message must not contain raw HTML tags from meta.
+  const persistedMetaHtml = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!persistedMetaHtml.includes("<img"));
+  assert.ok(persistedMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(3)&gt;"));
+
+  // SSE stream with crafted timings and finish_reason must be sanitized before rendering.
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [{ delta: {}, finish_reason: "<img src=x onerror=alert(9)>" }],
+          timings: { prompt_n: "<svg/onload=1>", cache_n: 5, predicted_n: 3, prompt_per_second: 50, predicted_per_second: "bad" },
+        })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  h.byId.get("input").value = "Trigger SSE";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+
+  const msgs = h.api.getMsgs();
+  const lastMsg = msgs[msgs.length - 1];
+  assert.equal(lastMsg.meta.t.prompt_n, undefined);
+  assert.equal(lastMsg.meta.t.cache_n, 5);
+  assert.equal(lastMsg.meta.t.predicted_n, 3);
+  assert.equal(lastMsg.meta.t.predicted_per_second, undefined);
+  const sseMetaHtml = h.log.children[h.log.children.length - 1].querySelector(".slot-meta").innerHTML;
+  assert.ok(!sseMetaHtml.includes("<svg"));
+  assert.ok(!sseMetaHtml.includes("<img"));
+  assert.ok(sseMetaHtml.includes("&lt;IMG SRC=X ONERROR=ALERT(9)&gt;"));
+});
+
+test("tampered macseek.prefs values fall back to INITIAL_PREFS and renderFields escapes attribute values", () => {
+  const h = createHarness([], {
+    prefs: {
+      temperature: '0.6" onfocus="alert(1)',
+      top_p: 0.85,
+      max_tokens: '" onload="alert(2)',
+      seed: "",
+      top_k: null,
+      min_p: "Infinity",
+    },
+  });
+
+  // Tampered numeric fields revert to INITIAL_PREFS; valid finite numbers and blank seed are preserved.
+  assert.equal(h.api.prefs.temperature, 0.6);
+  assert.equal(h.api.prefs.top_p, 0.85);
+  assert.equal(h.api.prefs.max_tokens, 4096);
+  assert.equal(h.api.prefs.seed, "");
+  assert.equal(h.api.prefs.top_k, 0);
+  assert.equal(h.api.prefs.min_p, 0);
+
+  const initialFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!initialFieldsHtml.includes("onfocus="));
+  assert.ok(!initialFieldsHtml.includes("onload="));
+
+  // Even if prefs is mutated directly before renderFields(), HTML attributes are escaped.
+  h.api.prefs.temperature = '1" onfocus="alert(1)';
+  h.api.renderFields();
+  const escapedFieldsHtml = h.byId.get("fields").innerHTML;
+  assert.ok(!escapedFieldsHtml.includes('" onfocus="'), "Unescaped attribute injection must be prevented");
+  assert.ok(escapedFieldsHtml.includes('value="1&quot; onfocus=&quot;alert(1)"'));
+});
+
+test("raster image allowlist rejects SVG/AVIF and accepts HEIC across safeImageUrl, sanitizeNodeData, and addImageFiles", async () => {
+  const svgDataUrl = "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+  const svgRawUrl = "data:image/svg+xml,<svg onload=alert(1)>";
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const validJpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const validWebp = "data:image/webp;base64,UklGRh4AAABXRUJQ";
+  const validGif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+  const validHeic = "data:image/heic;base64,AAAAIGZ0eXBoZWlj";
+  const validBmp = "data:image/bmp;base64,Qk0=";
+  const rejectedAvif = "data:image/avif;base64,AAAAIGZ0eXBhdmlm";
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(v) {
+      this._src = v;
+      queueMicrotask(() => {
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Legacy transcript",
+      images: [
+        { id: 1, name: "evil.svg", bytes: 100, width: 10, height: 10, dataUrl: svgDataUrl },
+        { id: 2, name: "unsupported.avif", bytes: 100, width: 10, height: 10, dataUrl: rejectedAvif },
+        { id: 3, name: "good.png", bytes: 100, width: 10, height: 10, dataUrl: validPng },
+        { id: 4, name: "good.heic", bytes: 100, width: 10, height: 10, dataUrl: validHeic },
+      ],
+    },
+  ], { FileReader: MockFileReader, Image: MockImage });
+
+  // safeImageUrl accepts only the six backend-supported raster MIME types with valid base64 payloads.
+  assert.equal(h.api.safeImageUrl(svgDataUrl), "");
+  assert.equal(h.api.safeImageUrl(svgRawUrl), "");
+  assert.equal(h.api.safeImageUrl(rejectedAvif), "");
+  assert.equal(h.api.safeImageUrl("data:image/tiff;base64,AAAA"), "");
+  assert.equal(h.api.safeImageUrl("data:image/png;base64,"), "");
+  assert.equal(h.api.safeImageUrl(validPng), validPng);
+  assert.equal(h.api.safeImageUrl(validJpeg), validJpeg);
+  assert.equal(h.api.safeImageUrl(validWebp), validWebp);
+  assert.equal(h.api.safeImageUrl(validGif), validGif);
+  assert.equal(h.api.safeImageUrl(validHeic), validHeic);
+  assert.equal(h.api.safeImageUrl(validBmp), validBmp);
+
+  // sanitizeNodeData drops legacy SVG and AVIF data URLs while preserving PNG and HEIC.
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].images.length, 2);
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[0].images[1].dataUrl, validHeic);
+
+  // isImageFile routes SVG and AVIF as image files (for explicit rejection rather than text attachment).
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "image/svg+xml" }), true);
+  assert.equal(h.api.isImageFile({ name: "icon.svg", type: "" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.avif", type: "image/avif" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.heic", type: "image/heic" }), true);
+  assert.equal(h.api.isImageFile({ name: "photo.png", type: "image/png" }), true);
+
+  // addImageFiles rejects image/svg+xml and image/avif, and accepts image/png and image/heic.
+  await h.api.addImageFiles([
+    { name: "evil.svg", type: "image/svg+xml", size: 64, _dataUrl: svgDataUrl },
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+    { name: "ok.png", type: "image/png", size: 64, _dataUrl: validPng },
+    { name: "ok.heic", type: "image/heic", size: 64, _dataUrl: validHeic },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.equal(h.api.getStaged()[0].name, "ok.png");
+  assert.equal(h.api.getStaged()[1].name, "ok.heic");
+  const attachErrText = h.byId.get("attach-err-msg").textContent;
+  assert.ok(attachErrText.includes("UNSUPPORTED IMAGE FORMAT: evil.svg"));
+  assert.ok(attachErrText.includes("(+1 MORE)"));
+
+  await h.api.addImageFiles([
+    { name: "unsupported.avif", type: "image/avif", size: 64, _dataUrl: rejectedAvif },
+  ]);
+  assert.equal(h.api.getStaged().length, 2);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("UNSUPPORTED IMAGE FORMAT: unsupported.avif"));
+});
+
+test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const fileInputMatch = html.match(/<input id="file-input"[^>]*accept="([^"]+)"/);
+  assert.ok(fileInputMatch, "Expected #file-input accept attribute");
+  assert.equal(
+    fileInputMatch[1],
+    "image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp"
+  );
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl || "data:application/octet-stream;base64,iVBORw0KGgo=";
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(val) {
+      this._src = val;
+      queueMicrotask(() => {
+        if (/^data:image\//i.test(val)) {
+          this.naturalWidth = 16;
+          this.naturalHeight = 12;
+          if (this.onload) this.onload();
+        } else if (this.onerror) {
+          this.onerror();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: MockImage });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: true, modalities: { vision: true } }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+
+  // Unsupported formats must be rejected with allowed-formats error and never staged.
+  for (const bad of [
+    { name: "diagram.svg", type: "image/svg+xml", size: 64 },
+    { name: "photo.avif", type: "image/avif", size: 64 },
+    { name: "scan.tiff", type: "image/tiff", size: 64 },
+    { name: "photo.heif", type: "image/heif", size: 64 },
+    { name: "photo.avif", type: "", size: 64 },
+  ]) {
+    assert.equal(h.api.isImageFile(bad), true, `${bad.name} should route as an image file`);
+    await h.api.addImageFiles([bad]);
+    assert.equal(h.api.getStaged().length, 0, `${bad.name} must not be staged`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+    const errText = h.byId.get("attach-err-msg").textContent;
+    for (const fmt of ["PNG", "JPEG", "WebP", "GIF", "HEIC", "BMP"]) {
+      assert.ok(errText.includes(fmt), `Expected ${fmt} in error message: ${errText}`);
+    }
+  }
+
+  // Valid PNG with empty file.type resolves image/png, normalizes data URL, and stages one tile.
+  const emptyMimePng = {
+    name: "photo.png",
+    type: "",
+    size: 128,
+    _dataUrl: "data:application/octet-stream;base64,iVBORw0KGgo=",
+  };
+  assert.equal(h.api.isImageFile(emptyMimePng), true);
+  assert.equal(h.api.resolveAllowedImageMime(emptyMimePng), "image/png");
+  await h.api.addImageFiles([emptyMimePng]);
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].type, "image/png");
+  assert.equal(h.api.getStaged()[0].dataUrl, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.api.safeImageUrl(h.api.getStaged()[0].dataUrl), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("saved vision chat blocks submit when vision_loaded is false and clears on new text-only chat", async () => {
+  const savedImg = {
+    id: 1,
+    name: "photo.png",
+    type: "image/png",
+    bytes: 68,
+    width: 1,
+    height: 1,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Describe this", images: [savedImg] },
+    { role: "assistant", content: "A tiny pixel." },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  assert.equal(h.byId.get("send").disabled, true, "#send must be disabled when history has images and vision is off");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true, "#attach-err must show vision-disabled notice");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // Attempting to submit must NOT append a user message or call /v1/chat/completions.
+  h.byId.get("input").value = "Follow-up question";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "Blocked submit must not add a user message");
+  assert.equal(chatCalls, 0, "Blocked submit must not call /v1/chat/completions");
+  assert.equal(h.byId.get("send").disabled, true);
+
+  // Starting a fresh text-only chat clears the alert and re-enables #send even with vision_loaded=false.
+  h.byId.get("newchat").click(); // arm confirmation
+  h.byId.get("newchat").click(); // confirm clear
+  assert.equal(h.api.getMsgs().length, 0);
+  assert.equal(h.byId.get("send").disabled, false, "#send must be enabled in a fresh text-only chat");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false, "#attach-err must clear on fresh chat");
+});
+
 test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
@@ -2151,6 +4239,210 @@ test("@media (forced-colors: active) styles overflow budget bar, invalid banners
   assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
+
+test("RETRY on a failed assistant node with a sibling branch anchors to original user or tool parent", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Fresh reply" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Case 1: Branched under a user parent (sibling branch + failed assistant branch).
+  const u0 = h.api.addNode(null, { role: "user", content: "Hello" });
+  const a0Sib = h.api.addNode(u0.id, { role: "assistant", content: "Sibling reply" });
+  const a0Err = h.api.addNode(u0.id, { role: "assistant", content: "", error: "network timeout" });
+  h.api.render();
+
+  const retryBtn = { dataset: { act: "retry", i: "1", id: a0Err.id }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const t1 = h.api.getTree();
+  assert.equal(t1.nodes[a0Err.id], undefined, "Failed assistant node must be deleted");
+  assert.ok(t1.nodes[a0Sib.id], "Sibling branch must remain intact");
+  assert.equal(t1.nodes[u0.id].children.length, 2, "Original user parent must have sibling + retried child");
+  assert.equal(t1.nodes[u0.id].children[0], a0Sib.id);
+  const retriedId = t1.nodes[u0.id].children[1];
+  assert.equal(t1.nodes[retriedId].parentId, u0.id);
+  assert.equal(t1.nodes[retriedId].content, "Fresh reply");
+  assert.deepEqual(sentBodies[0].messages, [{ role: "user", content: "Hello" }]);
+
+  // Case 2: Branched under a tool parent (tool -> sibling assistant, tool -> failed assistant).
+  const uTool = h.api.addNode(null, { role: "user", content: "Use tool" });
+  const aCall = h.api.addNode(uTool.id, {
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+  });
+  const toolRes = h.api.addNode(aCall.id, { role: "tool", tool_call_id: "call_1", content: "42" });
+  const aToolSib = h.api.addNode(toolRes.id, { role: "assistant", content: "Old answer" });
+  const aToolErr = h.api.addNode(toolRes.id, { role: "assistant", content: "", error: "server 500" });
+  h.api.render();
+
+  const retryToolBtn = { dataset: { act: "retry", i: "3", id: aToolErr.id }, disabled: false, closest: () => retryToolBtn };
+  h.log.dispatchEvent({ type: "click", target: retryToolBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const t2 = h.api.getTree();
+  assert.equal(t2.nodes[aToolErr.id], undefined, "Failed tool-chain assistant node must be deleted");
+  assert.ok(t2.nodes[aToolSib.id], "Sibling branch under tool node must remain intact");
+  assert.equal(t2.nodes[toolRes.id].children.length, 2);
+  const retriedToolId = t2.nodes[toolRes.id].children[1];
+  assert.equal(t2.nodes[retriedToolId].parentId, toolRes.id);
+  assert.deepEqual(sentBodies[1].messages.map((m) => m.role), ["user", "assistant", "tool"]);
+});
+
+test("TRIM OLDEST stays disabled on single-turn tool chain and setBusy(false) preserves disabled state", () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Run tool" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "res" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+  ], { indexedDB: idb.indexedDB });
+
+  const path = h.api.getMsgs();
+  assert.equal(h.api.findNextUserTurnIndex(path, 3), -1);
+  const html = h.api.errHtml(path[3], 3, path);
+  assert.ok(html.includes('data-act="trim-retry"'), "Overflow error must render trim-retry button");
+  assert.ok(html.includes('data-can-trim="false"'), "Single-turn tool chain must mark data-can-trim=false");
+  assert.ok(html.includes(" disabled"), "TRIM OLDEST must be disabled when no later user turn exists");
+
+  // Verify setBusy(false) preserves disabled state based on data-can-trim.
+  const errEl = h.document.createElement("div");
+  errEl.className = "err";
+  const actsEl = h.document.createElement("div");
+  actsEl.className = "err-acts";
+  const btn = h.document.createElement("button");
+  btn.dataset.act = "trim-retry";
+  btn.dataset.i = "3";
+  btn.dataset.canTrim = "false";
+  btn.disabled = true;
+  actsEl.appendChild(btn);
+  errEl.appendChild(actsEl);
+  h.log.children[3].appendChild(errEl);
+
+  h.api.setBusy(true);
+  assert.equal(btn.disabled, true);
+  h.api.setBusy(false);
+  assert.equal(btn.disabled, true, "setBusy(false) must keep TRIM OLDEST disabled when data-can-trim is false");
+
+  // Programmatic trim-retry click or trimOldestTurn(true) must not mutate the tree.
+  const beforeIds = h.api.getMsgs().map((m) => m.id);
+  h.api.trimOldestTurn(true);
+  assert.deepEqual(h.api.getMsgs().map((m) => m.id), beforeIds, "trimOldestTurn(true) must abort without mutating");
+  const fakeBtn = { dataset: { act: "trim-retry", i: "3", id: path[3].id }, disabled: false, closest: () => fakeBtn };
+  h.log.dispatchEvent({ type: "click", target: fakeBtn });
+  assert.deepEqual(h.api.getMsgs().map((m) => m.id), beforeIds, "trim-retry handler must abort when no later user turn exists");
+});
+
+test("TRIM OLDEST on multi-turn tool chain removes entire oldest user turn atomically and preserves sibling roots", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Create sibling root 0 and root 2 around the active root 1 to verify rootIds position preservation.
+  const rootBefore = h.api.addNode(null, { role: "user", content: "Other branch A" });
+  const u0 = h.api.addNode(null, { role: "user", content: "Turn 0" });
+  const a0 = h.api.addNode(u0.id, { role: "assistant", content: "", tool_calls: [{ id: "c0", type: "function", function: { name: "f", arguments: "{}" } }] });
+  const t0 = h.api.addNode(a0.id, { role: "tool", tool_call_id: "c0", content: "tool out" });
+  const a1 = h.api.addNode(t0.id, { role: "assistant", content: "Turn 0 done" });
+  const u1 = h.api.addNode(a1.id, { role: "user", content: "Turn 1" });
+  const a2Sib = h.api.addNode(u1.id, { role: "assistant", content: "Turn 1 sibling" });
+  const a2Err = h.api.addNode(u1.id, { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true });
+  const rootAfter = h.api.addNode(null, { role: "user", content: "Other branch B" });
+
+  // Switch active leaf back to a2Err on the middle root branch.
+  const tree = h.api.getTree();
+  tree.activeLeafId = a2Err.id;
+  h.api.render();
+
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 6);
+  assert.equal(h.api.findNextUserTurnIndex(path, 5), 4);
+  const html = h.api.errHtml(path[5], 5, path);
+  assert.ok(html.includes('data-can-trim="true"'));
+  assert.ok(!html.includes(" disabled"));
+
+  const trimBtn = { dataset: { act: "trim-retry", i: "5", id: a2Err.id }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.deepEqual(sentBodies[0].messages, [{ role: "user", content: "Turn 1" }]);
+  assert.deepEqual(Array.from(tree.rootIds), [rootBefore.id, u1.id, rootAfter.id], "Promoted u1 must replace u0 at its former rootIds position");
+  assert.equal(tree.nodes[u0.id], undefined);
+  assert.equal(tree.nodes[a0.id], undefined);
+  assert.equal(tree.nodes[t0.id], undefined);
+  assert.equal(tree.nodes[a1.id], undefined);
+  assert.equal(tree.nodes[a2Err.id], undefined);
+  assert.ok(tree.nodes[a2Sib.id], "Sibling branch under u1 must remain intact");
+  assert.equal(tree.nodes[u1.id].parentId, null);
+  assert.equal(tree.nodes[u1.id].children.length, 2);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Recovered"],
+  ]);
+});
+
+test("#warn-trim on a single-turn branch with sibling roots deletes only the active root branch", () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const rootA = h.api.addNode(null, { role: "user", content: "Root A" });
+  const replyA = h.api.addNode(rootA.id, { role: "assistant", content: "Reply A" });
+  const rootB = h.api.addNode(null, { role: "user", content: "Root B" });
+  const replyB = h.api.addNode(rootB.id, { role: "assistant", content: "Reply B" });
+  h.api.render();
+
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  const warnTrim = h.byId.get("warn-trim");
+  assert.equal(warnTrim.disabled, false, "#warn-trim must be enabled when active path is non-empty and not busy");
+
+  h.api.setBusy(true);
+  assert.equal(warnTrim.disabled, true);
+  h.api.setBusy(false);
+  assert.equal(warnTrim.disabled, false, "setBusy(false) must re-enable #warn-trim when active path is non-empty");
+
+  warnTrim.click();
+
+  const tree = h.api.getTree();
+  assert.deepEqual(Array.from(tree.rootIds), [rootA.id], "Only active single-turn root branch B must be deleted");
+  assert.equal(tree.nodes[rootB.id], undefined);
+  assert.equal(tree.nodes[replyB.id], undefined);
+  assert.ok(tree.nodes[rootA.id] && tree.nodes[replyA.id], "Unrelated root branch A must be preserved");
+  assert.equal(tree.activeLeafId, replyA.id, "Active leaf must switch to remaining root branch A");
+  assert.equal(warnTrim.disabled, false, "#warn-trim stays enabled while remaining root branch is non-empty");
+
+  // Trimming the final remaining single-turn root empties the tree and disables #warn-trim.
+  warnTrim.click();
+  assert.deepEqual(Array.from(tree.rootIds), []);
+  assert.equal(tree.activeLeafId, null);
+  assert.equal(warnTrim.disabled, true);
 });
 
 test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
@@ -2274,6 +4566,314 @@ test("composer uses rem container query to stack actions and wraps #text-attachm
   // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
   assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("legacy migration QuotaExceededError leaves persistQueue healthy so #warn-trim recovers to IDB", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // Two-turn legacy chat whose serialized tree exceeds maxPutBytes, while one turn fits.
+    const legacyMsgs = [
+      { role: "user", content: "Turn 1 " + "a".repeat(220) },
+      { role: "assistant", content: "Reply 1 " + "b".repeat(220) },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2" },
+    ];
+    const idb = makeMockIndexedDB({ maxPutBytes: 500 });
+    const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // Migration hit QuotaExceededError -> fallback mode, legacy localStorage preserved.
+    assert.equal(h.api.getStorageState().mode, "fallback");
+    assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+    assert.equal(h.byId.get("storage-warn").hidden, false);
+    assert.equal(h.storage.has("macseek.chat"), true, "Legacy chat must not be cleared before IDB write succeeds");
+
+    // Clicking #warn-trim removes the oldest turn, writes smaller transcript to IDB, and recovers.
+    h.byId.get("warn-trim").click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(h.api.getStorageState().mode, "idb");
+    assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+    assert.equal(h.byId.get("storage-warn").hidden, true);
+    assert.equal(h.byId.get("storage-bar").hidden, true);
+    assert.equal(h.storage.has("macseek.chat"), false, "Legacy chat should be cleared after successful IDB recovery");
+    assert.equal(h.api.getMsgs().length, 2);
+    assert.ok(idb.stores.get("transcripts")?.get("active"), "Trimmed transcript must be written to IndexedDB");
+    assert.equal(unhandled.length, 0, `Expected no unhandled rejections, got: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("legacy migration compacts oversized attachment text on QuotaExceededError without entering fallback", async () => {
+  const bigText = "z".repeat(4000);
+  const legacyMsgs = [
+    {
+      role: "user",
+      content: "Inspect attachment",
+      attachments: [{ name: "huge.log", size: 4000, text: bigText, tokens: 1000, exact: true }],
+    },
+  ];
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.storage.has("macseek.chat"), false);
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
+  assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
+
+  const stored = idb.stores.get("transcripts")?.get("active");
+  assert.ok(stored, "Compacted legacy transcript must be persisted in IndexedDB");
+  const storedNode = Object.values(stored.nodes)[0];
+  assert.equal(storedNode.attachments[0].name, "huge.log");
+  assert.equal(storedNode.attachments[0].text, undefined);
+  assert.equal(storedNode.attachments[0].textOmitted, true);
+});
+
+test("delayed IndexedDB hydration past loadProps() triggers /v1/tokenize and updates #budget-text from PROMPT 0", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: ["n2"], lastChildId: "n2", role: "user", content: "Hello saved history" },
+      n2: { id: "n2", parentId: "n1", children: [], lastChildId: null, role: "assistant", content: "Saved reply" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+  };
+  let tokenizeCalls = 0;
+  const idb = makeMockIndexedDB({ deferOpen: true, initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 42, context_max: 8192, remaining: 8150 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // loadProps() finishes while IndexedDB open is still pending -> empty tree -> PROMPT 0, 0 tokenize calls.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 0);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 0"));
+
+  // Now IndexedDB open resolves and hydrates the saved transcript -> triggers /v1/tokenize once.
+  idb.flushOpen();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 42"), `Expected PROMPT 42, got: ${h.byId.get("budget-text").textContent}`);
+});
+
+test("fast startup deduplicates /v1/tokenize when initStorage() finishes before loadProps() and for empty chats", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: [], lastChildId: null, role: "user", content: "Fast startup prompt" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n1",
+  };
+  let tokenizeCalls = 0;
+  let resolveProps;
+  const propsPromise = new Promise((r) => { resolveProps = r; });
+
+  const idb = makeMockIndexedDB({ initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return propsPromise;
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 17, context_max: 8192, remaining: 8175 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // initStorage() completes before /props resolves -> sends 1 /v1/tokenize call.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 17"));
+
+  // Now /props resolves with tokenize: true -> scheduleBudget(true) skips duplicate /v1/tokenize.
+  resolveProps({ ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1, "loadProps() must not send a duplicate /v1/tokenize for unchanged draft and mode");
+
+  // Empty chat startup sends 0 /v1/tokenize calls.
+  let emptyTokenizeCalls = 0;
+  const emptyIdb = makeMockIndexedDB();
+  createHarness([], {
+    indexedDB: emptyIdb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        emptyTokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 0, context_max: 8192, remaining: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(emptyTokenizeCalls, 0);
+});
+
+test("same-length edits to system prompt, tools JSON, schema, and input invalidate budget freshness and re-tokenize", async () => {
+  let tokenizeCalls = 0;
+  const h = createHarness([{ role: "user", content: "Hello" }], {
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 10 + tokenizeCalls, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const baseline = tokenizeCalls;
+  assert.ok(baseline >= 1);
+
+  // Same-length edit to system prompt must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.system = "Be helpful.";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 1);
+  h.api.prefs.system = "Be concise."; // exact same length (11 chars)
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 2, "Same-length system prompt edit must trigger /v1/tokenize");
+
+  // Same-length edit to tools JSON must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"foo"}}]';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 3);
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"bar"}}]'; // exact same length
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 4, "Same-length tools JSON edit must trigger /v1/tokenize");
+
+  // Same-length middle edit to input (> 64 chars so prefix & suffix match) must trigger /v1/tokenize.
+  const pad = "a".repeat(40);
+  h.byId.get("input").value = `${pad}XXXX${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 5);
+  h.byId.get("input").value = `${pad}YYYY${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 6, "Same-length middle edit to #input must trigger /v1/tokenize");
+
+  // Same-length edit to schema_body must also invalidate freshness.
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 7);
+  h.api.prefs.schema_body = '{"type":"object","properties":{"b":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 8, "Same-length schema_body edit must trigger /v1/tokenize");
+});
+
+test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
+  const puts = [];
+  const customIdb = {
+    open() {
+      const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get() {
+                    const gr = { result: undefined, onsuccess: null, onerror: null };
+                    queueMicrotask(() => { if (gr.onsuccess) gr.onsuccess(); });
+                    return gr;
+                  },
+                  put(val) {
+                    const pr = { onsuccess: null, onerror: null };
+                    puts.push({ val, finish: () => { if (pr.onsuccess) pr.onsuccess(); if (tx.oncomplete) tx.oncomplete(); } });
+                    return pr;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+
+  const h = createHarness([], { indexedDB: customIdb });
+  await new Promise((r) => setImmediate(r));
+
+  // First save with large payload.
+  h.api.addNode(null, { role: "user", content: "x".repeat(4000) });
+  const p1 = h.api.save();
+  const largeBytes = h.api.getStorageState().bytes;
+  assert.ok(largeBytes > 4000);
+
+  // Before save #1 finishes, replace with a much smaller chat and trigger save #2.
+  h.api.setMsgs([{ role: "user", content: "tiny" }]);
+  const p2 = h.api.save();
+  const smallBytes = h.api.getStorageState().bytes;
+  assert.ok(smallBytes < 500);
+
+  // Let save #1 complete while save #2 is still pending.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 1);
+  puts[0].finish();
+  await p1;
+  assert.equal(h.api.getStorageState().bytes, smallBytes, "Stale save #1 must not overwrite newer storageState.bytes");
+
+  // Now let save #2 complete.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 2);
+  puts[1].finish();
+  await p2;
+  assert.equal(h.api.getStorageState().bytes, smallBytes);
 });
 
 test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
@@ -2522,4 +5122,93 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
   assert.ok(html.includes(".dock, .dock-aux { max-height: none; overflow-y: visible; }"), "Short-viewport fallback must lift dock height/scroll cap");
+});
+
+test("restoreFocus skips hidden, disabled, and detached controls and banner dismissals restore focus without background theft", () => {
+  const h = createHarness();
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  const attach = h.byId.get("attach");
+  const exportJson = h.byId.get("export-json");
+
+  // Hidden ancestor (#storage-bar.hidden === true), disabled, and disconnected candidates are skipped.
+  attach.disabled = true;
+  const detached = { isConnected: false, focus() { throw new Error("must not focus detached"); } };
+  const focused = h.api.restoreFocus([detached, "#export-json", "#attach", "#input"]);
+  assert.equal(focused, input);
+  assert.equal(h.document.activeElement, input);
+  attach.disabled = false;
+
+  // Background clearTextNotice() / setAttachError("") must NOT steal focus from another control.
+  send.focus();
+  h.api.clearTextNotice();
+  h.api.setAttachError("");
+  assert.equal(h.document.activeElement, send);
+
+  // Explicit banner dismiss clicks move focus to #input or #export-json.
+  h.byId.get("attach-err-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  send.focus();
+  h.byId.get("text-attach-notice-close").click();
+  assert.equal(h.document.activeElement, input);
+
+  // Dismissing #storage-warn reveals #storage-bar and focuses #export-json.
+  h.api.enterStorageFallback(new Error("IndexedDB unavailable"));
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(h.byId.get("storage-bar").hidden, true);
+  h.byId.get("warn-dismiss").click();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.byId.get("storage-bar").hidden, false);
+  assert.equal(h.document.activeElement, exportJson);
+});
+
+test("mobile Escape closes the settings drawer and focuses #togglesettings while native #zoom-modal dialog retains higher priority", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile settings drawer.
+  toggle.click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Start an in-flight generation so we also verify Escape does not abort generation while #zoom-modal is open.
+  let aborted = false;
+  h.setFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+  }));
+  const genPromise = h.api.generate();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation should be busy");
+
+  // If native <dialog> #zoom-modal is open via showModal(), Escape closes it first without closing drawer or aborting generation.
+  zoomModal.showModal();
+  assert.equal(zoomModal.open, true);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(zoomModal.closeCalls, 1);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(aborted, false, "Escape while #zoom-modal is open must not abort generation");
+
+  // Next Escape closes the mobile settings drawer and returns focus to #togglesettings without aborting generation.
+  let prevented = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+  assert.equal(aborted, false, "Escape closing mobile drawer must not abort generation");
+
+  // Final Escape aborts the in-flight generation cleanly.
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  await genPromise;
+  assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });

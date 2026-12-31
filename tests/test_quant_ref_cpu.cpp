@@ -500,7 +500,178 @@ static int test_matvec_ref() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// 3. Portable CPU 0-ULP verification of single-unpack Block dot_b vs direct dot for Q4_K, Q3_K, and Q2_K
+// 3. Exhaustive 0-ULP bit-exact verification of branchless ALU replacements for Q1_0 and IQ2 sign LUTs
+// ----------------------------------------------------------------------------------------------------------------
+static inline uint32_t alu_iq2_sign_word(uint32_t s8, int word) {
+  const uint32_t b0 = (s8 >> (2 * word)) & 1u;
+  const uint32_t b1 = (s8 >> (2 * word + 1)) & 1u;
+  return (b0 << 15) | (b1 << 31);
+}
+
+static inline float alu_sign_xor_f32(float v, uint32_t bit) {
+  return bitsf(fbits(v) ^ ((bit & 1u) << 31));
+}
+
+static int test_q1_0_and_iq2_alu_lut_exact() {
+  int fails = 0;
+  printf("exhaustive ALU vs LUT 0-ULP verification (Q1_0 1024 words, IQ2 512 words, dot_raw):\n");
+
+  // 3a. Exhaustive Q_Q1_0_GRID_HALF_VALUES (all 256 byte entries = 1,024 uint32 words)
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    int bad = 0;
+    for (uint32_t q = 0; q < 256; q++) {
+      const uint32_t nq = ~q;
+      for (int w = 0; w < 4; w++) {
+        const uint16_t h0 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w)) & 1u) << 15));
+        const uint16_t h1 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w + 1)) & 1u) << 15));
+        const uint32_t got = (uint32_t)h0 | ((uint32_t)h1 << 16);
+        const uint32_t exp = kQ1_0GridH[4 * q + w];
+        if (got != exp) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_Q1_0_GRID_HALF_VALUES [q=%u w=%d]: got=0x%08x exp=0x%08x\n",
+                    q, w, got, exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "gridh-1024-words", 1024, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+
+    // Also verify FP32 sign-bit XOR on d matches d * float(half(gridh)) across edge-case scales
+    // (positive, negative, +0.0, -0.0, subnormal, max finite half).
+    const uint16_t edge_scales[6] = {0x3C00, 0xBC00, 0x0000, 0x8000, 0x0001, 0x7BFF};
+    int bad_deq = 0;
+    for (uint16_t dh : edge_scales) {
+      const float d = ref::fp16_to_f32(dh);
+      for (uint32_t q = 0; q < 256; q++) {
+        const uint32_t nq = ~q;
+        for (int j = 0; j < 8; j++) {
+          const uint32_t word = kQ1_0GridH[4 * q + (j >> 1)];
+          const uint16_t hh = (uint16_t)((word >> (16 * (j & 1))) & 0xFFFFu);
+          const float exp = d * ref::fp16_to_f32(hh);
+          const float got = alu_sign_xor_f32(d, nq >> j);
+          if (fbits(got) != fbits(exp)) {
+            if (bad_deq < 3) {
+              fprintf(stderr, "  MISMATCH Q1_0 deq sign-XOR [d=0x%04x q=%u j=%d]: got=0x%08x exp=0x%08x\n",
+                      dh, q, j, fbits(got), fbits(exp));
+            }
+            bad_deq++;
+          }
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "deq-sign-xor-edges", 6 * 256 * 8, bad_deq ? "MISMATCH" : "0-ULP exact");
+    fails += bad_deq ? 1 : 0;
+  }
+
+  // 3b. Exhaustive Q_IQ2_SIGNH_VALUES (all 128 7-bit indices = 512 uint32 words)
+  {
+    static const uint32_t kIQ2SignH[512] = {Q_IQ2_SIGNH_VALUES};
+    int bad = 0;
+    for (uint32_t s7 = 0; s7 < 128; s7++) {
+      const uint32_t s8 = s7 | (((uint32_t)__builtin_popcount(s7) & 1u) << 7);
+      const uint32_t w[4] = {
+          ((s8 & 1u) << 15) | ((s8 & 2u) << 30),
+          ((s8 & 4u) << 13) | ((s8 & 8u) << 28),
+          ((s8 & 16u) << 11) | ((s8 & 32u) << 26),
+          ((s8 & 64u) << 9) | ((s8 & 128u) << 24),
+      };
+      if (s8 != kSigns[s7]) bad++;
+      for (int k = 0; k < 4; k++) {
+        const uint32_t exp = kIQ2SignH[4 * s7 + k];
+        if (w[k] != exp || w[k] != alu_iq2_sign_word(s8, k)) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_IQ2_SIGNH_VALUES [s7=%u k=%d]: got=0x%08x exp=0x%08x\n",
+                    s7, k, w[k], exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "IQ2", "signh-512-words", 512, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+  }
+
+  // 3c. QB_Q1_0::deq and QB_Q1_0::dot_raw sign-XOR accumulation vs baseline LUT+FMA and ref::dequant_row
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    const int64_t n_blocks = 8;
+    const int64_t n = n_blocks * 128;
+    auto blocks = det_blocks(QType::Q1_0, n_blocks, 0xCAFEBABE1234ull);
+    std::vector<float> ref_w((size_t)n), alu_w((size_t)n);
+    ref::dequant_row(QType::Q1_0, blocks.data(), ref_w.data(), n);
+
+    // Deterministic activation vector including positive, negative, +0.0f, -0.0f, and subnormal values.
+    SplitMix64 rng(0x13579BDF2468ACE0ull);
+    std::vector<float> x((size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+      if (i % 32 == 0) x[(size_t)i] = 0.0f;
+      else if (i % 32 == 1) x[(size_t)i] = -0.0f;
+      else if (i % 32 == 2) x[(size_t)i] = bitsf(0x00000001u);  // smallest positive subnormal
+      else if (i % 32 == 3) x[(size_t)i] = bitsf(0x80000001u);  // smallest negative subnormal
+      else x[(size_t)i] = ((int)(rng.next() & 0xFFFF) - 32768) * 0.0009765625f;
+    }
+
+    int bad_dot = 0;
+    for (int64_t b = 0; b < n_blocks; b++) {
+      const uint8_t* p = blocks.data() + (size_t)b * 18;
+      uint16_t dh;
+      memcpy(&dh, p, 2);
+      const float d = ref::fp16_to_f32(dh);
+
+      // Verify QB_Q1_0::deq ALU across all 4 sub-blocks (32 elems each)
+      for (int sub = 0; sub < 4; sub++) {
+        uint32_t qs;
+        memcpy(&qs, p + 2 + 4 * sub, 4);
+        const uint32_t nq = ~qs;
+        for (int j = 0; j < 32; j++) {
+          alu_w[(size_t)(b * 128 + sub * 32 + j)] = alu_sign_xor_f32(d, nq >> j);
+        }
+
+        // Compare QB_Q1_0::dot_raw ALU path vs baseline LUT+FMA path with exact (acc.x+acc.y)+(acc.z+acc.w) order
+        const float* xr = x.data() + (size_t)(b * 128 + sub * 32);
+        float acc_alu[4] = {};
+        float acc_lut[4] = {};
+        for (int c = 0; c < 4; c++) {
+          const uint32_t w0 = kQ1_0GridH[4 * (qs & 0xFFu) + (c >> 1)];
+          const uint16_t h0 = (uint16_t)((w0 >> (16 * (c & 1))) & 0xFFFFu);
+          acc_lut[c] = ref::fp16_to_f32(h0) * xr[c];
+          acc_alu[c] = alu_sign_xor_f32(xr[c], nq >> c);
+        }
+        for (int k = 1; k < 8; k++) {
+          const uint32_t byte_val = (qs >> (8 * (k >> 1))) & 0xFFu;
+          const int half_off = (k & 1) * 2;
+          for (int c = 0; c < 4; c++) {
+            const uint32_t wk = kQ1_0GridH[4 * byte_val + half_off + (c >> 1)];
+            const uint16_t hk = (uint16_t)((wk >> (16 * (c & 1))) & 0xFFFFu);
+            acc_lut[c] = std::fma(ref::fp16_to_f32(hk), xr[4 * k + c], acc_lut[c]);
+            acc_alu[c] = acc_alu[c] + alu_sign_xor_f32(xr[4 * k + c], nq >> (4 * k + c));
+          }
+        }
+        const float dot_lut = d * ((acc_lut[0] + acc_lut[1]) + (acc_lut[2] + acc_lut[3]));
+        const float dot_alu = d * ((acc_alu[0] + acc_alu[1]) + (acc_alu[2] + acc_alu[3]));
+        if (fbits(dot_alu) != fbits(dot_lut)) {
+          if (bad_dot < 3) {
+            fprintf(stderr, "  MISMATCH Q1_0 dot_raw [b=%lld sub=%d]: alu=%.9g (0x%08x) lut=%.9g (0x%08x)\n",
+                    (long long)b, sub, dot_alu, fbits(dot_alu), dot_lut, fbits(dot_lut));
+          }
+          bad_dot++;
+        }
+      }
+    }
+    fails += check_exact(QType::Q1_0, alu_w.data(), ref_w.data(), n, "alu-deq-vs-ref");
+    printf("  %-8s %-24s n=%-5lld %s\n", "Q1_0", "dot_raw-alu-vs-lut", (long long)(n_blocks * 4),
+           bad_dot ? "MISMATCH" : "0-ULP exact");
+    fails += bad_dot ? 1 : 0;
+  }
+
+  return fails;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// 4. Portable CPU 0-ULP verification of single-unpack Block dot_b vs direct dot for Q4_K, Q3_K, and Q2_K
 //    (mirrors src/kernels/quant_blocks.h QB_Q4K / QB_Q3K / QB_Q2K and q_mv_b ks==1 / ks>1 reduction order)
 // ----------------------------------------------------------------------------------------------------------------
 struct Float4 { float x, y, z, w; };
@@ -813,6 +984,388 @@ static int test_kquant_dot_b_exact() {
   return fails;
 }
 
+
+// ----------------------------------------------------------------------------------------------------------------
+// 4. Portable CPU 0-ULP bit-exact tests for 2-bit IQ2_S grid packing and hoisted QDeqq (NG=2/TK=32 and NG=4/TK=64)
+// ----------------------------------------------------------------------------------------------------------------
+static inline uint16_t ld16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t ld32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static inline float f16_to_f32(uint16_t h) {
+  const uint32_t s = (uint32_t)(h >> 15) << 31;
+  uint32_t e = (h >> 10) & 0x1Fu;
+  uint32_t m = h & 0x3FFu;
+  uint32_t bits;
+  if (e == 0) {
+    if (m == 0) {
+      bits = s;
+    } else {
+      e = 1;
+      while ((m & 0x400u) == 0) { m <<= 1; e--; }
+      m &= 0x3FFu;
+      bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+  } else if (e == 31) {
+    bits = s | 0x7F800000u | (m << 13);
+  } else {
+    bits = s | ((e + 112u) << 23) | (m << 13);
+  }
+  return bitsf(bits);
+}
+
+static inline float ldh(const uint8_t* p) { return f16_to_f32(ld16(p)); }
+
+static inline uint32_t popcount32(uint32_t x) {
+  x = x - ((x >> 1) & 0x55555555u);
+  x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+  return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
+}
+
+static inline void pack_iq2s_2bit(const uint32_t g2s[4096], uint8_t out[2048]) {
+  auto code2 = [](uint16_t h) -> uint8_t {
+    if (h == 0x4800u) return 0u;
+    if (h == 0x4e40u) return 1u;
+    return 2u;
+  };
+  for (size_t i = 0; i < 2048; i++) {
+    const uint32_t lo = g2s[2 * i], hi = g2s[2 * i + 1];
+    out[i] = (uint8_t)(code2(lo & 0xFFFFu) | (code2(lo >> 16) << 2) |
+                       (code2(hi & 0xFFFFu) << 4) | (code2(hi >> 16) << 6));
+  }
+}
+
+static inline void unpack_iq2s_2bit_quad(uint8_t p, uint16_t sb, float out[4]) {
+  for (int i = 0; i < 4; i++) {
+    const uint16_t c = (uint16_t)((p >> (2 * i)) & 3u);
+    const uint16_t hb = (c != 0u) ? ((c == 2u) ? 0x5160u : 0x4e40u) : 0x4800u;
+    const uint16_t sbit = (uint16_t)(((sb << (15 - i)) & 0x8000u));
+    out[i] = f16_to_f32((uint16_t)(hb ^ sbit));
+  }
+}
+
+static int test_iq2s_2bit_grid_pack() {
+  static const uint32_t g2s[4096] = {Q_IQ2S_GRID_HALF_VALUES};
+  int fails = 0;
+  for (int i = 0; i < 4096; i++) {
+    uint16_t h0 = (uint16_t)(g2s[i] & 0xFFFFu);
+    uint16_t h1 = (uint16_t)(g2s[i] >> 16);
+    auto valid = [](uint16_t h) { return h == 0x4800u || h == 0x4e40u || h == 0x5160u; };
+    if (!valid(h0) || !valid(h1)) {
+      fprintf(stderr, "  IQ2_S grid unexpected half at word %d: 0x%04x 0x%04x\n", i, h0, h1);
+      fails++;
+      break;
+    }
+  }
+  uint8_t packed[2048];
+  pack_iq2s_2bit(g2s, packed);
+  int bad = 0;
+  for (int idx = 0; idx < 1024; idx++) {
+    for (int hf = 0; hf < 2; hf++) {
+      const uint8_t p = packed[2 * idx + hf];
+      const uint32_t w0 = g2s[4 * idx + 2 * hf];
+      const uint32_t w1 = g2s[4 * idx + 2 * hf + 1];
+      const uint16_t exp[4] = {(uint16_t)(w0 & 0xFFFFu), (uint16_t)(w0 >> 16),
+                               (uint16_t)(w1 & 0xFFFFu), (uint16_t)(w1 >> 16)};
+      for (int i = 0; i < 4; i++) {
+        const uint16_t c = (uint16_t)((p >> (2 * i)) & 3u);
+        const uint16_t got = (c != 0u) ? ((c == 2u) ? 0x5160u : 0x4e40u) : 0x4800u;
+        if (got != exp[i]) {
+          if (bad < 3)
+            fprintf(stderr, "  IQ2_S 2-bit mismatch idx=%d hf=%d i=%d: got=0x%04x exp=0x%04x\n", idx, hf, i, got, exp[i]);
+          bad++;
+        }
+      }
+    }
+  }
+  fails += (bad != 0);
+  printf("  %-8s %-24s n=%-5d %s\n", "IQ2_S", "2-bit-grid-pack", 8192, fails ? "MISMATCH" : "0-ULP exact");
+  return fails;
+}
+
+template <int NG>
+static void qdeqq_iq2s_cpu(const uint8_t* row, uint32_t k0, uint32_t q, const uint8_t g2s_p[2048], float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 82;
+  const float d = ldh(b);
+  const uint32_t ib0 = (k0 >> 5) & 7u;
+  const uint32_t qh16 = ld16(b + 66 + (ib0 & ~1u));
+  const uint32_t sc16 = ld16(b + 74 + (ib0 & ~1u));
+  for (int g2 = 0; g2 < NG; g2 += 2) {
+    const uint32_t ib = ib0 + (uint32_t)(g2 >> 1);
+    const uint32_t sh8 = 8u * (ib & 1u);
+    const uint32_t sc = (sc16 >> sh8) & 0xFFu;
+    const uint32_t qh = (qh16 >> sh8) & 0xFFu;
+    const float db0 = d * (0.5f + (float)(sc & 0xFu)) * 0.25f;
+    const float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+    const uint32_t qs4 = ld32(b + 2 + 4 * ib);
+    const uint32_t sg4 = ld32(b + 34 + 4 * ib);
+    for (int h = 0; h < 2 && g2 + h < NG; h++) {
+      const uint32_t gq = 2u * (uint32_t)h + (q >> 1);
+      const uint32_t idx = ((qs4 >> (8 * gq)) & 0xFFu) | (((qh >> (2 * gq)) & 3u) << 8);
+      const uint16_t sb = (uint16_t)((sg4 >> (8 * gq + 4 * (q & 1))) & 15u);
+      float hv[4];
+      unpack_iq2s_2bit_quad(g2s_p[2 * idx + (q & 1)], sb, hv);
+      const float db = (h == 0) ? db0 : db1;
+      for (int c = 0; c < 4; c++) out[g2 + h][c] = db * hv[c];
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_iq3xxs_cpu(const uint8_t* row, uint32_t k0, uint32_t q, const uint32_t g3xxs[512], float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 98;
+  const float d = ldh(b);
+  const uint32_t ib0 = (k0 >> 5) & 7u;
+  for (int g2 = 0; g2 < NG; g2 += 2) {
+    const uint32_t ib = ib0 + (uint32_t)(g2 >> 1);
+    const uint32_t aux = ld32(b + 66 + 4 * ib);
+    const uint32_t qs0 = ld32(b + 2 + 8 * ib);
+    const uint32_t qs1 = ld32(b + 6 + 8 * ib);
+    const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    for (int h = 0; h < 2 && g2 + h < NG; h++) {
+      const uint32_t gq = 2u * (uint32_t)h + (q >> 1);
+      const uint32_t gidx = ((h == 0 ? qs0 : qs1) >> (8 * q)) & 0xFFu;
+      const uint32_t s7 = (aux >> (7 * gq)) & 127u;
+      const uint16_t sb = (uint16_t)(((s7 | ((popcount32(s7) & 1u) << 7)) >> (4 * (q & 1))) & 15u);
+      const uint32_t w0 = g3xxs[2 * gidx], w1 = g3xxs[2 * gidx + 1];
+      const uint16_t hw[4] = {(uint16_t)(w0 & 0xFFFFu), (uint16_t)(w0 >> 16),
+                              (uint16_t)(w1 & 0xFFFFu), (uint16_t)(w1 >> 16)};
+      for (int c = 0; c < 4; c++) {
+        const uint16_t sbit = (uint16_t)((sb << (15 - c)) & 0x8000u);
+        out[g2 + h][c] = db * f16_to_f32((uint16_t)(hw[c] ^ sbit));
+      }
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_iq3s_cpu(const uint8_t* row, uint32_t k0, uint32_t q, const uint32_t g3s[1024], float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 110;
+  const float d = ldh(b);
+  const uint32_t ib0 = (k0 >> 5) & 7u;
+  const uint32_t qh16 = ld16(b + 66 + (ib0 & ~1u));
+  const uint32_t sc_byte = b[106 + (ib0 >> 1)];
+  for (int g2 = 0; g2 < NG; g2 += 2) {
+    const uint32_t ib = ib0 + (uint32_t)(g2 >> 1);
+    const uint32_t sc4 = (sc_byte >> (4u * (ib & 1u))) & 0xFu;
+    const float db = d * (float)(1u + 2u * sc4) * 0.25f;
+    const uint32_t qh = (qh16 >> (8u * (ib & 1u))) & 0xFFu;
+    const uint32_t qs0 = ld32(b + 2 + 8 * ib);
+    const uint32_t qs1 = ld32(b + 6 + 8 * ib);
+    const uint32_t sg4 = ld32(b + 74 + 4 * ib);
+    for (int h = 0; h < 2 && g2 + h < NG; h++) {
+      const uint32_t q4 = 4u * (uint32_t)h + q;
+      const uint32_t idx = (((h == 0 ? qs0 : qs1) >> (8 * q)) & 0xFFu) | (((qh >> q4) & 1u) << 8);
+      const uint16_t sb = (uint16_t)((sg4 >> (4u * q4)) & 15u);
+      const uint32_t w0 = g3s[2 * idx], w1 = g3s[2 * idx + 1];
+      const uint16_t hw[4] = {(uint16_t)(w0 & 0xFFFFu), (uint16_t)(w0 >> 16),
+                              (uint16_t)(w1 & 0xFFFFu), (uint16_t)(w1 >> 16)};
+      for (int c = 0; c < 4; c++) {
+        const uint16_t sbit = (uint16_t)((sb << (15 - c)) & 0x8000u);
+        out[g2 + h][c] = db * f16_to_f32((uint16_t)(hw[c] ^ sbit));
+      }
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_q1_0_cpu(const uint8_t* row, uint32_t k0, uint32_t q, float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 7) * 18;
+  const uint16_t dh = ld16(b);
+  const uint32_t bo = (k0 & 127u) >> 3;
+  const uint32_t qs0 = ld32(b + 2 + bo);
+  const uint32_t qs1 = (NG == 4) ? ld32(b + 6 + bo) : 0u;
+  for (int g = 0; g < NG; g++) {
+    const uint32_t word = (g < 2) ? qs0 : qs1;
+    const uint16_t nq = (uint16_t)(~(word >> (16u * (uint32_t)(g & 1) + 4u * q)));
+    for (int c = 0; c < 4; c++) {
+      const uint16_t sbit = (uint16_t)((nq << (15 - c)) & 0x8000u);
+      out[g][c] = f16_to_f32((uint16_t)(dh ^ sbit));
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_mxfp4_cpu(const uint8_t* row, uint32_t k0, uint32_t q, float out[NG][4]) {
+  auto e8m0_half = [](uint8_t x) -> float {
+    const uint32_t bits = x < 2u ? (0x00200000u << (uint32_t)x) : (((uint32_t)x - 1u) << 23);
+    return bitsf(bits);
+  };
+  auto fp4_val = [](uint32_t nib) -> float {
+    const int v = (int)((0xC8643210u >> ((nib & 7u) * 4u)) & 0xFu);
+    return (float)((nib & 8u) ? -v : v);
+  };
+  for (int g2 = 0; g2 < NG; g2 += 2) {
+    const uint8_t* b = row + (size_t)((k0 + 16u * (uint32_t)g2) >> 5) * 17;
+    const float d = e8m0_half(b[0]);
+    const uint8_t* p = b + 1 + 4 * q;
+    for (int c = 0; c < 4; c++) {
+      out[g2][c] = fp4_val(p[c] & 15u) * d;
+      if (g2 + 1 < NG) out[g2 + 1][c] = fp4_val(p[c] >> 4) * d;
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_q4k_cpu(const uint8_t* row, uint32_t k0, uint32_t q, float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 144;
+  const uint32_t c = (k0 & 255u) >> 6;
+  const uint32_t ql0 = ld32(b + 16 + 32 * c + 4 * q);
+  const uint32_t ql1 = ld32(b + 32 + 32 * c + 4 * q);
+  if (NG == 4) {
+    const float d = ldh(b), dm = ldh(b + 2);
+    const uint32_t w0 = ld32(b + 4), w1 = ld32(b + 8);
+    float s0, m0, s1, m1;
+    if (c < 2) {
+      const uint32_t sh = 16u * c;
+      s0 = d  * (float)((w0 >> sh) & 63u);
+      s1 = d  * (float)((w0 >> (sh + 8u)) & 63u);
+      m0 = dm * (float)((w1 >> sh) & 63u);
+      m1 = dm * (float)((w1 >> (sh + 8u)) & 63u);
+    } else {
+      const uint32_t w2 = ld32(b + 12);
+      const uint32_t sh = 16u * (c - 2u);
+      const uint32_t a0 = (w2 >> sh) & 0xFFu, a1 = (w2 >> (sh + 8u)) & 0xFFu;
+      s0 = d  * (float)((a0 & 0xFu) | (((w0 >> (sh + 6u)) & 3u) << 4));
+      s1 = d  * (float)((a1 & 0xFu) | (((w0 >> (sh + 14u)) & 3u) << 4));
+      m0 = dm * (float)((a0 >> 4)   | (((w1 >> (sh + 6u)) & 3u) << 4));
+      m1 = dm * (float)((a1 >> 4)   | (((w1 >> (sh + 14u)) & 3u) << 4));
+    }
+    for (int i = 0; i < 4; i++) {
+      out[0][i] = s0 * (float)((ql0 >> (8 * i)) & 15u) - m0;
+      out[1][i] = s0 * (float)((ql1 >> (8 * i)) & 15u) - m0;
+      out[2][i] = s1 * (float)((ql0 >> (8 * i + 4)) & 15u) - m1;
+      out[3][i] = s1 * (float)((ql1 >> (8 * i + 4)) & 15u) - m1;
+    }
+  } else {
+    const uint32_t hf = (k0 >> 5) & 1u;
+    const int j = (int)(2 * c + hf);
+    const uint8_t* sc = b + 4;
+    float s, m;
+    if (j < 4) { s = (float)(sc[j] & 63); m = (float)(sc[j + 4] & 63); }
+    else { s = (float)((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)); m = (float)((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)); }
+    const float ds = ldh(b) * s, dm = ldh(b + 2) * m;
+    for (int i = 0; i < 4; i++) {
+      out[0][i] = ds * (float)(((ql0 >> (4 * hf)) >> (8 * i)) & 15u) - dm;
+      out[1][i] = ds * (float)(((ql1 >> (4 * hf)) >> (8 * i)) & 15u) - dm;
+    }
+  }
+}
+
+template <int NG>
+static void qdeqq_q3k_cpu(const uint8_t* row, uint32_t k0, uint32_t q, float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 110;
+  const float d = ldh(b + 108);
+  const uint32_t sub0 = (k0 & 255u) >> 4;
+  const uint32_t lo_w = (NG == 4) ? ld32(b + 96 + (sub0 & 7u)) : (uint32_t)ld16(b + 96 + (sub0 & 7u));
+  const uint32_t hi_w = (NG == 4) ? ld32(b + 104) : (uint32_t)ld16(b + 104 + (sub0 & 3u));
+  const uint8_t* qp0 = b + 32 + 32 * (sub0 >> 3) + 4 * q;
+  const uint32_t ql0 = ld32(qp0), ql1 = ld32(qp0 + 16);
+  const uint32_t hm0 = ld32(b + 4 * q), hm1 = ld32(b + 16 + 4 * q);
+  for (int g = 0; g < NG; g++) {
+    const uint32_t sub = sub0 + (uint32_t)g;
+    const uint32_t lo_b = (lo_w >> (8 * g)) & 0xFFu;
+    const uint32_t lo4 = (sub & 8u) ? (lo_b >> 4) : (lo_b & 0xFu);
+    const uint32_t hi2 = (((hi_w >> (8 * g)) & 0xFFu) >> (2u * (sub >> 2))) & 3u;
+    const float dl = d * (float)((int)(lo4 | (hi2 << 4)) - 32);
+    const uint32_t ql = (((g & 1) ? ql1 : ql0) >> (sub & 6u)) & 0x03030303u;
+    const uint32_t hm = ((((g & 1) ? hm1 : hm0) >> (sub >> 1)) & 0x01010101u) << 2;
+    const uint32_t comb = ql | hm;
+    for (int i = 0; i < 4; i++) out[g][i] = dl * ((float)((comb >> (8 * i)) & 0xFFu) - 4.f);
+  }
+}
+
+template <int NG>
+static void qdeqq_q2k_cpu(const uint8_t* row, uint32_t k0, uint32_t q, float out[NG][4]) {
+  const uint8_t* b = row + (size_t)(k0 >> 8) * 84;
+  const float d = ldh(b + 80), dm = ldh(b + 82);
+  const uint32_t sub0 = (k0 & 255u) >> 4;
+  const uint32_t sc_w = (NG == 4) ? ld32(b + sub0) : (uint32_t)ld16(b + sub0);
+  const uint8_t* qp0 = b + 16 + 32 * (sub0 >> 3) + 4 * q;
+  const uint32_t ql0 = ld32(qp0), ql1 = ld32(qp0 + 16);
+  for (int g = 0; g < NG; g++) {
+    const uint32_t sub = sub0 + (uint32_t)g;
+    const uint32_t sb = (sc_w >> (8 * g)) & 0xFFu;
+    const float dl = d * (float)(sb & 0xFu), ml = dm * (float)(sb >> 4);
+    const uint32_t ql = (((g & 1) ? ql1 : ql0) >> (sub & 6u)) & 0x03030303u;
+    for (int i = 0; i < 4; i++) out[g][i] = dl * (float)((ql >> (8 * i)) & 0xFFu) - ml;
+  }
+}
+
+template <int NG, typename Fn>
+static int check_qdeqq_type(QType t, const std::vector<uint8_t>& blocks, int64_t n, const char* label, Fn fn) {
+  std::vector<float> exp((size_t)n), got((size_t)n, 0.f);
+  ref::dequant_row(t, blocks.data(), exp.data(), n);
+  constexpr uint32_t TK = 16u * NG;
+  for (uint32_t k0 = 0; k0 < (uint32_t)n; k0 += TK) {
+    for (uint32_t q = 0; q < 4; q++) {
+      float v[NG][4];
+      fn(blocks.data(), k0, q, v);
+      for (int g = 0; g < NG; g++)
+        for (int c = 0; c < 4; c++) got[k0 + 16u * (uint32_t)g + 4u * q + (uint32_t)c] = v[g][c];
+    }
+  }
+  return check_exact(t, got.data(), exp.data(), n, label);
+}
+
+static int test_qdeqq_hoisted_bit_exact() {
+  static const uint32_t g2s[4096] = {Q_IQ2S_GRID_HALF_VALUES};
+  static const uint32_t g3xxs[512] = {Q_IQ3XXS_GRID_HALF_VALUES};
+  static const uint32_t g3s[1024] = {Q_IQ3S_GRID_HALF_VALUES};
+  uint8_t g2s_p[2048];
+  pack_iq2s_2bit(g2s, g2s_p);
+
+  int fails = 0;
+  printf("hoisted QDeqq 0-ULP bit-exact (NG=2/TK=32 & NG=4/TK=64 vs ref::dequant_row):\n");
+
+  auto run_both = [&](QType t, int64_t n_blocks, uint64_t seed, auto fn2, auto fn4) {
+    const int64_t n = n_blocks * ms::q::block_elems(t);
+    auto blocks = det_blocks(t, n_blocks, seed);
+    fails += check_qdeqq_type<2>(t, blocks, n, "QDeqq-NG2-TK32", fn2);
+    fails += check_qdeqq_type<4>(t, blocks, n, "QDeqq-NG4-TK64", fn4);
+  };
+
+  run_both(QType::IQ2_S, 4, 0xA25001ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_iq2s_cpu<2>(r, k0, q, g2s_p, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_iq2s_cpu<4>(r, k0, q, g2s_p, o); });
+  run_both(QType::IQ3_XXS, 4, 0xA30002ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_iq3xxs_cpu<2>(r, k0, q, g3xxs, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_iq3xxs_cpu<4>(r, k0, q, g3xxs, o); });
+  run_both(QType::IQ3_S, 4, 0xA35003ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_iq3s_cpu<2>(r, k0, q, g3s, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_iq3s_cpu<4>(r, k0, q, g3s, o); });
+  run_both(QType::Q1_0, 4, 0xA10004ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_q1_0_cpu<2>(r, k0, q, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_q1_0_cpu<4>(r, k0, q, o); });
+  run_both(QType::MXFP4, 8, 0xAF4005ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_mxfp4_cpu<2>(r, k0, q, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_mxfp4_cpu<4>(r, k0, q, o); });
+  run_both(QType::Q4_K, 4, 0xA40006ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_q4k_cpu<2>(r, k0, q, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_q4k_cpu<4>(r, k0, q, o); });
+  run_both(QType::Q3_K, 4, 0xA30007ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_q3k_cpu<2>(r, k0, q, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_q3k_cpu<4>(r, k0, q, o); });
+  run_both(QType::Q2_K, 4, 0xA20008ull,
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_q2k_cpu<2>(r, k0, q, o); },
+           [&](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_q2k_cpu<4>(r, k0, q, o); });
+
+  // MXFP4 e8m0 edge-case scales (0, 1, 2, 127, 128, 129) at both NG=2 and NG=4
+  {
+    const uint8_t exps[6] = {0, 1, 2, 127, 128, 129};
+    std::vector<uint8_t> blks(6 * 17, 0);
+    for (int b = 0; b < 6; b++) {
+      blks[b * 17] = exps[b];
+      for (int j = 0; j < 16; j++) blks[b * 17 + 1 + j] = (uint8_t)(j | ((15 - j) << 4));
+    }
+    fails += check_qdeqq_type<2>(QType::MXFP4, blks, 6 * 32, "QDeqq-e8m0-NG2",
+                                 [](const uint8_t* r, uint32_t k0, uint32_t q, float o[2][4]) { qdeqq_mxfp4_cpu<2>(r, k0, q, o); });
+    fails += check_qdeqq_type<4>(QType::MXFP4, blks, 6 * 32, "QDeqq-e8m0-NG4",
+                                 [](const uint8_t* r, uint32_t k0, uint32_t q, float o[4][4]) { qdeqq_mxfp4_cpu<4>(r, k0, q, o); });
+  }
+
+  return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -820,7 +1373,10 @@ int main() {
   fails += test_analytical_vectors();
   fails += test_golden_digests();
   fails += test_matvec_ref();
+  fails += test_q1_0_and_iq2_alu_lut_exact();
   fails += test_kquant_dot_b_exact();
-  printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types 0-ULP bit-exact OK");
+  fails += test_iq2s_2bit_grid_pack();
+  fails += test_qdeqq_hoisted_bit_exact();
+  printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types + QDeqq 0-ULP bit-exact OK");
   return fails ? 1 : 0;
 }
