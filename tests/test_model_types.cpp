@@ -179,6 +179,33 @@ bool contains(const std::string& haystack, const std::string& needle) {
   return haystack.find(needle) != std::string::npos;
 }
 
+void test_config_invariants() {
+  const ds41::Config cfg;
+  CHECK(cfg.n_layers == 40);
+  CHECK(cfg.dim == 5120);
+  CHECK(cfg.vocab == 129280);
+  CHECK(cfg.norm_eps == 1e-20f);
+  CHECK((int)cfg.compress_ratio.size() == cfg.n_layers);
+
+  for (int l = 0; l < cfg.n_layers; l++) {
+    const int expected_ratio = l < 2 ? 0 : (l < 20 ? 2 : 1);
+    CHECK(cfg.compress_ratio[l] == expected_ratio);
+
+    const bool expected_kv = (l == 2 || l == 8 || l == 14 || l == 20);
+    const bool expected_idx = (l == 2 || l == 8 || l == 14 || l == 20 || l == 24 || l == 28 || l == 32 || l == 36);
+    const bool expected_engram = (l == 1 || l == 14);
+    CHECK(cfg.is_kv_source(l) == expected_kv);
+    CHECK(cfg.is_index_source(l) == expected_idx);
+    CHECK(cfg.is_engram(l) == expected_engram);
+  }
+
+  for (int out_of_range : {-1, cfg.n_layers}) {
+    CHECK(!cfg.is_kv_source(out_of_range));
+    CHECK(!cfg.is_index_source(out_of_range));
+    CHECK(!cfg.is_engram(out_of_range));
+  }
+}
+
 void test_predicates() {
   using q::QType;
 
@@ -633,6 +660,7 @@ void test_validate_gguf_types() {
 }  // namespace
 
 int main() {
+  test_config_invariants();
   test_predicates();
   test_validate_gguf_types();
   printf("test_model_types: all checks OK\n");
