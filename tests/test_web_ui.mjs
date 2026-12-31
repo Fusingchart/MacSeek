@@ -403,12 +403,12 @@ function createHarness(initialMsgs = [], opts = {}) {
     },
   };
 
-  let fetchImpl = async () => ({
+  let fetchImpl = opts.fetch || (async () => ({
     ok: true,
     json: async () => ({
       phase: "idle", model: "test", context_used: 0, context_max: 4096, requests: 0, last: {},
     }),
-  });
+  }));
 
   const copied = [];
   let clipboardImpl = async (t) => copied.push(t);
@@ -1789,4 +1789,183 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("legacy migration QuotaExceededError leaves persistQueue healthy so #warn-trim recovers to IDB", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // Two-turn legacy chat whose serialized tree exceeds maxPutBytes, while one turn fits.
+    const legacyMsgs = [
+      { role: "user", content: "Turn 1 " + "a".repeat(220) },
+      { role: "assistant", content: "Reply 1 " + "b".repeat(220) },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2" },
+    ];
+    const idb = makeMockIndexedDB({ maxPutBytes: 500 });
+    const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // Migration hit QuotaExceededError -> fallback mode, legacy localStorage preserved.
+    assert.equal(h.api.getStorageState().mode, "fallback");
+    assert.match(h.byId.get("e-storage").textContent, /^MEM · /);
+    assert.equal(h.byId.get("storage-warn").hidden, false);
+    assert.equal(h.storage.has("macseek.chat"), true, "Legacy chat must not be cleared before IDB write succeeds");
+
+    // Clicking #warn-trim removes the oldest turn, writes smaller transcript to IDB, and recovers.
+    h.byId.get("warn-trim").click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(h.api.getStorageState().mode, "idb");
+    assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+    assert.equal(h.byId.get("storage-warn").hidden, true);
+    assert.equal(h.byId.get("storage-bar").hidden, true);
+    assert.equal(h.storage.has("macseek.chat"), false, "Legacy chat should be cleared after successful IDB recovery");
+    assert.equal(h.api.getMsgs().length, 2);
+    assert.ok(idb.stores.get("transcripts")?.get("active"), "Trimmed transcript must be written to IndexedDB");
+    assert.equal(unhandled.length, 0, `Expected no unhandled rejections, got: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("legacy migration compacts oversized attachment text on QuotaExceededError without entering fallback", async () => {
+  const bigText = "z".repeat(4000);
+  const legacyMsgs = [
+    {
+      role: "user",
+      content: "Inspect attachment",
+      attachments: [{ name: "huge.log", size: 4000, text: bigText, tokens: 1000, exact: true }],
+    },
+  ];
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h = createHarness(legacyMsgs, { indexedDB: idb.indexedDB });
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.match(h.byId.get("e-storage").textContent, /^IDB · /);
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.storage.has("macseek.chat"), false);
+  assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
+  assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
+
+  const stored = idb.stores.get("transcripts")?.get("active");
+  assert.ok(stored, "Compacted legacy transcript must be persisted in IndexedDB");
+  const storedNode = Object.values(stored.nodes)[0];
+  assert.equal(storedNode.attachments[0].name, "huge.log");
+  assert.equal(storedNode.attachments[0].text, undefined);
+  assert.equal(storedNode.attachments[0].textOmitted, true);
+});
+
+test("delayed IndexedDB hydration past loadProps() triggers /v1/tokenize and updates #budget-text from PROMPT 0", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: ["n2"], lastChildId: "n2", role: "user", content: "Hello saved history" },
+      n2: { id: "n2", parentId: "n1", children: [], lastChildId: null, role: "assistant", content: "Saved reply" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+  };
+  let tokenizeCalls = 0;
+  const idb = makeMockIndexedDB({ deferOpen: true, initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 42, context_max: 8192, remaining: 8150 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // loadProps() finishes while IndexedDB open is still pending -> empty tree -> PROMPT 0, 0 tokenize calls.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 0);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 0"));
+
+  // Now IndexedDB open resolves and hydrates the saved transcript -> triggers /v1/tokenize once.
+  idb.flushOpen();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 42"), `Expected PROMPT 42, got: ${h.byId.get("budget-text").textContent}`);
+});
+
+test("fast startup deduplicates /v1/tokenize when initStorage() finishes before loadProps() and for empty chats", async () => {
+  const savedTree = {
+    version: 2,
+    nodes: {
+      n1: { id: "n1", parentId: null, children: [], lastChildId: null, role: "user", content: "Fast startup prompt" },
+    },
+    rootIds: ["n1"],
+    activeLeafId: "n1",
+  };
+  let tokenizeCalls = 0;
+  let resolveProps;
+  const propsPromise = new Promise((r) => { resolveProps = r; });
+
+  const idb = makeMockIndexedDB({ initialData: savedTree });
+  const h = createHarness([], {
+    indexedDB: idb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return propsPromise;
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 17, context_max: 8192, remaining: 8175 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // initStorage() completes before /props resolves -> sends 1 /v1/tokenize call.
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1);
+  assert.ok(h.byId.get("budget-text").textContent.includes("PROMPT 17"));
+
+  // Now /props resolves with tokenize: true -> scheduleBudget(true) skips duplicate /v1/tokenize.
+  resolveProps({ ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1, "loadProps() must not send a duplicate /v1/tokenize for unchanged draft and mode");
+
+  // Empty chat startup sends 0 /v1/tokenize calls.
+  let emptyTokenizeCalls = 0;
+  const emptyIdb = makeMockIndexedDB();
+  createHarness([], {
+    indexedDB: emptyIdb.indexedDB,
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        emptyTokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 0, context_max: 8192, remaining: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(emptyTokenizeCalls, 0);
 });

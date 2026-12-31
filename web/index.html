@@ -969,7 +969,9 @@ let budgetTimer = null;
 let budgetCtrl = null;
 let activeBudgetPromise = null;
 let activeBudgetKey = "";
+let activeBudgetTokenize = null;
 let lastBudgetDraftKey = "";
+let lastBudgetTokenize = null;
 let submitChecking = false;
 let textDragDepth = 0;
 
@@ -1150,6 +1152,32 @@ function idbPut(db, key, val) {
     }
   });
 }
+function enqueuePersistTreeData(data, bytes) {
+  const run = async () => {
+    try {
+      const db = await idbOpen();
+      let persistedBytes = bytes;
+      let compacted = false;
+      try {
+        await idbPut(db, IDB_KEY, data);
+      } catch (putErr) {
+        const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
+        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
+        if (!compact) throw putErr;
+        await idbPut(db, IDB_KEY, compact.data);
+        persistedBytes = compact.bytes;
+        compacted = true;
+        showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
+      }
+      return { ok: true, bytes: persistedBytes, compacted, error: null };
+    } catch (error) {
+      return { ok: false, bytes, compacted: false, error };
+    }
+  };
+  const next = persistQueue.then(run, run);
+  persistQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 function clearLegacyChatStorage() {
   if (legacyChatPresent || store.has("chat")) {
     store.remove("chat");
@@ -1210,28 +1238,42 @@ async function initStorage() {
       tree = loadTree(saved).tree;
       clearLegacyChatStorage();
       storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
       storageState.bytes = serializeTree(tree).bytes;
       render();
       renderTray();
       updateCurl();
       renderStorageBar();
+      scheduleBudget(true);
     } else if (hasLegacy) {
       const loadedTree = loadTree(legacy).tree;
       const { data, bytes } = serializeTree(loadedTree);
-      await (persistQueue = persistQueue.then(() => idbPut(db, IDB_KEY, data)));
+      const res = await enqueuePersistTreeData(data, bytes);
+      if (!res.ok) {
+        storageState.bytes = serializeTree(tree).bytes;
+        enterStorageFallback(res.error);
+        if (!transcriptDirty && tree.rootIds.length) scheduleBudget(true);
+        return;
+      }
       clearLegacyChatStorage();
       if (!transcriptDirty) {
         tree = loadedTree;
         storageState.mode = "idb";
-        storageState.bytes = bytes;
+        storageState.reason = "";
+        storageState.warningDismissed = false;
+        storageState.bytes = res.bytes;
         render();
         renderTray();
         updateCurl();
         renderStorageBar();
+        scheduleBudget(true);
       }
     } else {
       clearLegacyChatStorage();
       storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
       storageState.bytes = serializeTree(tree).bytes;
       renderStorageBar();
     }
@@ -2776,29 +2818,19 @@ function save() {
   const { data, bytes } = serializeTree(tree);
   storageState.bytes = bytes;
   renderStorageBar();
-  persistQueue = persistQueue.then(async () => {
-    try {
-      const db = await idbOpen();
-      try {
-        await idbPut(db, IDB_KEY, data);
-      } catch (putErr) {
-        const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
-        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
-        if (!compact) throw putErr;
-        await idbPut(db, IDB_KEY, compact.data);
-        storageState.bytes = compact.bytes;
-        showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
-      }
+  return enqueuePersistTreeData(data, bytes).then((res) => {
+    if (res.ok) {
+      storageState.bytes = res.bytes;
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
       storageState.warningDismissed = false;
       renderStorageBar();
-    } catch (e) {
-      enterStorageFallback(e);
+    } else {
+      enterStorageFallback(res.error);
     }
+    return res;
   });
-  return persistQueue;
 }
 
 function findInlineEditor(id) {
@@ -3370,33 +3402,57 @@ function renderBudget() {
   }
 }
 
+function isBudgetFresh(draftKey) {
+  if (activeBudgetPromise && activeBudgetKey === draftKey && activeBudgetTokenize === tokenizeSupported) {
+    return true;
+  }
+  return Boolean(
+    !budgetDirty &&
+    !budgetState.pending &&
+    budgetTimer === null &&
+    lastBudgetDraftKey === draftKey &&
+    lastBudgetTokenize === tokenizeSupported &&
+    budgetState.exact === tokenizeSupported
+  );
+}
+
 function runBudget() {
   const draftKey = computeDraftKey();
   const messages = buildMessagesPayload(null, { includeDraft: true });
   if (!messages.length) {
+    if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: 0, exact: tokenizeSupported, pending: false };
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
+    lastBudgetTokenize = tokenizeSupported;
     activeBudgetPromise = null;
     activeBudgetKey = "";
+    activeBudgetTokenize = null;
     renderBudget();
     return Promise.resolve();
   }
   const fallbackCount = estimatePayloadTokens(messages);
   if (!tokenizeSupported) {
+    if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
     budgetState = { count: fallbackCount, exact: false, pending: false };
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
+    lastBudgetTokenize = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
+    activeBudgetTokenize = null;
     renderBudget();
     return Promise.resolve();
+  }
+  if (activeBudgetPromise && activeBudgetKey === draftKey && activeBudgetTokenize === tokenizeSupported) {
+    return activeBudgetPromise;
   }
   if (budgetCtrl) budgetCtrl.abort();
   const c = new AbortController();
   budgetCtrl = c;
   budgetState.pending = true;
   activeBudgetKey = draftKey;
+  activeBudgetTokenize = true;
   const p = (async () => {
     try {
       const payload = {
@@ -3418,6 +3474,7 @@ function runBudget() {
         budgetState = { count: fallbackCount, exact: false, pending: false };
         budgetDirty = false;
         lastBudgetDraftKey = draftKey;
+        lastBudgetTokenize = false;
         renderBudget();
         return;
       }
@@ -3431,12 +3488,14 @@ function runBudget() {
       budgetState = { count: exactCount, exact: exactFlag, pending: false };
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
+      lastBudgetTokenize = true;
       renderBudget();
     } catch (e) {
       if (e && e.name === "AbortError") return;
       budgetState = { count: fallbackCount, exact: false, pending: false };
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
+      lastBudgetTokenize = tokenizeSupported;
       renderBudget();
     } finally {
       if (budgetCtrl === c) {
@@ -3444,6 +3503,7 @@ function runBudget() {
         if (activeBudgetPromise === p) {
           activeBudgetPromise = null;
           activeBudgetKey = "";
+          activeBudgetTokenize = null;
         }
       }
     }
@@ -3453,8 +3513,16 @@ function runBudget() {
 }
 
 function scheduleBudget(immediate = false) {
+  const draftKey = computeDraftKey();
+  if (isBudgetFresh(draftKey)) return;
   if (budgetTimer !== null) { clearTimeout(budgetTimer); budgetTimer = null; }
-  if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
+  if (budgetCtrl) {
+    budgetCtrl.abort();
+    budgetCtrl = null;
+    activeBudgetPromise = null;
+    activeBudgetKey = "";
+    activeBudgetTokenize = null;
+  }
   budgetDirty = true;
   if (immediate) runBudget();
   else budgetTimer = setTimeout(() => { budgetTimer = null; runBudget(); }, 250);
