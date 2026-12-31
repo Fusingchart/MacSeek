@@ -793,8 +793,8 @@ bool moe_layout_check_enabled() { static const bool v = env_int("MACSEEK_MOEP_LA
 struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
-// optimized register-path QDeqq (2 KB TG-staged IQ2_S, vectorized loads, 4 specializations) and TK=64 down (1, default; 0 = baseline)
-bool moe_deqq_opt() { static const bool v = env_int("MACSEEK_MOEP_DEQQ_OPT", 1) != 0; return v; }
+// optimized register-path QDeqq (2 KB TG-staged IQ2_S, vectorized loads, 4 specializations) and TK=64 down (0 = baseline default, 1 = opt-in)
+bool moe_deqq_opt() { static const bool v = env_int("MACSEEK_MOEP_DEQQ_OPT", 0) != 0; return v; }
 // register-path launch shapes (bench_qmatmul --real), "TMxTNkTKsNSG" ("0" = class off). Token-tile classes of 64, 48,
 // 32 and 16 tokens: an expert with m tokens gets ceil(m/64) tiles (one weight dequantization per tile), full 64-token
 // tiles plus the smallest class that holds the remainder (tensor work padded to 16 rows). Defaults per routed type
