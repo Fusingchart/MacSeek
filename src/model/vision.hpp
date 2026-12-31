@@ -57,9 +57,6 @@ class VisionEncoder {
                                              bool verbose = true);
 
   int proj_dim() const { return proj_dim_; }
-  int patch_size() const { return patch_size_; }
-  int downsample_ratio() const { return downsample_; }
-  int min_pixels() const { return min_pixels_; }
   int max_image_tokens() const { return max_n_token_; }
   const std::string& path() const { return path_; }
   const VisionLimits& limits() const { return limits_; }

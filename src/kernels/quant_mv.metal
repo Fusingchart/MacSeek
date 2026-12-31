@@ -276,41 +276,36 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   };
-  if (ks == 1) {
-    float acc[NR][NT];
-    _Pragma("unroll") for (int r = 0; r < NR; r++) _Pragma("unroll") for (int t = 0; t < NT; t++) acc[r][t] = 0.f;
-    for (uint ib0 = 0; ib0 < nb; ib0 += BPI) {
-      stage_x(ib0);
-      const uint ib = ib0 + slot;
-      if (ib < nb) {
-        const ulong boff = (ulong)ib * Q::BB;
-        threadgroup const float* xb = xs + (uint)slot * Q::QK;
-        if constexpr (Q::EXACT_DOT_B) {
-          typename Q::Block ub[NR];
-          _Pragma("unroll") for (int r = 0; r < NR; r++) ub[r] = Q::unpack(wr[r] + boff, sub);
-          _Pragma("unroll") for (int t = 0; t < NT; t++) {
-            if (uint(t) < n) {
-              float4 xr[Q::X4];
-              Q::load_x_tg(xb + (uint)t * CK, sub, xr);
-              _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = Q::dot_b(ub[r], xr, acc[r][t]);
-            }
+  auto accum_block = [&](uint ib0, thread float (&acc)[NR][NT]) {
+    stage_x(ib0);
+    const uint ib = ib0 + slot;
+    if (ib < nb) {
+      const ulong boff = (ulong)ib * Q::BB;
+      threadgroup const float* xb = xs + (uint)slot * Q::QK;
+      if constexpr (Q::EXACT_DOT_B) {
+        typename Q::Block ub[NR];
+        _Pragma("unroll") for (int r = 0; r < NR; r++) ub[r] = Q::unpack(wr[r] + boff, sub);
+        _Pragma("unroll") for (int t = 0; t < NT; t++) {
+          if (uint(t) < n) {
+            float4 xr[Q::X4];
+            Q::load_x_tg(xb + (uint)t * CK, sub, xr);
+            _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = Q::dot_b(ub[r], xr, acc[r][t]);
           }
-        } else {
-          _Pragma("unroll") for (int t = 0; t < NT; t++) {
-            if (uint(t) < n) {
-              float4 xr[Q::X4];
-              Q::load_x_tg(xb + (uint)t * CK, sub, xr);
-              _Pragma("unroll") for (int r = 0; r < NR; r++)
-                acc[r][t] += Q::dot(wr[r] + boff, sub, xr);
-            }
+        }
+      } else {
+        _Pragma("unroll") for (int t = 0; t < NT; t++) {
+          if (uint(t) < n) {
+            float4 xr[Q::X4];
+            Q::load_x_tg(xb + (uint)t * CK, sub, xr);
+            _Pragma("unroll") for (int r = 0; r < NR; r++)
+              acc[r][t] += Q::dot(wr[r] + boff, sub, xr);
           }
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    _Pragma("unroll") for (int t = 0; t < NT; t++)
-      if (uint(t) < n)
-        _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = simd_sum(acc[r][t]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+  auto write_out = [&](thread const float (&res)[NR][NT]) {
     if (lane == 0)
       _Pragma("unroll") for (int t = 0; t < NT; t++)
         if (uint(t) < n)
@@ -318,9 +313,18 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
             const uint row = row0 + r;
             if (row < a.rows) {
               device float* yp = y + (ulong)t * a.y_stride + row;
-              *yp = a.accumulate ? *yp + acc[r][t] : acc[r][t];
+              *yp = a.accumulate ? *yp + res[r][t] : res[r][t];
             }
           }
+  };
+  if (ks == 1) {
+    float acc[NR][NT];
+    _Pragma("unroll") for (int r = 0; r < NR; r++) _Pragma("unroll") for (int t = 0; t < NT; t++) acc[r][t] = 0.f;
+    for (uint ib0 = 0; ib0 < nb; ib0 += BPI) accum_block(ib0, acc);
+    _Pragma("unroll") for (int t = 0; t < NT; t++)
+      if (uint(t) < n)
+        _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = simd_sum(acc[r][t]);
+    write_out(acc);
     return;
   }
   float tot[NR][NT];
@@ -328,49 +332,12 @@ kernel void q_mv_b(device const uchar* W [[buffer(0)]], device const float* x [[
   for (ushort kk = 0; kk < ks; kk++) {
     float acc[NR][NT];
     _Pragma("unroll") for (int r = 0; r < NR; r++) _Pragma("unroll") for (int t = 0; t < NT; t++) acc[r][t] = 0.f;
-    for (uint ib0 = kk * BPI; ib0 < nb; ib0 += ks * BPI) {
-      stage_x(ib0);
-      const uint ib = ib0 + slot;
-      if (ib < nb) {
-        const ulong boff = (ulong)ib * Q::BB;
-        threadgroup const float* xb = xs + (uint)slot * Q::QK;
-        if constexpr (Q::EXACT_DOT_B) {
-          typename Q::Block ub[NR];
-          _Pragma("unroll") for (int r = 0; r < NR; r++) ub[r] = Q::unpack(wr[r] + boff, sub);
-          _Pragma("unroll") for (int t = 0; t < NT; t++) {
-            if (uint(t) < n) {
-              float4 xr[Q::X4];
-              Q::load_x_tg(xb + (uint)t * CK, sub, xr);
-              _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = Q::dot_b(ub[r], xr, acc[r][t]);
-            }
-          }
-        } else {
-          _Pragma("unroll") for (int t = 0; t < NT; t++) {
-            if (uint(t) < n) {
-              float4 xr[Q::X4];
-              Q::load_x_tg(xb + (uint)t * CK, sub, xr);
-              _Pragma("unroll") for (int r = 0; r < NR; r++)
-                acc[r][t] += Q::dot(wr[r] + boff, sub, xr);
-            }
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    for (uint ib0 = kk * BPI; ib0 < nb; ib0 += ks * BPI) accum_block(ib0, acc);
     _Pragma("unroll") for (int t = 0; t < NT; t++)
       if (uint(t) < n)
         _Pragma("unroll") for (int r = 0; r < NR; r++) tot[r][t] += simd_sum(acc[r][t]);
   }
-  if (lane == 0)
-    _Pragma("unroll") for (int t = 0; t < NT; t++)
-      if (uint(t) < n)
-        _Pragma("unroll") for (int r = 0; r < NR; r++) {
-          const uint row = row0 + r;
-          if (row < a.rows) {
-            device float* yp = y + (ulong)t * a.y_stride + row;
-            *yp = a.accumulate ? *yp + tot[r][t] : tot[r][t];
-          }
-        }
+  write_out(tot);
 }
 
 #define Q_MVB_INST1(Q, name, NR, NT)                                                                          \

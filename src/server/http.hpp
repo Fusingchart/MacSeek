@@ -207,11 +207,12 @@ class Server {
   void worker_loop();
   void serve_conn(int fd);
   void close_client_fd(int fd);
-  bool handle(int fd, const HttpRequest& rq, bool keep_alive);
+  bool handle(int fd, const HttpRequest& rq, bool& keep_alive);
   bool handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_chat(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
-  bool handle_completion(int fd, const HttpRequest& rq, bool keep_alive, const std::string& cors_hdrs);
+  bool handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
+  bool handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, const std::string& cors_hdrs);
   size_t prompt_byte_limit() const;
+  std::string next_request_suffix();
 
   const tok::Tokenizer& tok_;
   Backend& be_;
@@ -230,6 +231,7 @@ class Server {
   std::condition_variable pool_cv_;
   std::atomic<bool> stopping_{false};
   std::atomic<int> active_{0};
+  std::string id_nonce_;
   std::atomic<uint64_t> req_counter_{0};
   std::mutex gen_mu_;
   std::mutex stop_mu_;
