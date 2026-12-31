@@ -499,6 +499,491 @@ static int test_matvec_ref() {
   return fails;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// 3. Exhaustive 0-ULP bit-exact verification of branchless ALU replacements for Q1_0 and IQ2 sign LUTs
+// ----------------------------------------------------------------------------------------------------------------
+static inline uint32_t alu_iq2_sign_word(uint32_t s8, int word) {
+  const uint32_t b0 = (s8 >> (2 * word)) & 1u;
+  const uint32_t b1 = (s8 >> (2 * word + 1)) & 1u;
+  return (b0 << 15) | (b1 << 31);
+}
+
+static inline float alu_sign_xor_f32(float v, uint32_t bit) {
+  return bitsf(fbits(v) ^ ((bit & 1u) << 31));
+}
+
+static int test_q1_0_and_iq2_alu_lut_exact() {
+  int fails = 0;
+  printf("exhaustive ALU vs LUT 0-ULP verification (Q1_0 1024 words, IQ2 512 words, dot_raw):\n");
+
+  // 3a. Exhaustive Q_Q1_0_GRID_HALF_VALUES (all 256 byte entries = 1,024 uint32 words)
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    int bad = 0;
+    for (uint32_t q = 0; q < 256; q++) {
+      const uint32_t nq = ~q;
+      for (int w = 0; w < 4; w++) {
+        const uint16_t h0 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w)) & 1u) << 15));
+        const uint16_t h1 = (uint16_t)(0x3c00u ^ (((nq >> (2 * w + 1)) & 1u) << 15));
+        const uint32_t got = (uint32_t)h0 | ((uint32_t)h1 << 16);
+        const uint32_t exp = kQ1_0GridH[4 * q + w];
+        if (got != exp) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_Q1_0_GRID_HALF_VALUES [q=%u w=%d]: got=0x%08x exp=0x%08x\n",
+                    q, w, got, exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "gridh-1024-words", 1024, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+
+    // Also verify FP32 sign-bit XOR on d matches d * float(half(gridh)) across edge-case scales
+    // (positive, negative, +0.0, -0.0, subnormal, max finite half).
+    const uint16_t edge_scales[6] = {0x3C00, 0xBC00, 0x0000, 0x8000, 0x0001, 0x7BFF};
+    int bad_deq = 0;
+    for (uint16_t dh : edge_scales) {
+      const float d = ref::fp16_to_f32(dh);
+      for (uint32_t q = 0; q < 256; q++) {
+        const uint32_t nq = ~q;
+        for (int j = 0; j < 8; j++) {
+          const uint32_t word = kQ1_0GridH[4 * q + (j >> 1)];
+          const uint16_t hh = (uint16_t)((word >> (16 * (j & 1))) & 0xFFFFu);
+          const float exp = d * ref::fp16_to_f32(hh);
+          const float got = alu_sign_xor_f32(d, nq >> j);
+          if (fbits(got) != fbits(exp)) {
+            if (bad_deq < 3) {
+              fprintf(stderr, "  MISMATCH Q1_0 deq sign-XOR [d=0x%04x q=%u j=%d]: got=0x%08x exp=0x%08x\n",
+                      dh, q, j, fbits(got), fbits(exp));
+            }
+            bad_deq++;
+          }
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "Q1_0", "deq-sign-xor-edges", 6 * 256 * 8, bad_deq ? "MISMATCH" : "0-ULP exact");
+    fails += bad_deq ? 1 : 0;
+  }
+
+  // 3b. Exhaustive Q_IQ2_SIGNH_VALUES (all 128 7-bit indices = 512 uint32 words)
+  {
+    static const uint32_t kIQ2SignH[512] = {Q_IQ2_SIGNH_VALUES};
+    int bad = 0;
+    for (uint32_t s7 = 0; s7 < 128; s7++) {
+      const uint32_t s8 = s7 | (((uint32_t)__builtin_popcount(s7) & 1u) << 7);
+      const uint32_t w[4] = {
+          ((s8 & 1u) << 15) | ((s8 & 2u) << 30),
+          ((s8 & 4u) << 13) | ((s8 & 8u) << 28),
+          ((s8 & 16u) << 11) | ((s8 & 32u) << 26),
+          ((s8 & 64u) << 9) | ((s8 & 128u) << 24),
+      };
+      if (s8 != kSigns[s7]) bad++;
+      for (int k = 0; k < 4; k++) {
+        const uint32_t exp = kIQ2SignH[4 * s7 + k];
+        if (w[k] != exp || w[k] != alu_iq2_sign_word(s8, k)) {
+          if (bad < 3) {
+            fprintf(stderr, "  MISMATCH Q_IQ2_SIGNH_VALUES [s7=%u k=%d]: got=0x%08x exp=0x%08x\n",
+                    s7, k, w[k], exp);
+          }
+          bad++;
+        }
+      }
+    }
+    printf("  %-8s %-24s n=%-5d %s\n", "IQ2", "signh-512-words", 512, bad ? "MISMATCH" : "0-ULP exact");
+    fails += bad ? 1 : 0;
+  }
+
+  // 3c. QB_Q1_0::deq and QB_Q1_0::dot_raw sign-XOR accumulation vs baseline LUT+FMA and ref::dequant_row
+  {
+    static const uint32_t kQ1_0GridH[1024] = {Q_Q1_0_GRID_HALF_VALUES};
+    const int64_t n_blocks = 8;
+    const int64_t n = n_blocks * 128;
+    auto blocks = det_blocks(QType::Q1_0, n_blocks, 0xCAFEBABE1234ull);
+    std::vector<float> ref_w((size_t)n), alu_w((size_t)n);
+    ref::dequant_row(QType::Q1_0, blocks.data(), ref_w.data(), n);
+
+    // Deterministic activation vector including positive, negative, +0.0f, -0.0f, and subnormal values.
+    SplitMix64 rng(0x13579BDF2468ACE0ull);
+    std::vector<float> x((size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+      if (i % 32 == 0) x[(size_t)i] = 0.0f;
+      else if (i % 32 == 1) x[(size_t)i] = -0.0f;
+      else if (i % 32 == 2) x[(size_t)i] = bitsf(0x00000001u);  // smallest positive subnormal
+      else if (i % 32 == 3) x[(size_t)i] = bitsf(0x80000001u);  // smallest negative subnormal
+      else x[(size_t)i] = ((int)(rng.next() & 0xFFFF) - 32768) * 0.0009765625f;
+    }
+
+    int bad_dot = 0;
+    for (int64_t b = 0; b < n_blocks; b++) {
+      const uint8_t* p = blocks.data() + (size_t)b * 18;
+      uint16_t dh;
+      memcpy(&dh, p, 2);
+      const float d = ref::fp16_to_f32(dh);
+
+      // Verify QB_Q1_0::deq ALU across all 4 sub-blocks (32 elems each)
+      for (int sub = 0; sub < 4; sub++) {
+        uint32_t qs;
+        memcpy(&qs, p + 2 + 4 * sub, 4);
+        const uint32_t nq = ~qs;
+        for (int j = 0; j < 32; j++) {
+          alu_w[(size_t)(b * 128 + sub * 32 + j)] = alu_sign_xor_f32(d, nq >> j);
+        }
+
+        // Compare QB_Q1_0::dot_raw ALU path vs baseline LUT+FMA path with exact (acc.x+acc.y)+(acc.z+acc.w) order
+        const float* xr = x.data() + (size_t)(b * 128 + sub * 32);
+        float acc_alu[4] = {};
+        float acc_lut[4] = {};
+        for (int c = 0; c < 4; c++) {
+          const uint32_t w0 = kQ1_0GridH[4 * (qs & 0xFFu) + (c >> 1)];
+          const uint16_t h0 = (uint16_t)((w0 >> (16 * (c & 1))) & 0xFFFFu);
+          acc_lut[c] = ref::fp16_to_f32(h0) * xr[c];
+          acc_alu[c] = alu_sign_xor_f32(xr[c], nq >> c);
+        }
+        for (int k = 1; k < 8; k++) {
+          const uint32_t byte_val = (qs >> (8 * (k >> 1))) & 0xFFu;
+          const int half_off = (k & 1) * 2;
+          for (int c = 0; c < 4; c++) {
+            const uint32_t wk = kQ1_0GridH[4 * byte_val + half_off + (c >> 1)];
+            const uint16_t hk = (uint16_t)((wk >> (16 * (c & 1))) & 0xFFFFu);
+            acc_lut[c] = std::fma(ref::fp16_to_f32(hk), xr[4 * k + c], acc_lut[c]);
+            acc_alu[c] = acc_alu[c] + alu_sign_xor_f32(xr[4 * k + c], nq >> (4 * k + c));
+          }
+        }
+        const float dot_lut = d * ((acc_lut[0] + acc_lut[1]) + (acc_lut[2] + acc_lut[3]));
+        const float dot_alu = d * ((acc_alu[0] + acc_alu[1]) + (acc_alu[2] + acc_alu[3]));
+        if (fbits(dot_alu) != fbits(dot_lut)) {
+          if (bad_dot < 3) {
+            fprintf(stderr, "  MISMATCH Q1_0 dot_raw [b=%lld sub=%d]: alu=%.9g (0x%08x) lut=%.9g (0x%08x)\n",
+                    (long long)b, sub, dot_alu, fbits(dot_alu), dot_lut, fbits(dot_lut));
+          }
+          bad_dot++;
+        }
+      }
+    }
+    fails += check_exact(QType::Q1_0, alu_w.data(), ref_w.data(), n, "alu-deq-vs-ref");
+    printf("  %-8s %-24s n=%-5lld %s\n", "Q1_0", "dot_raw-alu-vs-lut", (long long)(n_blocks * 4),
+           bad_dot ? "MISMATCH" : "0-ULP exact");
+    fails += bad_dot ? 1 : 0;
+  }
+
+  return fails;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// 4. Portable CPU 0-ULP verification of single-unpack Block dot_b vs direct dot for Q4_K, Q3_K, and Q2_K
+//    (mirrors src/kernels/quant_blocks.h QB_Q4K / QB_Q3K / QB_Q2K and q_mv_b ks==1 / ks>1 reduction order)
+// ----------------------------------------------------------------------------------------------------------------
+struct Float4 { float x, y, z, w; };
+struct Half4 { _Float16 x, y, z, w; };
+
+static inline Float4 to_f4(Half4 h) { return {(float)h.x, (float)h.y, (float)h.z, (float)h.w}; }
+static inline Half4 to_h4(Float4 f) { return {(_Float16)f.x, (_Float16)f.y, (_Float16)f.z, (_Float16)f.w}; }
+static inline Float4 f4_load(const float* p) { return {p[0], p[1], p[2], p[3]}; }
+static inline Float4 f4_add(Float4 a, Float4 b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+static inline Float4 f4_sub(Float4 a, float c) { return {a.x - c, a.y - c, a.z - c, a.w - c}; }
+static inline float f4_dot(Float4 a, Float4 b) { return ((a.x * b.x + a.y * b.y) + a.z * b.z) + a.w * b.w; }
+static inline uint32_t q_ld32_cpu(const uint8_t* p) {
+  uint16_t lo, hi;
+  memcpy(&lo, p, 2);
+  memcpy(&hi, p + 2, 2);
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+static inline float q_ldh_cpu(const uint8_t* p) {
+  uint16_t h;
+  memcpy(&h, p, 2);
+  return ref::fp16_to_f32(h);
+}
+static inline Float4 q_u8x4_cpu(uint32_t v) {
+  return {(float)(v & 0xFFu), (float)((v >> 8) & 0xFFu), (float)((v >> 16) & 0xFFu), (float)((v >> 24) & 0xFFu)};
+}
+
+struct CpuQ4K {
+  static constexpr QType kType = QType::Q4_K;
+  static constexpr int QK = 256, BB = 144, LPB = 16, X4 = 5;
+  static inline int pos(int sub, int i) { return 64 * (sub >> 2) + 8 * (sub & 3) + (i >> 3) * 32 + (i & 7); }
+  static inline void load_x(const float* xb, int sub, Float4* xr) {
+    const float* p = xb + 64 * (sub >> 2) + 8 * (sub & 3);
+    xr[0] = f4_load(p);      xr[1] = f4_load(p + 4);
+    xr[2] = f4_load(p + 32); xr[3] = f4_load(p + 36);
+    const Float4 one = {1.f, 1.f, 1.f, 1.f};
+    xr[4] = {f4_dot(f4_add(xr[0], xr[1]), one), f4_dot(f4_add(xr[2], xr[3]), one), 0.f, 0.f};
+  }
+  static inline void scales_pair(const uint8_t* b, int j, float& s0, float& m0, float& s1, float& m1) {
+    const float d = q_ldh_cpu(b), dm = q_ldh_cpu(b + 2);
+    const uint32_t w0 = q_ld32_cpu(b + 4), w1 = q_ld32_cpu(b + 8);
+    if (j < 2) {
+      const uint32_t sh = (uint32_t)(16 * j);
+      s0 = d  * (float)((w0 >> sh) & 63u);
+      s1 = d  * (float)((w0 >> (sh + 8u)) & 63u);
+      m0 = dm * (float)((w1 >> sh) & 63u);
+      m1 = dm * (float)((w1 >> (sh + 8u)) & 63u);
+    } else {
+      const uint32_t w2 = q_ld32_cpu(b + 12);
+      const uint32_t sh = (uint32_t)(16 * (j - 2));
+      const uint32_t a0 = (w2 >> sh) & 0xFFu, a1 = (w2 >> (sh + 8u)) & 0xFFu;
+      s0 = d  * (float)((a0 & 0xFu) | (((w0 >> (sh + 6u)) & 3u) << 4));
+      s1 = d  * (float)((a1 & 0xFu) | (((w0 >> (sh + 14u)) & 3u) << 4));
+      m0 = dm * (float)((a0 >> 4)   | (((w1 >> (sh + 6u)) & 3u) << 4));
+      m1 = dm * (float)((a1 >> 4)   | (((w1 >> (sh + 14u)) & 3u) << 4));
+    }
+  }
+  struct Block { Half4 q[4]; float s0, m0, s1, m1; };
+  static inline Block unpack(const uint8_t* b, int sub) {
+    const int j = sub >> 2, l0 = 8 * (sub & 3);
+    const uint32_t ql0 = q_ld32_cpu(b + 16 + 32 * j + l0);
+    const uint32_t ql1 = q_ld32_cpu(b + 20 + 32 * j + l0);
+    float s0, m0, s1, m1;
+    scales_pair(b, j, s0, m0, s1, m1);
+    return {{to_h4(q_u8x4_cpu(ql0 & 0x0F0F0F0Fu)), to_h4(q_u8x4_cpu(ql1 & 0x0F0F0F0Fu)),
+             to_h4(q_u8x4_cpu((ql0 >> 4) & 0x0F0F0F0Fu)), to_h4(q_u8x4_cpu((ql1 >> 4) & 0x0F0F0F0Fu))},
+            s0, m0, s1, m1};
+  }
+  static inline void deq_from_block(const Block& u, float* out16) {
+    const Float4 q0 = to_f4(u.q[0]), q1 = to_f4(u.q[1]), q2 = to_f4(u.q[2]), q3 = to_f4(u.q[3]);
+    const float qv[16] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w,
+                          q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w};
+    for (int i = 0; i < 8; i++) out16[i] = u.s0 * qv[i] - u.m0;
+    for (int i = 8; i < 16; i++) out16[i] = u.s1 * qv[i] - u.m1;
+  }
+  static inline float dot(const uint8_t* b, int sub, const Float4* xr) {
+    const int j = sub >> 2, l0 = 8 * (sub & 3);
+    const uint32_t ql0 = q_ld32_cpu(b + 16 + 32 * j + l0);
+    const uint32_t ql1 = q_ld32_cpu(b + 20 + 32 * j + l0);
+    float s0, m0, s1, m1;
+    scales_pair(b, j, s0, m0, s1, m1);
+    const float d0 = f4_dot(q_u8x4_cpu(ql0 & 0x0F0F0F0Fu), xr[0]) +
+                     f4_dot(q_u8x4_cpu(ql1 & 0x0F0F0F0Fu), xr[1]);
+    const float d1 = f4_dot(q_u8x4_cpu((ql0 >> 4) & 0x0F0F0F0Fu), xr[2]) +
+                     f4_dot(q_u8x4_cpu((ql1 >> 4) & 0x0F0F0F0Fu), xr[3]);
+    return (s0 * d0 - m0 * xr[4].x) + (s1 * d1 - m1 * xr[4].y);
+  }
+  static inline float dot_b(const Block& u, const Float4* xr, float acc) {
+    const float d0 = f4_dot(to_f4(u.q[0]), xr[0]) + f4_dot(to_f4(u.q[1]), xr[1]);
+    const float d1 = f4_dot(to_f4(u.q[2]), xr[2]) + f4_dot(to_f4(u.q[3]), xr[3]);
+    const float term = (u.s0 * d0 - u.m0 * xr[4].x) + (u.s1 * d1 - u.m1 * xr[4].y);
+    return acc + term;
+  }
+};
+
+struct CpuQ3K {
+  static constexpr QType kType = QType::Q3_K;
+  static constexpr int QK = 256, BB = 110, LPB = 16, X4 = 4;
+  static inline int pos(int sub, int i) { return 16 * sub + i; }
+  static inline void load_x(const float* xb, int sub, Float4* xr) {
+    const float* p = xb + 16 * sub;
+    xr[0] = f4_load(p); xr[1] = f4_load(p + 4); xr[2] = f4_load(p + 8); xr[3] = f4_load(p + 12);
+  }
+  static inline float scale(const uint8_t* b, uint32_t sub) {
+    const uint32_t lo4 = (sub & 8u) ? ((uint32_t)b[96 + (sub & 7u)] >> 4) : ((uint32_t)b[96 + (sub & 7u)] & 0xFu);
+    const uint32_t hi2 = ((uint32_t)b[104 + (sub & 3u)] >> (2u * (sub >> 2))) & 3u;
+    return q_ldh_cpu(b + 108) * (float)((int)(lo4 | (hi2 << 4)) - 32);
+  }
+  static inline Float4 unpack4(const uint8_t* qp, const uint8_t* hp, uint32_t qsh, uint32_t hsh) {
+    const uint32_t ql = (q_ld32_cpu(qp) >> qsh) & 0x03030303u;
+    const uint32_t hm = ((q_ld32_cpu(hp) >> hsh) & 0x01010101u) << 2;
+    return f4_sub(q_u8x4_cpu(ql | hm), 4.f);
+  }
+  struct Block { Half4 q[4]; float dl; };
+  static inline Block unpack(const uint8_t* b, int sub) {
+    const uint32_t qsh = (uint32_t)(sub & 6), hsh = (uint32_t)(sub >> 1);
+    const uint8_t* qp = b + 32 + 32 * (sub >> 3) + 16 * (sub & 1);
+    const uint8_t* hp = b + 16 * (sub & 1);
+    return {{to_h4(unpack4(qp, hp, qsh, hsh)), to_h4(unpack4(qp + 4, hp + 4, qsh, hsh)),
+             to_h4(unpack4(qp + 8, hp + 8, qsh, hsh)), to_h4(unpack4(qp + 12, hp + 12, qsh, hsh))},
+            scale(b, (uint32_t)sub)};
+  }
+  static inline void deq_from_block(const Block& u, float* out16) {
+    for (int k = 0; k < 4; k++) {
+      const Float4 q = to_f4(u.q[k]);
+      out16[4 * k + 0] = u.dl * q.x;
+      out16[4 * k + 1] = u.dl * q.y;
+      out16[4 * k + 2] = u.dl * q.z;
+      out16[4 * k + 3] = u.dl * q.w;
+    }
+  }
+  static inline float dot(const uint8_t* b, int sub, const Float4* xr) {
+    const uint32_t qsh = (uint32_t)(sub & 6), hsh = (uint32_t)(sub >> 1);
+    const uint8_t* qp = b + 32 + 32 * (sub >> 3) + 16 * (sub & 1);
+    const uint8_t* hp = b + 16 * (sub & 1);
+    const float d0 = f4_dot(unpack4(qp, hp, qsh, hsh), xr[0]);
+    const float d1 = f4_dot(unpack4(qp + 4, hp + 4, qsh, hsh), xr[1]);
+    const float d2 = f4_dot(unpack4(qp + 8, hp + 8, qsh, hsh), xr[2]);
+    const float d3 = f4_dot(unpack4(qp + 12, hp + 12, qsh, hsh), xr[3]);
+    const float dl = scale(b, (uint32_t)sub);
+    const float s = ((d0 + d1) + d2) + d3;
+    return dl * s;
+  }
+  static inline float dot_b(const Block& u, const Float4* xr, float acc) {
+    const float d0 = f4_dot(to_f4(u.q[0]), xr[0]);
+    const float d1 = f4_dot(to_f4(u.q[1]), xr[1]);
+    const float d2 = f4_dot(to_f4(u.q[2]), xr[2]);
+    const float d3 = f4_dot(to_f4(u.q[3]), xr[3]);
+    const float s = ((d0 + d1) + d2) + d3;
+    const float prod = u.dl * s;
+    return acc + prod;
+  }
+};
+
+struct CpuQ2K {
+  static constexpr QType kType = QType::Q2_K;
+  static constexpr int QK = 256, BB = 84, LPB = 16, X4 = 5;
+  static inline int pos(int sub, int i) { return 16 * sub + i; }
+  static inline void load_x(const float* xb, int sub, Float4* xr) {
+    const float* p = xb + 16 * sub;
+    xr[0] = f4_load(p); xr[1] = f4_load(p + 4); xr[2] = f4_load(p + 8); xr[3] = f4_load(p + 12);
+    const Float4 sum = f4_add(f4_add(xr[0], xr[1]), f4_add(xr[2], xr[3]));
+    xr[4] = {f4_dot(sum, {1.f, 1.f, 1.f, 1.f}), 0.f, 0.f, 0.f};
+  }
+  struct Block { Half4 q[4]; float dl, ml; };
+  static inline Block unpack(const uint8_t* b, int sub) {
+    const uint32_t sb = b[sub], sh = (uint32_t)(sub & 6);
+    const uint8_t* qp = b + 16 + 32 * (sub >> 3) + 16 * (sub & 1);
+    return {{to_h4(q_u8x4_cpu((q_ld32_cpu(qp)      >> sh) & 0x03030303u)),
+             to_h4(q_u8x4_cpu((q_ld32_cpu(qp + 4)  >> sh) & 0x03030303u)),
+             to_h4(q_u8x4_cpu((q_ld32_cpu(qp + 8)  >> sh) & 0x03030303u)),
+             to_h4(q_u8x4_cpu((q_ld32_cpu(qp + 12) >> sh) & 0x03030303u))},
+            q_ldh_cpu(b + 80) * (float)(sb & 0xFu), q_ldh_cpu(b + 82) * (float)(sb >> 4)};
+  }
+  static inline void deq_from_block(const Block& u, float* out16) {
+    for (int k = 0; k < 4; k++) {
+      const Float4 q = to_f4(u.q[k]);
+      out16[4 * k + 0] = u.dl * q.x - u.ml;
+      out16[4 * k + 1] = u.dl * q.y - u.ml;
+      out16[4 * k + 2] = u.dl * q.z - u.ml;
+      out16[4 * k + 3] = u.dl * q.w - u.ml;
+    }
+  }
+  static inline float dot(const uint8_t* b, int sub, const Float4* xr) {
+    const uint32_t sb = b[sub], sh = (uint32_t)(sub & 6);
+    const uint8_t* qp = b + 16 + 32 * (sub >> 3) + 16 * (sub & 1);
+    const float d0 = f4_dot(q_u8x4_cpu((q_ld32_cpu(qp)      >> sh) & 0x03030303u), xr[0]);
+    const float d1 = f4_dot(q_u8x4_cpu((q_ld32_cpu(qp + 4)  >> sh) & 0x03030303u), xr[1]);
+    const float d2 = f4_dot(q_u8x4_cpu((q_ld32_cpu(qp + 8)  >> sh) & 0x03030303u), xr[2]);
+    const float d3 = f4_dot(q_u8x4_cpu((q_ld32_cpu(qp + 12) >> sh) & 0x03030303u), xr[3]);
+    const float dl = q_ldh_cpu(b + 80) * (float)(sb & 0xFu);
+    const float ml = q_ldh_cpu(b + 82) * (float)(sb >> 4);
+    const float s = ((d0 + d1) + d2) + d3;
+    return dl * s - ml * xr[4].x;
+  }
+  static inline float dot_b(const Block& u, const Float4* xr, float acc) {
+    const float d0 = f4_dot(to_f4(u.q[0]), xr[0]);
+    const float d1 = f4_dot(to_f4(u.q[1]), xr[1]);
+    const float d2 = f4_dot(to_f4(u.q[2]), xr[2]);
+    const float d3 = f4_dot(to_f4(u.q[3]), xr[3]);
+    const float s = ((d0 + d1) + d2) + d3;
+    const float term = u.dl * s - u.ml * xr[4].x;
+    return acc + term;
+  }
+};
+
+template <typename Q>
+static int verify_kquant_dot_b(int q_min, int q_max, uint64_t seed) {
+  int fails = 0;
+
+  // 1. Exhaustive half round-trip check across all integer quant values
+  for (int qv = q_min; qv <= q_max; qv++) {
+    const float f = (float)qv;
+    const float rt = (float)(_Float16)f;
+    if (fbits(rt) != fbits(f)) {
+      fprintf(stderr, "  MISMATCH %s half-roundtrip q=%d: got=0x%08x exp=0x%08x\n",
+              ms::q::type_name(Q::kType), qv, fbits(rt), fbits(f));
+      fails++;
+    }
+  }
+
+  // 2. Verify unpacked Block dequant matches ref::dequant_row at 0 ULP
+  constexpr int R = 4, NB = 6, C = NB * Q::QK, NT = 4, BPI = 32 / Q::LPB;
+  auto W = det_blocks(Q::kType, (int64_t)R * NB, seed);
+  std::vector<float> ref_w((size_t)R * C), blk_w((size_t)R * C);
+  for (int r = 0; r < R; r++) {
+    const uint8_t* row = W.data() + (size_t)r * NB * Q::BB;
+    ref::dequant_row(Q::kType, row, ref_w.data() + (size_t)r * C, C);
+    for (int ib = 0; ib < NB; ib++) {
+      const uint8_t* bp = row + (size_t)ib * Q::BB;
+      for (int sub = 0; sub < Q::LPB; sub++) {
+        const auto u = Q::unpack(bp, sub);
+        float w16[16];
+        Q::deq_from_block(u, w16);
+        for (int i = 0; i < 16; i++) blk_w[(size_t)r * C + ib * Q::QK + Q::pos(sub, i)] = w16[i];
+      }
+    }
+  }
+  fails += check_exact(Q::kType, blk_w.data(), ref_w.data(), (int64_t)R * C, "unpack-vs-ref-dequant");
+
+  // 3. Verify 0-ULP equivalence of single-unpack dot_b vs direct per-token dot across ks = 1, 2, 4
+  SplitMix64 rng(seed ^ 0xA5A55A5Au);
+  std::vector<float> X((size_t)NT * C);
+  for (float& v : X) v = ((float)(int32_t)(rng.next() >> 33) / 1073741824.f) * 0.75f;
+
+  for (int ks : {1, 2, 4}) {
+    std::vector<float> y_dot((size_t)NT * R, 0.f), y_dotb((size_t)NT * R, 0.f);
+    for (int r = 0; r < R; r++) {
+      const uint8_t* wr = W.data() + (size_t)r * NB * Q::BB;
+      float tot_dot[NT] = {}, tot_dotb[NT] = {};
+      for (int kk = 0; kk < ks; kk++) {
+        float lane_dot[32][NT] = {}, lane_dotb[32][NT] = {};
+        for (int ib0 = kk * BPI; ib0 < NB; ib0 += ks * BPI) {
+          for (int lane = 0; lane < 32; lane++) {
+            const int sub = lane % Q::LPB, slot = lane / Q::LPB;
+            const int ib = ib0 + slot;
+            if (ib >= NB) continue;
+            const uint8_t* bp = wr + (size_t)ib * Q::BB;
+            const auto ub = Q::unpack(bp, sub);
+            for (int t = 0; t < NT; t++) {
+              Float4 xr[Q::X4];
+              Q::load_x(X.data() + (size_t)t * C + (size_t)ib * Q::QK, sub, xr);
+              lane_dot[lane][t] += Q::dot(bp, sub, xr);
+              lane_dotb[lane][t] = Q::dot_b(ub, xr, lane_dotb[lane][t]);
+            }
+          }
+        }
+        for (int t = 0; t < NT; t++) {
+          float sd = 0.f, sb = 0.f;
+          for (int lane = 0; lane < 32; lane++) {
+            sd += lane_dot[lane][t];
+            sb += lane_dotb[lane][t];
+          }
+          tot_dot[t] += sd;
+          tot_dotb[t] += sb;
+        }
+      }
+      for (int t = 0; t < NT; t++) {
+        y_dot[(size_t)t * R + r] = tot_dot[t];
+        y_dotb[(size_t)t * R + r] = tot_dotb[t];
+      }
+    }
+    char label[32];
+    snprintf(label, sizeof(label), "dot_b-vs-dot (ks=%d)", ks);
+    fails += check_exact(Q::kType, y_dotb.data(), y_dot.data(), (int64_t)NT * R, label);
+
+    // Cross-check against ref::matvec_ref (tests/ref/dequant.cpp)
+    for (int t = 0; t < NT; t++) {
+      float y_ref[R] = {};
+      ref::matvec_ref(Q::kType, W.data(), R, C, X.data() + (size_t)t * C, y_ref);
+      for (int r = 0; r < R; r++) {
+        const float diff = std::fabs(y_dotb[(size_t)t * R + r] - y_ref[r]);
+        const float scale_ref = std::max(1.0f, std::fabs(y_ref[r]));
+        if (!std::isfinite(y_dotb[(size_t)t * R + r]) || diff > 1e-4f * scale_ref) {
+          fprintf(stderr, "  REF MISMATCH %s ks=%d t=%d r=%d: dot_b=%.9g ref=%.9g diff=%.3e\n",
+                  ms::q::type_name(Q::kType), ks, t, r, y_dotb[(size_t)t * R + r], y_ref[r], diff);
+          fails++;
+        }
+      }
+    }
+  }
+  return fails;
+}
+
+static int test_kquant_dot_b_exact() {
+  int fails = 0;
+  printf("single-unpack Block dot_b vs direct dot 0-ULP checks (Q4_K, Q3_K, Q2_K):\n");
+  fails += verify_kquant_dot_b<CpuQ4K>(0, 15, 0x4B000001ull);
+  fails += verify_kquant_dot_b<CpuQ3K>(-4, 3, 0x3B000002ull);
+  fails += verify_kquant_dot_b<CpuQ2K>(0, 3, 0x2B000003ull);
+  return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -506,6 +991,8 @@ int main() {
   fails += test_analytical_vectors();
   fails += test_golden_digests();
   fails += test_matvec_ref();
+  fails += test_q1_0_and_iq2_alu_lut_exact();
+  fails += test_kquant_dot_b_exact();
   printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types 0-ULP bit-exact OK");
   return fails ? 1 : 0;
 }
