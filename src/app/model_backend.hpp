@@ -41,6 +41,8 @@ class ModelBackend : public server::Backend {
   server::BackendCapabilities capabilities() const override;
 
  private:
+  void reset_kv_state();
+
   const tok::Tokenizer& tok_;
   std::string id_;
   std::unique_ptr<ds41::Model> m_;

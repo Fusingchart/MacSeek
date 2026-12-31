@@ -148,7 +148,7 @@ int main() {
     return 0;
   }
   // ---- prefill index internals for layer 20 (dense, cand source) ----
-  struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows; };
+  struct IdxPfArgs { int start, n, ratio, kc0, kc, ld_s, use_mask, mask_words, cand_src, krows, qrows, causal_skip; };
   struct MergeArgs { int n, k, cnt, ld_s, base, first; };
   const int KC = o.key_chunk;
   for (int L : {2, 20}) {
@@ -157,7 +157,8 @@ int main() {
     double ts = tmin([&](Enc& e) {
       for (int kc0 = 0; kc0 < len_max; kc0 += KC) {
         int c = std::min(KC, len_max - kc0);
-        IdxPfArgs a{start, n, r, kc0, c, KC, 0, st.mask_words, cs ? 1 : 0, st.cap[sl] + A::kRowPad, (n + 1) / 2 * 64};
+        IdxPfArgs a{start, n, r, kc0, c, KC, 0, st.mask_words, cs ? 1 : 0, st.cap[sl] + A::kRowPad, (n + 1) / 2 * 64,
+                    st.opt.pf_idx_opt ? 1 : 0};
         e.set_pipeline(st.pf_score_reg_ok ? "attn_idx_score_pf2" : "attn_idx_score_pf"); e.set_buffer(0, st.Qi); e.set_buffer(1, st.wq); e.set_buffer(2, st.ikey[sl]);
         e.set_buffer(3, st.S); e.set_buffer(4, st.cand_mask); e.set_buffer(5, st.BS); e.set_value(6, a);
         e.dispatch_groups((c + 127) / 128, (n + 1) / 2, 1, 128); e.barrier();
@@ -167,7 +168,7 @@ int main() {
         for (int kc0 = 0; kc0 < len_max; kc0 += KC) {
           int c = std::min(KC, len_max - kc0);
           MergeArgs m = blocks ? MergeArgs{n, 2048, (c + 7) / 8, KC / 8, kc0 / 8, kc0 == 0} : MergeArgs{n, 512, c, KC, kc0, kc0 == 0};
-          e.set_pipeline(!blocks && st.opt.pf_merge_filter ? "attn_topk_merge_f" : "attn_topk_merge"); e.set_buffer(0, blocks ? st.BS : st.S); e.set_buffer(1, blocks ? st.Bk : st.Rk);
+          e.set_pipeline(A::use_pf_merge_filter(st.opt, blocks ? 2048 : 512) ? "attn_topk_merge_f" : "attn_topk_merge"); e.set_buffer(0, blocks ? st.BS : st.S); e.set_buffer(1, blocks ? st.Bk : st.Rk);
           e.set_buffer(2, blocks ? st.Bi : st.Ri); e.set_buffer(3, blocks ? st.Bc : st.Rc); e.set_value(4, m);
           e.dispatch_groups(n, 1, 1, 1024); e.barrier();
         } });
