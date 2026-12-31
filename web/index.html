@@ -3354,10 +3354,6 @@ function renderBudget() {
     fillEl.style.width = `${pct.toFixed(1)}%`;
   }
 
-  const ctxEl = $("#ctx"), ctxMaxEl = $("#ctxmax");
-  if (ctxEl) ctxEl.textContent = `${prefix}${prompt.toLocaleString()}`;
-  if (ctxMaxEl) ctxMaxEl.textContent = hasMax ? contextMax.toLocaleString() : "—";
-
   const sendBtn = $("#send");
   if (!busy) {
     if (sendBtn) sendBtn.disabled = Boolean(validateStagedForSend()) || overflow;
