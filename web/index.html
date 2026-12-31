@@ -1051,18 +1051,103 @@ function hasPersistedChat(raw) {
   if (Array.isArray(raw)) return raw.length > 0;
   return Boolean(raw && typeof raw === "object" && raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
 }
-function serializeTree(t = tree) {
-  const cleanNodes = {};
-  for (const [id, n] of Object.entries(t.nodes)) {
-    const { progress, progressPct, ...clean } = n;
-    cleanNodes[id] = clean;
+const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+const nodeBytesCache = new WeakMap();
+const cleanTreeSourceNodes = new WeakMap();
+
+function utf8ByteLength(str) {
+  return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
+}
+function invalidateNodeBytes(node) {
+  if (node && typeof node === "object") nodeBytesCache.delete(node);
+}
+function measureNodePointerBytes(node) {
+  return utf8ByteLength(JSON.stringify({
+    parentId: node.parentId,
+    children: node.children,
+    lastChildId: node.lastChildId,
+  }));
+}
+function combineNodeJsonBytes(payloadBytes, pointerBytes) {
+  if (payloadBytes === 2) return pointerBytes;
+  if (pointerBytes === 2) return payloadBytes;
+  return payloadBytes + pointerBytes - 1;
+}
+function getNodeBytesEntry(id, node) {
+  let entry = nodeBytesCache.get(node);
+  const childrenLen = Array.isArray(node.children) ? node.children.length : -1;
+  if (!entry) {
+    const { progress, progressPct, parentId, children, lastChildId, ...payload } = node;
+    const payloadBytes = utf8ByteLength(JSON.stringify(payload));
+    const pointerBytes = measureNodePointerBytes(node);
+    const nodeBytes = combineNodeJsonBytes(payloadBytes, pointerBytes);
+    const keyBytes = utf8ByteLength(JSON.stringify(id));
+    entry = {
+      payloadBytes,
+      pointerBytes,
+      nodeBytes,
+      parentId: node.parentId,
+      lastChildId: node.lastChildId,
+      childrenRef: node.children,
+      childrenLen,
+      keyId: id,
+      keyBytes,
+    };
+    nodeBytesCache.set(node, entry);
+    return entry;
   }
-  const data = { version: 2, nodes: cleanNodes, rootIds: t.rootIds, activeLeafId: t.activeLeafId };
+  if (
+    entry.parentId !== node.parentId ||
+    entry.lastChildId !== node.lastChildId ||
+    entry.childrenRef !== node.children ||
+    entry.childrenLen !== childrenLen
+  ) {
+    entry.pointerBytes = measureNodePointerBytes(node);
+    entry.nodeBytes = combineNodeJsonBytes(entry.payloadBytes, entry.pointerBytes);
+    entry.parentId = node.parentId;
+    entry.lastChildId = node.lastChildId;
+    entry.childrenRef = node.children;
+    entry.childrenLen = childrenLen;
+  }
+  if (entry.keyId !== id) {
+    entry.keyId = id;
+    entry.keyBytes = utf8ByteLength(JSON.stringify(id));
+  }
+  return entry;
+}
+function buildCleanTreeData(t = tree) {
+  const cleanNodes = {};
+  for (const id in t.nodes) {
+    const n = t.nodes[id];
+    if ("progress" in n || "progressPct" in n) {
+      const { progress, progressPct, ...clean } = n;
+      cleanNodes[id] = clean;
+    } else {
+      cleanNodes[id] = n;
+    }
+  }
+  return { version: 2, nodes: cleanNodes, rootIds: t.rootIds, activeLeafId: t.activeLeafId };
+}
+function serializeTree(t = tree) {
+  const data = buildCleanTreeData(t);
   let bytes = 0;
   try {
-    const raw = JSON.stringify(data);
-    bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+    let total = utf8ByteLength(JSON.stringify({
+      version: 2,
+      nodes: {},
+      rootIds: t.rootIds,
+      activeLeafId: t.activeLeafId,
+    }));
+    let count = 0;
+    for (const id in t.nodes) {
+      const entry = getNodeBytesEntry(id, t.nodes[id]);
+      total += entry.keyBytes + 1 + entry.nodeBytes;
+      count++;
+    }
+    if (count > 1) total += count - 1;
+    bytes = total;
   } catch {}
+  cleanTreeSourceNodes.set(data, t.nodes);
   return { data, bytes };
 }
 function renderStorageBar() {
@@ -1241,7 +1326,7 @@ async function initStorage() {
   }
 }
 function exportTranscript() {
-  const { data } = serializeTree(tree);
+  const data = buildCleanTreeData(tree);
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -2752,7 +2837,9 @@ function renderSoon() {
 function stripAttachmentTextFromTreeData(data) {
   let stripped = false;
   const compactNodes = {};
-  for (const [id, n] of Object.entries(data.nodes || {})) {
+  const sourceNodes = cleanTreeSourceNodes.get(data);
+  const origNodes = data.nodes || {};
+  for (const [id, n] of Object.entries(origNodes)) {
     if (Array.isArray(n.attachments) && n.attachments.some((a) => a && typeof a.text === "string")) {
       stripped = true;
       compactNodes[id] = Object.assign({}, n, {
@@ -2766,8 +2853,42 @@ function stripAttachmentTextFromTreeData(data) {
   const compactData = Object.assign({}, data, { nodes: compactNodes });
   let bytes = 0;
   try {
-    const raw = JSON.stringify(compactData);
-    bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+    let total = utf8ByteLength(JSON.stringify({
+      version: compactData.version,
+      nodes: {},
+      rootIds: compactData.rootIds,
+      activeLeafId: compactData.activeLeafId,
+    }));
+    let count = 0;
+    for (const id in compactNodes) {
+      const n = compactNodes[id];
+      const src = n === origNodes[id] && sourceNodes ? sourceNodes[id] : null;
+      const cached = src ? nodeBytesCache.get(src) : null;
+      let keyBytes;
+      let nodeBytes;
+      if (cached) {
+        keyBytes = cached.keyId === id ? cached.keyBytes : utf8ByteLength(JSON.stringify(id));
+        const childrenLen = Array.isArray(n.children) ? n.children.length : -1;
+        if (
+          cached.parentId === n.parentId &&
+          cached.lastChildId === n.lastChildId &&
+          cached.childrenRef === n.children &&
+          cached.childrenLen === childrenLen
+        ) {
+          nodeBytes = cached.nodeBytes;
+        } else {
+          nodeBytes = combineNodeJsonBytes(cached.payloadBytes, measureNodePointerBytes(n));
+        }
+      } else {
+        const entry = getNodeBytesEntry(id, n);
+        keyBytes = entry.keyBytes;
+        nodeBytes = entry.nodeBytes;
+      }
+      total += keyBytes + 1 + nodeBytes;
+      count++;
+    }
+    if (count > 1) total += count - 1;
+    bytes = total;
   } catch {}
   return { data: compactData, bytes };
 }
@@ -3022,7 +3143,7 @@ $("#log").addEventListener("click", async (e) => {
   if (act === "dismiss") {
     const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
     if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
-    else { delete node.error; delete node.errorOverflow; }
+    else { delete node.error; delete node.errorOverflow; invalidateNodeBytes(node); }
     save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
     return;
   }
@@ -3745,6 +3866,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       if (!a.tool_calls.length) delete a.tool_calls;
     }
     activeGenId = null;
+    invalidateNodeBytes(a);
     setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats(); scheduleBudget(true);
   }
 }
