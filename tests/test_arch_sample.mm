@@ -181,6 +181,24 @@ int main() {
     snprintf(nm, sizeof nm, "rmsnorm dim=%d rows=%d (strided)", dim, rows);
     ok &= close(nm, (float*)by.cpu(), ref.data(), ref.size(), 1e-5f, 1e-5f);
   }
+  for (int dim : {1280, 5120}) {
+    const int rows = 4;
+    std::vector<float> x(rows * dim), w(dim);
+    r.fill_normal(x.data(), x.size(), 2.0f);
+    for (auto& v : w) v = r.uniform(0.5f, 1.5f);
+    Buffer bx = up(x.data(), x.size() * 4), bw = up(w.data(), dim * 4), byn = d.alloc(rows * dim * 4);
+    { Enc e; arch::encode_rmsnorm(e, bx, bw, byn, rows, dim, 1e-6f); e.wait(); }
+    bool same = true;
+    for (int t = 0; t < rows; t++) {
+      Buffer b1 = d.alloc(dim * 4);
+      { Enc e; arch::encode_rmsnorm(e, bx.sub((size_t)t * dim * 4, dim * 4), bw, b1, 1, dim, 1e-6f); e.wait(); }
+      same &= memcmp(b1.cpu(), (float*)byn.cpu() + (size_t)t * dim, dim * 4) == 0;
+      d.release(b1);
+    }
+    printf("rmsnorm dim=%d rows=%d vs per-row n=1 bit-identical: %s\n", dim, rows, same ? "ok" : "FAIL");
+    ok &= same;
+    d.release(bx); d.release(bw); d.release(byn);
+  }
   printf(ok ? "test_arch_sample: ALL OK\n" : "test_arch_sample: FAILED\n");
   return ok ? 0 : 1;
 }

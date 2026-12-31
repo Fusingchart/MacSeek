@@ -69,6 +69,28 @@ int main() {
     ok &= close("gate", (float*)bg.cpu(), rg.data(), rg.size(), 1e-5f, 1e-4f);
     ok &= close("h", (float*)bh.cpu(), h.data(), h.size(), 1e-5f, 1e-5f);
   }
+  // Multi-token exact-verify path must be bit-identical, per token, to the n=1 kernel.
+  {
+    const int nn = 4;
+    std::vector<float> h(nn * 20480), kv(nn * 25600);
+    r.fill_normal(h.data(), h.size(), 1.0f);
+    r.fill_normal(kv.data(), kv.size(), 0.5f);
+    Buffer bh4 = up(h.data(), h.size() * 4), bkv4 = up(kv.data(), kv.size() * 4), bw = up(wg.data(), wg.size() * 4);
+    Buffer bg4 = d.alloc(nn * 16);
+    { Enc e; arch::encode_engram_gate(e, bh4, bkv4, bw, nn, s, bg4); e.wait(); }
+    bool same_h = true, same_g = true;
+    for (int t = 0; t < nn; t++) {
+      Buffer bh1 = up(&h[t * 20480], 20480 * 4), bkv1 = up(&kv[t * 25600], 25600 * 4), bg1 = d.alloc(16);
+      { Enc e; arch::encode_engram_gate(e, bh1, bkv1, bw, 1, s, bg1); e.wait(); }
+      same_h &= memcmp(bh1.cpu(), (float*)bh4.cpu() + t * 20480, 20480 * 4) == 0;
+      same_g &= memcmp(bg1.cpu(), (float*)bg4.cpu() + t * 4, 16) == 0;
+      d.release(bh1); d.release(bkv1); d.release(bg1);
+    }
+    printf("engram_gate n=%d vs n=1 per-token bit-identical: h=%s gates=%s\n", nn, same_h ? "ok" : "FAIL",
+           same_g ? "ok" : "FAIL");
+    ok &= same_h && same_g;
+    d.release(bh4); d.release(bkv4); d.release(bw); d.release(bg4);
+  }
 
   // ---- IQ4_NL rows ----
   {
