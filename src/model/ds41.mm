@@ -4,14 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <thread>
 #include <type_traits>
-#include <unistd.h>
 
 #include "core/env.hpp"
 #include "core/model_path.hpp"
@@ -682,7 +683,8 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     sc.cap = settle_cap;
     sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
     sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
-    ms0 = settle_memory(ms0, sc, [] { return mem_status(); }, [](int us) { usleep((useconds_t)us); });
+    ms0 = settle_memory(ms0, sc, [] { return mem_status(); },
+                        [](int us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); });
     breq.mem = ms0;
     budget = compute_arena_budget(breq);
   }
