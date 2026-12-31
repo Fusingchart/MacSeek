@@ -1258,6 +1258,121 @@ test("error responses parse JSON error.message, promote finish_reason=error, and
   });
   await h.api.generate();
   assert.equal(h.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+
+  // Dismiss failed message before testing mid-stream SSE error frames
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // HTTP 400 with structured error.code === "context_length_exceeded" and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "Input rejected by backend", type: "invalid_request_error", code: "context_length_exceeded" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const codeErrMsg = h.api.getMsgs()[1];
+  assert.equal(codeErrMsg.error, "Input rejected by backend");
+  assert.equal(codeErrMsg.errorOverflow, true);
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="trim-retry"'));
+  assert.ok(h.log.children[1].querySelector(".slot-err").innerHTML.includes("TRIM OLDEST"));
+
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Mid-stream SSE j.error frame (no choices array) with structured code and non-regex message text
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Prefill rejected", type: "invalid_request_error", code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate();
+  const sseOverflowMsg = h.api.getMsgs()[1];
+  assert.equal(sseOverflowMsg.error, "Prefill rejected");
+  assert.equal(sseOverflowMsg.errorOverflow, true);
+  const sseOverflowHtml = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(sseOverflowHtml.includes("ERROR · Prefill rejected"));
+  assert.ok(sseOverflowHtml.includes('data-act="trim-retry"'));
+  assert.ok(sseOverflowHtml.includes("TRIM OLDEST"));
+
+  // Continue on a node with stale errorOverflow clears errorOverflow when subsequent stream succeeds
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h.api.generate({ continueNode: sseOverflowMsg });
+  assert.equal(sseOverflowMsg.error, undefined);
+  assert.equal(sseOverflowMsg.errorOverflow, undefined);
+  assert.equal(sseOverflowMsg.content, "Recovered");
+
+  // Mid-stream SSE j.error after partial reasoning and content preserves partial output above error banner
+  const h2 = createHarness([{ role: "user", content: "explain" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking step 1" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Partial reply" } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "Vision span slice failed", type: "server_error" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const partialMsg = h2.api.getMsgs()[1];
+  assert.equal(partialMsg.reasoning, "Thinking step 1");
+  assert.equal(partialMsg.content, "Partial reply");
+  assert.equal(partialMsg.error, "Vision span slice failed");
+  assert.equal(partialMsg.errorOverflow, false);
+  const partialErrHtml = h2.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(partialErrHtml.includes("ERROR · Vision span slice failed"));
+  assert.ok(partialErrHtml.includes('data-act="retry"'));
+  assert.ok(partialErrHtml.includes('data-act="dismiss"'));
+  assert.equal(partialErrHtml.includes('data-act="trim-retry"'), false);
+
+  // Mid-stream SSE j.error edge cases: plain string and object missing message
+  const h3 = createHarness([{ role: "user", content: "edge 1" }]);
+  h3.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: "plain string backend failure" })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h3.api.generate();
+  assert.equal(h3.api.getMsgs()[1].error, "plain string backend failure");
+  assert.equal(h3.api.getMsgs()[1].errorOverflow, false);
+
+  const h4 = createHarness([{ role: "user", content: "edge 2" }]);
+  h4.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ error: { code: "context_length_exceeded" } })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h4.api.generate();
+  assert.equal(h4.api.getMsgs()[1].error, "Generation failed (backend returned error)");
+  assert.equal(h4.api.getMsgs()[1].errorOverflow, true);
 });
 
 test("CONTINUE preserves thinking_mode and prior reasoning both mid-think and post-think", async () => {
