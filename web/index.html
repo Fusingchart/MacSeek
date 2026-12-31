@@ -694,7 +694,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       </div>
       <form id="composer" autocomplete="off">
         <div id="composer-err" class="composer-err" role="alert" hidden></div>
-        <input id="file-input" type="file" accept="image/*" multiple hidden>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp" multiple hidden>
         <input id="text-file-input" type="file" multiple hidden>
         <div id="text-attach-notice" role="alert"><span id="text-attach-notice-text"></span><button type="button" id="text-attach-notice-close" aria-label="Dismiss notice">×</button></div>
         <div id="text-attachments-bar">
@@ -958,7 +958,21 @@ const toolDrafts = Object.create(null);
 
 // ---------- text attachments & live token budget ----------
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?|svg)$/i;
+const ALLOWED_IMAGE_FORMATS = [
+  { mime: "image/png", exts: ["png"], label: "PNG" },
+  { mime: "image/jpeg", exts: ["jpg", "jpeg"], label: "JPEG" },
+  { mime: "image/webp", exts: ["webp"], label: "WebP" },
+  { mime: "image/gif", exts: ["gif"], label: "GIF" },
+  { mime: "image/heic", exts: ["heic"], label: "HEIC" },
+  { mime: "image/bmp", exts: ["bmp"], label: "BMP" },
+];
+const ALLOWED_IMAGE_MIMES = new Set(ALLOWED_IMAGE_FORMATS.map((f) => f.mime));
+const ALLOWED_IMAGE_EXT_TO_MIME = Object.fromEntries(
+  ALLOWED_IMAGE_FORMATS.flatMap((f) => f.exts.map((ext) => [ext, f.mime]))
+);
+const ALLOWED_IMAGE_LABELS = ALLOWED_IMAGE_FORMATS.map((f) => f.label).join(", ");
+const IMAGE_EXT_RE = new RegExp(`\\.(${ALLOWED_IMAGE_FORMATS.flatMap((f) => f.exts).join("|")})$`, "i");
+const UNSUPPORTED_IMAGE_EXT_RE = /\.(heif|avif|tiff?|svg|ico)$/i;
 let attachments = [];               // {id, name, size, text, tokens, pending, exact}
 let nextAttId = 1;
 let contextMax = 0;
@@ -989,10 +1003,25 @@ function fileLang(name) {
   const m = String(name || "").match(/\.([a-zA-Z0-9_+-]+)$/);
   return m ? m[1].toLowerCase() : "";
 }
+function resolveAllowedImageMime(file) {
+  if (!file) return "";
+  const rawType = file.type ? String(file.type).split(";")[0].trim().toLowerCase() : "";
+  if (rawType) return ALLOWED_IMAGE_MIMES.has(rawType) ? rawType : "";
+  const m = String(file.name || "").match(/\.([a-z0-9]+)$/i);
+  return m ? (ALLOWED_IMAGE_EXT_TO_MIME[m[1].toLowerCase()] || "") : "";
+}
+function normalizeImageDataUrl(dataUrl, mime) {
+  if (typeof dataUrl !== "string" || !mime) return dataUrl;
+  if (/^data:image\//i.test(dataUrl)) return dataUrl;
+  const m = dataUrl.match(/^data:[^,]*;base64,([\s\S]*)$/i);
+  return m ? `data:${mime};base64,${m[1]}` : dataUrl;
+}
 function isImageFile(file) {
   if (!file) return false;
-  if (file.type && String(file.type).toLowerCase().startsWith("image/")) return true;
-  return IMAGE_EXT_RE.test(file.name || "");
+  const type = file.type ? String(file.type).trim().toLowerCase() : "";
+  if (type.startsWith("image/")) return true;
+  const name = file.name || "";
+  return IMAGE_EXT_RE.test(name) || UNSUPPORTED_IMAGE_EXT_RE.test(name);
 }
 function isVisionLoaded() {
   if (serverProps && typeof serverProps === "object") {
@@ -1332,10 +1361,14 @@ function setAttachError(msg, { dismissed = false, fromValidation = false } = {})
   if (el) el.classList.toggle("show", !!attachErr);
 }
 function validateStagedForSend() {
-  if (!staged.length) return "";
-  if (visionEnabled === false) return "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
-  const lim = visionLimits;
   const hist = historyImageStats();
+  if (visionEnabled === false && (staged.length > 0 || hist.count > 0)) {
+    return hist.count > 0 && !staged.length
+      ? "VISION DISABLED — THIS CHAT CONTAINS IMAGES BUT NO MMPROJ PROJECTOR IS LOADED ON SERVER"
+      : "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
+  }
+  if (!staged.length) return "";
+  const lim = visionLimits;
   const stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
   if (hist.count + staged.length > lim.max_images_per_request)
     return `IMAGE LIMIT EXCEEDED (${hist.count + staged.length} / ${lim.max_images_per_request} MAX PER REQUEST)`;
@@ -1361,8 +1394,11 @@ function syncComposerState() {
   } else {
     const blocked = validateStagedForSend();
     sendBtn.disabled = Boolean(blocked) || isOverflow();
-    if (blocked && !attachErr && !attachErrDismissed) setAttachError(blocked, { fromValidation: true });
-    else if (!blocked && attachErrFromValidation) setAttachError("");
+    if (blocked && (!attachErr || attachErrFromValidation) && !attachErrDismissed) {
+      if (attachErr !== blocked) setAttachError(blocked, { fromValidation: true });
+    } else if (!blocked && attachErrFromValidation) {
+      setAttachError("");
+    }
   }
 }
 function renderTray() {
@@ -1441,8 +1477,9 @@ async function addImageFiles(fileList) {
   const errs = [];
   for (const file of files) {
     const name = file.name || `paste-${nextImgId}.png`;
-    if (!file.type || !file.type.startsWith("image/")) {
-      errs.push(`UNSUPPORTED FILE: ${name}`);
+    const mime = resolveAllowedImageMime(file);
+    if (!mime) {
+      errs.push(`UNSUPPORTED IMAGE FORMAT: ${name} (ALLOWED: ${ALLOWED_IMAGE_LABELS})`);
       continue;
     }
     if (file.size > lim.max_image_bytes) {
@@ -1456,7 +1493,7 @@ async function addImageFiles(fileList) {
     }
     let dataUrl, dims;
     try {
-      dataUrl = await readFileAsDataUrl(file);
+      dataUrl = normalizeImageDataUrl(await readFileAsDataUrl(file), mime);
       if (!safeImageUrl(dataUrl)) throw new Error("invalid image data URL");
       dims = await decodeImageDims(dataUrl);
     } catch {
@@ -1481,7 +1518,7 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: CUMULATIVE ${fmtMp(hist.pixels + stagedPx + px)} MP EXCEEDS MAX ${fmtMp(lim.max_request_pixels)} MP`);
       continue;
     }
-    const candidate = { id: nextImgId++, name, type: file.type, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
+    const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
     const estBytes = estimateRequestBodyBytes(staged.concat([candidate]));
     if (estBytes > lim.max_body_bytes) {
       errs.push(`${name}: REQUEST BODY ${fmtBytes(estBytes)} EXCEEDS MAX ${fmtBytes(lim.max_body_bytes)}`);

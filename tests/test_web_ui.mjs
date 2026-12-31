@@ -449,6 +449,8 @@ function createHarness(initialMsgs = [], opts = {}) {
     AbortController,
     TextDecoder,
     TextEncoder,
+    FileReader: opts.FileReader,
+    Image: opts.Image,
     fetch: (...args) => fetchImpl(...args),
     console,
   });
@@ -456,7 +458,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1789,4 +1791,128 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const fileInputMatch = html.match(/<input id="file-input"[^>]*accept="([^"]+)"/);
+  assert.ok(fileInputMatch, "Expected #file-input accept attribute");
+  assert.equal(
+    fileInputMatch[1],
+    "image/png,image/jpeg,image/webp,image/gif,image/heic,image/bmp,.png,.jpg,.jpeg,.webp,.gif,.heic,.bmp"
+  );
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl || "data:application/octet-stream;base64,iVBORw0KGgo=";
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(val) {
+      this._src = val;
+      queueMicrotask(() => {
+        if (/^data:image\//i.test(val)) {
+          this.naturalWidth = 16;
+          this.naturalHeight = 12;
+          if (this.onload) this.onload();
+        } else if (this.onerror) {
+          this.onerror();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: MockImage });
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: true, modalities: { vision: true } }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+
+  // Unsupported formats must be rejected with allowed-formats error and never staged.
+  for (const bad of [
+    { name: "diagram.svg", type: "image/svg+xml", size: 64 },
+    { name: "photo.avif", type: "image/avif", size: 64 },
+    { name: "scan.tiff", type: "image/tiff", size: 64 },
+    { name: "photo.heif", type: "image/heif", size: 64 },
+    { name: "photo.avif", type: "", size: 64 },
+  ]) {
+    assert.equal(h.api.isImageFile(bad), true, `${bad.name} should route as an image file`);
+    await h.api.addImageFiles([bad]);
+    assert.equal(h.api.getStaged().length, 0, `${bad.name} must not be staged`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+    const errText = h.byId.get("attach-err-msg").textContent;
+    for (const fmt of ["PNG", "JPEG", "WebP", "GIF", "HEIC", "BMP"]) {
+      assert.ok(errText.includes(fmt), `Expected ${fmt} in error message: ${errText}`);
+    }
+  }
+
+  // Valid PNG with empty file.type resolves image/png, normalizes data URL, and stages one tile.
+  const emptyMimePng = {
+    name: "photo.png",
+    type: "",
+    size: 128,
+    _dataUrl: "data:application/octet-stream;base64,iVBORw0KGgo=",
+  };
+  assert.equal(h.api.isImageFile(emptyMimePng), true);
+  assert.equal(h.api.resolveAllowedImageMime(emptyMimePng), "image/png");
+  await h.api.addImageFiles([emptyMimePng]);
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.api.getStaged()[0].type, "image/png");
+  assert.equal(h.api.getStaged()[0].dataUrl, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.api.safeImageUrl(h.api.getStaged()[0].dataUrl), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false);
+});
+
+test("saved vision chat blocks submit when vision_loaded is false and clears on new text-only chat", async () => {
+  const savedImg = {
+    id: 1,
+    name: "photo.png",
+    type: "image/png",
+    bytes: 68,
+    width: 1,
+    height: 1,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Describe this", images: [savedImg] },
+    { role: "assistant", content: "A tiny pixel." },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  assert.equal(h.byId.get("send").disabled, true, "#send must be disabled when history has images and vision is off");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true, "#attach-err must show vision-disabled notice");
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // Attempting to submit must NOT append a user message or call /v1/chat/completions.
+  h.byId.get("input").value = "Follow-up question";
+  h.byId.get("composer").requestSubmit();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "Blocked submit must not add a user message");
+  assert.equal(chatCalls, 0, "Blocked submit must not call /v1/chat/completions");
+  assert.equal(h.byId.get("send").disabled, true);
+
+  // Starting a fresh text-only chat clears the alert and re-enables #send even with vision_loaded=false.
+  h.byId.get("newchat").click(); // arm confirmation
+  h.byId.get("newchat").click(); // confirm clear
+  assert.equal(h.api.getMsgs().length, 0);
+  assert.equal(h.byId.get("send").disabled, false, "#send must be enabled in a fresh text-only chat");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), false, "#attach-err must clear on fresh chat");
 });
