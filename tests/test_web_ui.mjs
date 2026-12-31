@@ -2192,6 +2192,425 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
 });
 
+test("inline edit preserves and deep-clones assistant tool_calls including tool-only turns with empty content", async () => {
+  const toolCalls = [
+    { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } },
+  ];
+  const h = createHarness([
+    { role: "user", content: "What is the weather?" },
+    { role: "assistant", content: "", tool_calls: toolCalls },
+  ]);
+
+  const origAssistant = h.api.getMsgs()[1];
+  assert.equal(origAssistant.role, "assistant");
+  assert.equal(origAssistant.content, "");
+  assert.equal(origAssistant.tool_calls.length, 1);
+
+  // Enter inline edit on the tool-only assistant message and save with empty content.
+  const editBtn = { dataset: { act: "edit", id: origAssistant.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  const ta1 = h.api.findInlineEditor(origAssistant.id);
+  assert.ok(ta1, "Expected inline editor textarea for assistant message");
+  ta1.value = "";
+  const saveBtn1 = { dataset: { act: "save-edit", id: origAssistant.id }, closest: () => saveBtn1 };
+  h.log.dispatchEvent({ type: "click", target: saveBtn1 });
+  await new Promise((r) => setImmediate(r));
+
+  const sibling1 = h.api.getMsgs()[1];
+  assert.notEqual(sibling1.id, origAssistant.id, "Empty-content save must succeed for tool-only assistant turn");
+  assert.equal(sibling1.content, "");
+  assert.deepEqual(JSON.parse(JSON.stringify(sibling1.tool_calls)), toolCalls);
+  assert.notStrictEqual(sibling1.tool_calls, origAssistant.tool_calls, "tool_calls array must be cloned");
+  assert.notStrictEqual(sibling1.tool_calls[0], origAssistant.tool_calls[0], "tool_call object must be cloned");
+  assert.notStrictEqual(sibling1.tool_calls[0].function, origAssistant.tool_calls[0].function, "nested function object must be cloned");
+
+  // Mutating original branch's tool_calls must not affect the new sibling branch.
+  origAssistant.tool_calls[0].function.arguments = '{"city":"NYC"}';
+  assert.equal(sibling1.tool_calls[0].function.arguments, '{"city":"SF"}');
+
+  // Editing with non-empty text also preserves tool_calls.
+  const editBtn2 = { dataset: { act: "edit", id: sibling1.id }, closest: () => editBtn2 };
+  h.log.dispatchEvent({ type: "click", target: editBtn2 });
+  const ta2 = h.api.findInlineEditor(sibling1.id);
+  ta2.value = "Checking forecast...";
+  const saveBtn2 = { dataset: { act: "save-edit", id: sibling1.id }, closest: () => saveBtn2 };
+  h.log.dispatchEvent({ type: "click", target: saveBtn2 });
+  await new Promise((r) => setImmediate(r));
+
+  const sibling2 = h.api.getMsgs()[1];
+  assert.notEqual(sibling2.id, sibling1.id);
+  assert.equal(sibling2.content, "Checking forecast...");
+  assert.deepEqual(JSON.parse(JSON.stringify(sibling2.tool_calls)), toolCalls);
+});
+
+test("SAVE & SEND, tool-submit, tool-continue-all, and tool-continue enforce overflow guards with includeDraft=false and submitChecking", async () => {
+  const h = createHarness([
+    { role: "user", content: "hi" },
+  ]);
+  let chatCalls = 0;
+  let tokenizePayloads = [];
+  let releaseTokenize = null;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      tokenizePayloads.push(body);
+      if (releaseTokenize) {
+        await new Promise((resolve) => {
+          const fn = releaseTokenize;
+          releaseTokenize = () => { fn(); resolve(); };
+        });
+      }
+      const totalChars = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count: totalChars, context_max: 100, remaining: Math.max(0, 100 - totalChars) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  // Unrelated overflowing composer draft must NOT block SAVE & SEND on a short edit.
+  h.byId.get("input").value = "d".repeat(250);
+  const u0 = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "short edit";
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Unrelated #input draft must not block SAVE & SEND");
+  assert.ok(tokenizePayloads.some((p) => p.messages.every((m) => !String(m.content).includes("dddddddd"))));
+
+  // Overflowing SAVE & SEND keeps the edited node saved but blocks generate().
+  const u1 = h.api.getMsgs()[0];
+  const editBtn2 = { dataset: { act: "edit", id: u1.id }, closest: () => editBtn2 };
+  h.log.dispatchEvent({ type: "click", target: editBtn2 });
+  const bigPrompt = "x".repeat(150);
+  h.api.findInlineEditor(u1.id).value = bigPrompt;
+  const saveSendBtn2 = { dataset: { act: "save-send", id: u1.id }, closest: () => saveSendBtn2 };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn2 });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing SAVE & SEND must not call /v1/chat/completions");
+  assert.equal(h.api.isOverflow(), true);
+  assert.equal(h.api.getMsgs()[0].content, bigPrompt, "Edited node must remain saved on overflow");
+
+  // Reset to a short conversation with tool_calls for tool-submit / tool-continue-all / tool-continue.
+  h.api.setMsgs([
+    { role: "user", content: "run tools" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  const aNode = h.api.getMsgs()[1];
+
+  // tool-submit with overflowing tool result keeps the saved tool node and skips generate().
+  h.api.toolDrafts[`${aNode.id}:c1`] = "t".repeat(150);
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: aNode.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing tool-submit must block generate()");
+  assert.equal(h.api.isOverflow(), true);
+  assert.equal(h.api.getMsgs().length, 3, "Tool node from tool-submit must remain saved");
+  assert.equal(h.api.getMsgs()[2].role, "tool");
+
+  // tool-continue on an already overflowing path must also block generate().
+  const toolContBtn = { dataset: { act: "tool-continue", id: aNode.id }, closest: () => toolContBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(chatCalls, 1, "Overflowing tool-continue must block generate()");
+
+  // tool-continue-all with overflowing tool results keeps saved tool nodes and blocks generate().
+  h.api.setMsgs([
+    { role: "user", content: "run tools" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  const aNode2 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode2.id}:c1`] = "a".repeat(60);
+  h.api.toolDrafts[`${aNode2.id}:c2`] = "b".repeat(60);
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: aNode2.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 1, "Overflowing tool-continue-all must block generate()");
+  assert.equal(h.api.getMsgs().length, 4, "Both tool nodes from tool-continue-all must remain saved");
+
+  // Concurrent tool-submit clicks while /v1/tokenize is pending must be guarded by submitChecking.
+  h.api.setMsgs([
+    { role: "user", content: "run tool" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }],
+    },
+  ]);
+  h.api.render();
+  const aNode3 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode3.id}:c1`] = "short";
+  let released = false;
+  releaseTokenize = () => { released = true; };
+  const submitBtnA = { dataset: { act: "tool-submit", id: aNode3.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? submitBtnA : null) };
+  h.log.dispatchEvent({ type: "click", target: submitBtnA });
+  // Second click before /v1/tokenize resolves should be ignored by submitChecking.
+  h.log.dispatchEvent({ type: "click", target: submitBtnA });
+  assert.equal(h.api.getMsgs().length, 3, "Concurrent tool-submit must not add duplicate tool node");
+  const doneFn = releaseTokenize;
+  releaseTokenize = null;
+  doneFn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(released, true);
+  assert.equal(chatCalls, 2, "Non-overflowing tool-submit should proceed even with overflowing #input draft");
+});
+
+test("vision validation blocks SAVE & SEND and tool-submit when history contains images and vision is disabled", async () => {
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 16, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "describe", images: [img] },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+    },
+  ]);
+  let chatCalls = 0;
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), false);
+
+  // tool-submit keeps tool node, shows attach-err, and skips generate().
+  const aNode = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${aNode.id}:c1`] = "result";
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: aNode.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "tool-submit must be blocked when history has images and vision is disabled");
+  assert.equal(h.api.getMsgs().length, 3, "Tool node must remain saved when vision guard blocks send");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"));
+
+  // SAVE & SEND on the image user message keeps the edited sibling, shows attach-err, and skips generate().
+  const uNode = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: uNode.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(uNode.id).value = "describe again";
+  const saveSendBtn = { dataset: { act: "save-send", id: uNode.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "SAVE & SEND must be blocked when history has images and vision is disabled");
+  assert.equal(h.api.getMsgs()[0].content, "describe again", "Edited user node must remain saved");
+  assert.equal(h.byId.get("attach-err").classList.contains("show"), true);
+});
+
+test("blocked SAVE & SEND still refreshes token budget for newly saved active path", async () => {
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 16, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "short", images: [img] },
+  ]);
+  let tokenizeCalls = 0;
+  let lastTokenizedContent = "";
+  let chatCalls = 0;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      tokenizeCalls++;
+      const body = JSON.parse(opts.body);
+      const first = body.messages && body.messages[0];
+      lastTokenizedContent = typeof first?.content === "string"
+        ? first.content
+        : (Array.isArray(first?.content) ? first.content.map((b) => b.text || "").join("") : "");
+      return { ok: true, json: async () => ({ count: lastTokenizedContent.length, context_max: 4096 }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  const beforeCalls = tokenizeCalls;
+
+  const uNode = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: uNode.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(uNode.id).value = "updated prompt after blocked save-send";
+  const saveSendBtn = { dataset: { act: "save-send", id: uNode.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatCalls, 0, "Vision-disabled guard must still block generate()");
+  assert.ok(tokenizeCalls > beforeCalls, "Blocked SAVE & SEND must still trigger scheduleBudget(true) to refresh budget");
+  assert.equal(lastTokenizedContent, "updated prompt after blocked save-send");
+  assert.equal(h.api.getBudgetState().count, "updated prompt after blocked save-send".length);
+});
+
+test("invalid tools JSON or schema blocks SAVE & SEND, tool-submit, and tool-continue-all before mutating tree", async () => {
+  const h = createHarness([
+    { role: "user", content: "original prompt" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+
+  let chatCalls = 0;
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  // Configure invalid tools JSON.
+  h.api.prefs.tools = "{invalid json";
+  h.api.renderToolsStatus();
+
+  const u0 = h.api.getMsgs()[0];
+  const a0 = h.api.getMsgs()[1];
+
+  // SAVE & SEND must NOT create a new sibling node when tools JSON is invalid.
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "mutated prompt";
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(Object.keys(h.api.getTree().nodes).length, 2, "SAVE & SEND must not mutate tree when tools JSON is invalid");
+  assert.equal(h.api.getMsgs()[0].content, "original prompt");
+  assert.equal(chatCalls, 0);
+
+  // tool-submit must NOT add a tool node or clear toolDrafts when tools JSON is invalid.
+  h.api.toolDrafts[`${a0.id}:c1`] = "draft1";
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: a0.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "tool-submit must not add tool node when tools JSON is invalid");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c1`], "draft1", "tool-submit must preserve tool draft when blocked pre-mutation");
+
+  // Fix tools JSON, break JSON schema, and verify tool-continue-all does NOT mutate tree.
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{not valid schema";
+  h.api.updateSchemaUI();
+  h.api.toolDrafts[`${a0.id}:c2`] = "draft2";
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: a0.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getMsgs().length, 2, "tool-continue-all must not add tool nodes when schema is invalid");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c1`], "draft1");
+  assert.equal(h.api.toolDrafts[`${a0.id}:c2`], "draft2");
+  assert.equal(chatCalls, 0);
+});
+
+test("copy handler copies full serialized user prompt including text attachments", async () => {
+  const toolCalls = [{ id: "call_1", type: "function", function: { name: "ping", arguments: "{}" } }];
+  const h = createHarness([
+    {
+      role: "user",
+      content: "",
+      attachments: [{ name: "only.txt", size: 11, text: "hello world" }],
+    },
+    {
+      role: "user",
+      content: "Please review",
+      attachments: [{ name: "app.js", size: 12, text: "const x = 1;" }],
+    },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: toolCalls,
+    },
+    {
+      role: "tool",
+      tool_call_id: "call_1",
+      content: '{"ok":true}',
+    },
+  ]);
+
+  const path = h.api.getMsgs();
+
+  // Attachment-only user message copies formatted attachment block (not empty string).
+  const copy0 = { dataset: { act: "copy", id: path[0].id }, textContent: "COPY", closest: () => copy0 };
+  h.log.dispatchEvent({ type: "click", target: copy0 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[0], "### File: only.txt\n```txt\nhello world\n```");
+
+  // User message with attachment + text copies both via serializeUserText.
+  const copy1 = { dataset: { act: "copy", id: path[1].id }, textContent: "COPY", closest: () => copy1 };
+  h.log.dispatchEvent({ type: "click", target: copy1 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[1], "### File: app.js\n```js\nconst x = 1;\n```\n\nPlease review");
+
+  // Assistant tool-only message keeps JSON tool_calls fallback.
+  const copy2 = { dataset: { act: "copy", id: path[2].id }, textContent: "COPY", closest: () => copy2 };
+  h.log.dispatchEvent({ type: "click", target: copy2 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[2], JSON.stringify(toolCalls, null, 2));
+
+  // Tool message keeps raw content.
+  const copy3 = { dataset: { act: "copy", id: path[3].id }, textContent: "COPY", closest: () => copy3 };
+  h.log.dispatchEvent({ type: "click", target: copy3 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.copied[3], '{"ok":true}');
+});
+
 test("streaming freezes completed markdown blocks with stable DOM identity and flattens tail on finalization", () => {
   const h = createHarness();
   const a = h.api.addNode(null, { role: "assistant", content: "", reasoning: "" });
