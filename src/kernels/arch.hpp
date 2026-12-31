@@ -8,11 +8,9 @@
 
 namespace ms::arch {
 
-constexpr int kDim = 5120, kHc = 4, kHcDim = 20480, kMix = 24;
+constexpr int kDim = 5120, kMix = 24;
 constexpr int kExperts = 384, kTopK = 6;
 constexpr int kVocab = 129280;
-constexpr int kEngramRows = 24, kEngramRowVals = 256, kEngramRowBytes = 144, kEngramKv = 25600;
-constexpr int kEmbedRowBytes = 4200;   // Q6_K row of 5120
 constexpr float kNormEps = 1e-20f, kHcEps = 1e-6f, kRouteScale = 1.5f, kEngramClamp = 1e-6f;
 constexpr int kSinkhornIters = 20;
 constexpr int kSampleK = 64;           // top-k returned by encode_topk (max)
@@ -64,7 +62,8 @@ struct HcStep {
   Buffer fn, scale, base;      // hc_*_fn [24][20480], hc_*_scale [3], hc_*_base [24] (fn empty: no mixes)
   Buffer mix_out;              // [n][24], must not alias mix_prev
   Buffer norm_w;               // [5120]
-  Buffer x_out;                // [n][5120] (empty: no hc_pre / RMSNorm)
+  Buffer x_out;                // [n][5120] F32 (empty: no FP32 hc_pre / RMSNorm write)
+  Buffer x_out16;              // [n][5120] F16 (optional, prefill arch_hc_post_pre_n_f16 only)
   int n = 1;
   int row_splits = 0;          // decode fused step: threadgroups per dim chunk (0 = Options::hc_row_splits). Needs
                                // h_out != h_in when there is an x_sub (falls back to 1 otherwise). Bit-identical.
@@ -138,8 +137,8 @@ uint32_t sample_top_p(const float* vals, const uint32_t* ids, int k, float lse, 
                       double u);
 
 // ---------------- rmsnorm ----------------
-// y = x * rsqrt(mean(x^2) + eps) * w (w empty: no weight). Strides in floats (0 = dim). y may alias x.
+// y = x * rsqrt(mean(x^2) + eps) * w (w empty: no weight). Strides in elements (0 = dim). y may alias x when !out_f16.
 void encode_rmsnorm(Enc& e, Buffer x, Buffer w, Buffer y, int rows, int dim, float eps, int in_stride = 0,
-                    int out_stride = 0);
+                    int out_stride = 0, bool out_f16 = false);
 
 }  // namespace ms::arch

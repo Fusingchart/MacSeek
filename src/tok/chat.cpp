@@ -4,6 +4,7 @@
 #include <deque>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ms::chat {
@@ -180,6 +181,9 @@ Value text_block(const std::string& t) {
 std::vector<Value> merge_tool_messages(Value&& messages) {
   std::vector<Value> merged;
   merged.reserve(messages.arr().size());
+  bool back_is_mergeable_user = false;
+  bool back_has_task = false;
+  Value* back_blocks = nullptr;
   for (Value& m0 : messages.arr()) {
     if (!m0.is_object()) throw Err("message must be an object");
     if (!m0["tools"].is_null() && !m0["tools"].is_array()) throw Err("tools must be an array");
@@ -205,8 +209,8 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
       Value* tcid_ptr = msg.find("tool_call_id");
       tb.set("tool_use_id", tcid_ptr ? std::move(*tcid_ptr) : Value(""));
       tb.set("content", std::move(content));
-      if (!merged.empty() && role_of(merged.back()) == "user" && merged.back().has("content_blocks")) {
-        merged.back().find("content_blocks")->push_back(std::move(tb));
+      if (back_is_mergeable_user) {
+        back_blocks->push_back(std::move(tb));
       } else {
         Value u = Value::object();
         u.set("role", Value("user"));
@@ -214,6 +218,9 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
         blocks.push_back(std::move(tb));
         u.set("content_blocks", std::move(blocks));
         merged.push_back(std::move(u));
+        back_is_mergeable_user = true;
+        back_has_task = false;
+        back_blocks = merged.back().find("content_blocks");
       }
     } else if (role == "user") {
       Value* cb_ptr = msg.find("content_blocks");
@@ -232,16 +239,20 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
       }
       for (const Value& b : blocks.arr())
         if (!b.is_object()) throw Err("content block must be an object");
-      if (!merged.empty() && role_of(merged.back()) == "user" && merged.back().has("content_blocks") &&
-          merged.back()["task"].is_null()) {
-        Value* dst = merged.back().find("content_blocks");
-        for (Value& b : blocks.arr()) dst->push_back(std::move(b));
+      if (back_is_mergeable_user && !back_has_task) {
+        for (Value& b : blocks.arr()) back_blocks->push_back(std::move(b));
       } else {
         msg.set("content_blocks", std::move(blocks));
         merged.push_back(std::move(msg));
+        back_is_mergeable_user = true;
+        back_has_task = !merged.back()["task"].is_null();
+        back_blocks = merged.back().find("content_blocks");
       }
     } else {
       merged.push_back(std::move(msg));
+      back_is_mergeable_user = false;
+      back_has_task = false;
+      back_blocks = nullptr;
     }
   }
   return merged;
@@ -275,10 +286,9 @@ void sort_tool_results(std::vector<Value>& msgs) {
         }
       }
     } else if (role == "user") {
-      const Value& cb = m["content_blocks"];
-      if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
-      if (cb.is_array() && !cb.arr().empty()) {
-        Value* blocks = m.find("content_blocks");
+      Value* blocks = m.find("content_blocks");
+      if (blocks && !blocks->is_null() && !blocks->is_array()) throw Err("content_blocks must be an array");
+      if (blocks && blocks->is_array() && !blocks->arr().empty()) {
         auto& arr = blocks->arr();
         std::vector<size_t> tool_pos;
         for (size_t i = 0; i < arr.size(); i++) {
@@ -289,21 +299,22 @@ void sort_tool_results(std::vector<Value>& msgs) {
           if (is_tr) tool_pos.push_back(i);
         }
         if (tool_pos.size() > 1 && !order.empty()) {
-          auto key = [&](const Value& b) -> int {
-            const Value& idv = b["tool_use_id"];
-            if (idv.is_string()) {
-              auto it = order.find(std::string_view(idv.str()));
-              return it != order.end() ? it->second : 0;
-            }
-            std::string s = str_of(idv);
-            auto it = order.find(std::string_view(s));
-            return it != order.end() ? it->second : 0;
-          };
           std::vector<std::pair<int, Value>> tool_blocks;
           tool_blocks.reserve(tool_pos.size());
           for (size_t pos : tool_pos) {
             Value& b = arr[pos];
-            tool_blocks.emplace_back(key(b), std::move(b));
+            int k = 0;
+            if (const Value* uid = b.find("tool_use_id")) {
+              if (uid->is_string()) {
+                auto it = order.find(std::string_view(uid->str()));
+                if (it != order.end()) k = it->second;
+              } else if (!uid->is_null()) {
+                std::string s = str_of(*uid);
+                auto it = order.find(std::string_view(s));
+                if (it != order.end()) k = it->second;
+              }
+            }
+            tool_blocks.emplace_back(k, std::move(b));
           }
           std::stable_sort(tool_blocks.begin(), tool_blocks.end(),
                            [](const auto& a, const auto& b) { return a.first < b.first; });
