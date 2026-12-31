@@ -104,7 +104,6 @@ class Model {
   const Config& config() const { return cfg_; }
   const VisionEncoder* vision() const { return vision_.get(); }
   VisionEncoder* vision() { return vision_.get(); }
-  bool attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err = nullptr);
   int pos() const { return pos_; }
   void reset();
 
