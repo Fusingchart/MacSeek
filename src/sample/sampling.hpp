@@ -42,7 +42,8 @@ bool try_sample_from_topk(const ds41::TopKOut& tk, int vocab, const server::GenP
 int32_t sample_logits_cpu(const float* lg, int vocab, const server::GenParams& p,
                           std::mt19937_64& rng,
                           std::vector<std::pair<float, int32_t>>& cand,
-                          std::vector<float>& probs);
+                          std::vector<float>& probs,
+                          std::vector<double>* pr_scratch = nullptr);
 
 // Stateful CPU token sampler with O(1) incremental repetition/presence/frequency penalty tracking
 // backed by exact full-vocabulary sample_logits_cpu().
@@ -77,6 +78,7 @@ class CpuSampler {
   // Reusable scratch buffers to avoid per-token heap allocations.
   std::vector<std::pair<float, int32_t>> cand_;
   std::vector<float> probs_;
+  std::vector<double> pr_;
 
   // Incremental repetition-penalty window tracking (flat vocab-sized arrays + dense active list).
   std::vector<uint32_t> rep_cnt_;
