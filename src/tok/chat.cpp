@@ -1,6 +1,7 @@
 #include "tok/chat.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -30,6 +31,23 @@ std::string str_of(const Value& v) {
 }
 
 bool contains(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
+
+bool value_contains_token(const Value& v, std::string_view tok) {
+  if (v.is_string()) return v.str().find(tok) != std::string::npos;
+  if (v.is_array()) {
+    for (const Value& el : v.arr())
+      if (value_contains_token(el, tok)) return true;
+    return false;
+  }
+  if (v.is_object()) {
+    for (const auto& [k, val] : v.obj()) {
+      if (k.find(tok) != std::string::npos) return true;
+      if (value_contains_token(val, tok)) return true;
+    }
+    return false;
+  }
+  return false;
+}
 
 std::string join(const std::vector<std::string>& parts, const char* sep) {
   std::string out;
@@ -160,27 +178,37 @@ Value text_block(const std::string& t) {
   return b;
 }
 
-std::vector<Value> merge_tool_messages(const Value& messages) {
+std::vector<Value> merge_tool_messages(Value&& messages) {
   std::vector<Value> merged;
+  merged.reserve(messages.arr().size());
   bool back_is_mergeable_user = false;
   bool back_has_task = false;
   Value* back_blocks = nullptr;
-  for (const Value& m0 : messages.arr()) {
+  for (Value& m0 : messages.arr()) {
     if (!m0.is_object()) throw Err("message must be an object");
     if (!m0["tools"].is_null() && !m0["tools"].is_array()) throw Err("tools must be an array");
     if (!m0["tool_calls"].is_null() && !m0["tool_calls"].is_array()) throw Err("tool_calls must be an array");
     if (!m0["content_blocks"].is_null() && !m0["content_blocks"].is_array())
       throw Err("content_blocks must be an array");
-    Value msg = m0;
+    Value msg = std::move(m0);
     const std::string role = role_of(msg);
     if (role == "tool") {
-      Value content = msg.has("content") ? msg["content"] : Value("");
-      const Value& cb = msg["content_blocks"];
-      if (cb.is_array() && !cb.arr().empty() && !msg["content"].is_string()) content = cb;
+      Value* cb_ptr = msg.find("content_blocks");
+      Value* content_ptr = msg.find("content");
+      const bool content_is_str = content_ptr && content_ptr->is_string();
+      Value content;
+      if (cb_ptr && cb_ptr->is_array() && !cb_ptr->arr().empty() && !content_is_str) {
+        content = std::move(*cb_ptr);
+      } else if (content_ptr) {
+        content = std::move(*content_ptr);
+      } else {
+        content = Value("");
+      }
       Value tb = Value::object();
       tb.set("type", Value("tool_result"));
-      tb.set("tool_use_id", msg.has("tool_call_id") ? msg["tool_call_id"] : Value(""));
-      tb.set("content", content);
+      Value* tcid_ptr = msg.find("tool_call_id");
+      tb.set("tool_use_id", tcid_ptr ? std::move(*tcid_ptr) : Value(""));
+      tb.set("content", std::move(content));
       if (back_is_mergeable_user) {
         back_blocks->push_back(std::move(tb));
       } else {
@@ -195,13 +223,18 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
         back_blocks = merged.back().find("content_blocks");
       }
     } else if (role == "user") {
-      Value blocks = msg["content_blocks"];
-      if (blocks.is_null()) {
-        Value content = msg.has("content") ? msg["content"] : Value("");
-        if (content.is_array()) blocks = content;
-        else {
+      Value* cb_ptr = msg.find("content_blocks");
+      Value blocks;
+      if (cb_ptr && !cb_ptr->is_null()) {
+        blocks = std::move(*cb_ptr);
+      } else {
+        Value* content_ptr = msg.find("content");
+        if (content_ptr && content_ptr->is_array()) {
+          blocks = std::move(*content_ptr);
+          if (!blocks.arr().empty()) msg.erase("content");
+        } else {
           blocks = Value::array();
-          blocks.push_back(text_block(str_of(content)));
+          blocks.push_back(text_block(content_ptr ? str_of(*content_ptr) : ""));
         }
       }
       for (const Value& b : blocks.arr())
@@ -226,21 +259,29 @@ std::vector<Value> merge_tool_messages(const Value& messages) {
 }
 
 void sort_tool_results(std::vector<Value>& msgs) {
-  std::unordered_map<std::string, int> order;  // last assistant's tool_call ids (last-wins)
+  std::unordered_map<std::string_view, int> order;  // last assistant's tool_call ids (last duplicate wins)
+  std::deque<std::string> owned_ids;                // backing storage for rare non-string IDs
+  auto id_view = [&](const Value& v) -> std::string_view {
+    if (v.is_string()) return v.str();
+    if (v.is_null()) return {};
+    owned_ids.push_back(v.dump());
+    return owned_ids.back();
+  };
   for (Value& m : msgs) {
-    const std::string role = role_of(m);
+    const std::string& role = role_of(m);
     if (role == "assistant") {
       const Value& tcs = m["tool_calls"];
       if (!tcs.is_null() && !tcs.is_array()) throw Err("tool_calls must be an array");
       if (tcs.is_array() && !tcs.arr().empty()) {
         order.clear();
+        owned_ids.clear();
         order.reserve(tcs.arr().size());
         int idx = 0;
         for (const Value& tc : tcs.arr()) {
           if (!tc.is_object()) throw Err("tool_call must be an object");
-          std::string id = str_of(tc["id"]);
-          if (id.empty()) id = str_of(tc["function"]["id"]);
-          if (!id.empty()) order[std::move(id)] = idx;
+          std::string_view id = id_view(tc["id"]);
+          if (id.empty()) id = id_view(tc["function"]["id"]);
+          if (!id.empty()) order[id] = idx;
           idx++;
         }
       }
@@ -253,29 +294,32 @@ void sort_tool_results(std::vector<Value>& msgs) {
         for (size_t i = 0; i < arr.size(); i++) {
           const Value& b = arr[i];
           if (!b.is_object()) throw Err("content block must be an object");
-          if (str_of(b["type"]) == "tool_result") tool_pos.push_back(i);
+          const Value& tv = b["type"];
+          const bool is_tr = tv.is_string() ? (tv.str() == "tool_result") : (str_of(tv) == "tool_result");
+          if (is_tr) tool_pos.push_back(i);
         }
         if (tool_pos.size() > 1 && !order.empty()) {
-          std::vector<std::pair<int, Value>> keyed;
-          keyed.reserve(tool_pos.size());
+          std::vector<std::pair<int, Value>> tool_blocks;
+          tool_blocks.reserve(tool_pos.size());
           for (size_t pos : tool_pos) {
             Value& b = arr[pos];
             int k = 0;
             if (const Value* uid = b.find("tool_use_id")) {
               if (uid->is_string()) {
-                auto it = order.find(uid->str());
+                auto it = order.find(std::string_view(uid->str()));
                 if (it != order.end()) k = it->second;
               } else if (!uid->is_null()) {
-                auto it = order.find(str_of(*uid));
+                std::string s = str_of(*uid);
+                auto it = order.find(std::string_view(s));
                 if (it != order.end()) k = it->second;
               }
             }
-            keyed.emplace_back(k, std::move(b));
+            tool_blocks.emplace_back(k, std::move(b));
           }
-          std::stable_sort(keyed.begin(), keyed.end(),
+          std::stable_sort(tool_blocks.begin(), tool_blocks.end(),
                            [](const auto& a, const auto& b) { return a.first < b.first; });
           for (size_t i = 0; i < tool_pos.size(); i++) {
-            arr[tool_pos[i]] = std::move(keyed[i].second);
+            arr[tool_pos[i]] = std::move(tool_blocks[i].second);
           }
         }
       }
@@ -283,52 +327,44 @@ void sort_tool_results(std::vector<Value>& msgs) {
   }
 }
 
-Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out, int depth = 0) {
+void process_image_blocks(Value& blocks, std::vector<Value>* imgs_out, int depth = 0) {
   if (!blocks.is_array()) throw Err("content_blocks must be an array");
   if (depth > kMaxBlockDepth) throw Err("content_blocks nesting too deep");
-  Value out = Value::array();
-  for (const Value& b : blocks.arr()) {
+  for (Value& b : blocks.arr()) {
     if (!b.is_object()) throw Err("content block must be an object");
-    std::string type = str_of(b["type"]);
+    const Value& tv = b["type"];
+    const std::string type = tv.is_string() ? tv.str() : str_of(tv);
     if (contains(type, kImage))
       throw Err("Content block type contains image special token <｜deepseek_image｜>.");
     if (type == "image" || type == "image_url") {
-      if (imgs_out) imgs_out->push_back(b);
-      out.push_back(text_block(kImage));
+      if (imgs_out) imgs_out->push_back(std::move(b));
+      b = text_block(kImage);
     } else if (type == "tool_result") {
-      if (b["content"].is_array()) {
-        Value nb = b;
-        nb.set("content", process_image_blocks(b["content"], imgs_out, depth + 1));
-        out.push_back(std::move(nb));
-      } else {
-        if (contains(str_of(b["content"]), kImage))
-          throw Err("tool_result content contains image special token <｜deepseek_image｜>.");
-        out.push_back(b);
+      if (Value* c = b.find("content"); c && c->is_array()) {
+        process_image_blocks(*c, imgs_out, depth + 1);
+      } else if (c && value_contains_token(*c, kImage)) {
+        throw Err("tool_result content contains image special token <｜deepseek_image｜>.");
       }
     } else if (type == "text") {
-      if (contains(str_of(b["text"]), kImage))
+      if (value_contains_token(b["text"], kImage))
         throw Err("Text block contains image placeholder. Images should be separate content blocks.");
-      out.push_back(b);
-    } else {
-      out.push_back(b);
     }
   }
-  return out;
 }
 
 void validate_no_image_tokens(const Value& m) {
   if (!m.is_object()) return;
   const Value& content = m["content"];
-  if (!content.is_null() && !content.is_array() && contains(str_of(content), kImage))
+  if (!content.is_null() && !content.is_array() && value_contains_token(content, kImage))
     throw Err("Message content contains image special token <｜deepseek_image｜>. Images should be image blocks.");
   for (const char* k : {"reasoning_content", "thinking"}) {
     const Value& v = m[k];
-    if (!v.is_null() && contains(str_of(v), kImage))
+    if (!v.is_null() && value_contains_token(v, kImage))
       throw Err("reasoning_content contains image special token");
   }
   for (const char* k : {"tools", "response_format", "tool_calls"}) {
     const Value& v = m[k];
-    if (!v.is_null() && contains(v.dump(), kImage))
+    if (!v.is_null() && value_contains_token(v, kImage))
       throw Err(std::string(k) + " contains image special token <｜deepseek_image｜>.");
   }
 }
@@ -336,18 +372,18 @@ void validate_no_image_tokens(const Value& m) {
 void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_out) {
   if (imgs_out) imgs_out->clear();
   for (Value& m : msgs) {
-    validate_no_image_tokens(m);
-    if (m["content"].is_array() && !m.has("content_blocks")) {
-      m.set("content_blocks", m["content"]);
+    if (Value* c = m.find("content"); c && c->is_array() && !m.has("content_blocks")) {
+      Value moved = std::move(*c);
       m.erase("content");
+      m.set("content_blocks", std::move(moved));
     }
-    const Value& cb = m["content_blocks"];
-    if (!cb.is_null() && !cb.is_array()) throw Err("content_blocks must be an array");
-    if (cb.is_array() && !cb.arr().empty()) {
-      m.set("content_blocks", process_image_blocks(cb, imgs_out));
+    Value* cb = m.find("content_blocks");
+    if (cb && !cb->is_null() && !cb->is_array()) throw Err("content_blocks must be an array");
+    if (cb && cb->is_array() && !cb->arr().empty()) {
+      process_image_blocks(*cb, imgs_out);
       if (!m["content"].is_string()) {
         std::vector<std::string> texts;
-        for (const Value& b : m["content_blocks"].arr())
+        for (const Value& b : cb->arr())
           if (b.is_object() && str_of(b["type"]) == "text") texts.push_back(str_of(b["text"]));
         m.set("content", Value(join(texts, "\n\n")));
       }
@@ -497,22 +533,43 @@ std::string render_message(size_t index, const std::vector<Value>& msgs, int las
   return prompt;
 }
 
-std::vector<Value> drop_thinking_messages(const std::vector<Value>& msgs) {
+void drop_thinking_messages(std::vector<Value>& msgs) {
   const int last_user = find_last_user_index(msgs);
-  std::vector<Value> out;
+  size_t w = 0;
   for (size_t i = 0; i < msgs.size(); i++) {
     const std::string& role = role_of(msgs[i]);
     if (role == "user" || role == "system" || role == "tool" || role == "latest_reminder" ||
         role == "direct_search_results" || (int)i >= last_user) {
-      out.push_back(msgs[i]);
+      if (w != i) msgs[w] = std::move(msgs[i]);
+      w++;
     } else if (role == "assistant") {
-      Value m = msgs[i];
-      m.erase("reasoning_content");
-      m.erase("thinking");
-      out.push_back(std::move(m));
+      msgs[i].erase("reasoning_content");
+      msgs[i].erase("thinking");
+      if (w != i) msgs[w] = std::move(msgs[i]);
+      w++;
     }
   }
-  return out;
+  msgs.resize(w);
+}
+
+Options resolve_request_options(const Value& body) {
+  Options opt;
+  const Value& kw = body["chat_template_kwargs"];
+  auto get = [&](const char* k) -> const Value& {
+    const Value& v = kw[k];
+    return v.is_null() ? body[k] : v;
+  };
+  const Value& tm = get("thinking_mode");
+  const Value& et = get("enable_thinking");
+  const Value& th = get("thinking");
+  opt.reasoning_effort = get("reasoning_effort");
+  if (tm.is_string()) opt.thinking_mode = tm.str();
+  else if (et.is_bool()) opt.thinking_mode = et.as_bool() ? "thinking" : "chat";
+  else if (th.is_bool()) opt.thinking_mode = th.as_bool() ? "thinking" : "chat";
+  else if (opt.reasoning_effort.is_string() && opt.reasoning_effort.str() == "none") opt.thinking_mode = "chat";
+  if (get("drop_thinking").is_bool()) opt.drop_thinking = get("drop_thinking").as_bool();
+  if (get("add_generation_prompt").is_bool()) opt.add_generation_prompt = get("add_generation_prompt").as_bool();
+  return opt;
 }
 
 }  // namespace
@@ -534,14 +591,14 @@ int effort_budget(const Value& e) {
   return -1;
 }
 
-bool format(const Value& messages, const Value& tools, const Value& response_format, const Options& opt,
+bool format(Value&& messages, Value&& tools, Value&& response_format, const Options& opt,
             std::string& out, std::string* err, std::vector<Value>* images_out) {
   try {
     if (!messages.is_array()) throw Err("messages must be an array");
     if (!tools.is_null() && !tools.is_array()) throw Err("tools must be an array");
-    if (!tools.is_null() && contains(tools.dump(), kImage))
+    if (!tools.is_null() && value_contains_token(tools, kImage))
       throw Err("tools contains image special token <｜deepseek_image｜>.");
-    if (!response_format.is_null() && contains(response_format.dump(), kImage))
+    if (!response_format.is_null() && value_contains_token(response_format, kImage))
       throw Err("response_format contains image special token <｜deepseek_image｜>.");
     if (opt.thinking_mode != "thinking" && opt.thinking_mode != "chat")
       throw Err("Invalid thinking_mode `" + opt.thinking_mode + "`, should be \"chat\" or \"thinking\"");
@@ -552,7 +609,7 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
     const bool thinking = opt.thinking_mode == "thinking";
 
     for (const Value& m : messages.arr()) validate_no_image_tokens(m);
-    std::vector<Value> msgs = merge_tool_messages(messages);
+    std::vector<Value> msgs = merge_tool_messages(std::move(messages));
     // top-level tools / response_format -> leading system message (GGUF template behaviour)
     const bool has_tools = tools.is_array() && !tools.arr().empty();
     if (has_tools || response_format.truthy()) {
@@ -563,9 +620,9 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
         msgs.insert(msgs.begin(), std::move(sys));
       }
       if (has_tools && !(msgs[0]["tools"].is_array() && !msgs[0]["tools"].arr().empty()))
-        msgs[0].set("tools", tools);
+        msgs[0].set("tools", std::move(tools));
       if (response_format.truthy() && !msgs[0]["response_format"].truthy())
-        msgs[0].set("response_format", response_format);
+        msgs[0].set("response_format", std::move(response_format));
     }
     sort_tool_results(msgs);
     process_image_messages(msgs, images_out);
@@ -575,7 +632,7 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
     bool drop = opt.drop_thinking;
     for (const Value& m : msgs)
       if (m["tools"].is_array() && !m["tools"].arr().empty()) drop = false;
-    if (thinking && drop) msgs = drop_thinking_messages(msgs);
+    if (thinking && drop) drop_thinking_messages(msgs);
     const int last_user = find_last_user_index(msgs);
     for (size_t i = 0; i < msgs.size(); i++)
       out += render_message(i, msgs, last_user, thinking, drop, budget, opt.add_generation_prompt);
@@ -586,26 +643,33 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
   }
 }
 
+bool format(const Value& messages, const Value& tools, const Value& response_format, const Options& opt,
+            std::string& out, std::string* err, std::vector<Value>* images_out) {
+  Value m = messages;
+  Value t = tools;
+  Value rf = response_format;
+  return format(std::move(m), std::move(t), std::move(rf), opt, out, err, images_out);
+}
+
 bool format_request(const Value& body, std::string& out, std::string* err, Options* resolved,
                     std::vector<Value>* images_out) {
-  Options opt;
-  const Value& kw = body["chat_template_kwargs"];
-  auto get = [&](const char* k) -> const Value& {
-    const Value& v = kw[k];
-    return v.is_null() ? body[k] : v;
-  };
-  const Value& tm = get("thinking_mode");
-  const Value& et = get("enable_thinking");
-  const Value& th = get("thinking");
-  opt.reasoning_effort = get("reasoning_effort");
-  if (tm.is_string()) opt.thinking_mode = tm.str();
-  else if (et.is_bool()) opt.thinking_mode = et.as_bool() ? "thinking" : "chat";
-  else if (th.is_bool()) opt.thinking_mode = th.as_bool() ? "thinking" : "chat";
-  else if (opt.reasoning_effort.is_string() && opt.reasoning_effort.str() == "none") opt.thinking_mode = "chat";
-  if (get("drop_thinking").is_bool()) opt.drop_thinking = get("drop_thinking").as_bool();
-  if (get("add_generation_prompt").is_bool()) opt.add_generation_prompt = get("add_generation_prompt").as_bool();
+  Options opt = resolve_request_options(body);
   if (resolved) *resolved = opt;
   return format(body["messages"], body["tools"], body["response_format"], opt, out, err, images_out);
+}
+
+bool format_request(Value&& body, std::string& out, std::string* err, Options* resolved,
+                    std::vector<Value>* images_out) {
+  Options opt = resolve_request_options(body);
+  if (resolved) *resolved = opt;
+  auto take = [&](std::string_view k) -> Value {
+    if (Value* p = body.find(k)) return std::move(*p);
+    return Value();
+  };
+  Value messages = take("messages");
+  Value tools = take("tools");
+  Value response_format = take("response_format");
+  return format(std::move(messages), std::move(tools), std::move(response_format), opt, out, err, images_out);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
