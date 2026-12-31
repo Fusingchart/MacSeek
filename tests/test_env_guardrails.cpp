@@ -210,16 +210,16 @@ void test_core_roofline_flags() {
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
 
-  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 1 = enabled, 0 = 64-key fallback)
+  // MACSEEK_IDX_DEC_LIST_OPT (attn.mm: default 0 = 64-key baseline, 1 = opt-in 32-key aliased scorer)
   {
     ScopedEnv g("MACSEEK_IDX_DEC_LIST_OPT", nullptr);
-    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0, "MACSEEK_IDX_DEC_LIST_OPT default 1");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT default 0");
 
     ScopedEnv o0("MACSEEK_IDX_DEC_LIST_OPT", "0");
-    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 disables opt");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) == 0, "MACSEEK_IDX_DEC_LIST_OPT=0 baseline");
 
     ScopedEnv o1("MACSEEK_IDX_DEC_LIST_OPT", "1");
-    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
+    CHECK(ms::env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0, "MACSEEK_IDX_DEC_LIST_OPT=1 enables opt");
   }
 
   // Startup optimization flags: MACSEEK_SETTLE_ADAPTIVE (default 1), MACSEEK_FUSED_ROUTER_INIT (default 1),

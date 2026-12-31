@@ -31,7 +31,7 @@ struct Options {
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
-  bool dec_list_opt = true;    // 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline).
+  bool dec_list_opt = false;   // opt-in 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline, 1: opt-in).
                                // env MACSEEK_IDX_DEC_LIST_OPT
   int dec_cand_cap = 32768;    // candidate capacity of the decode compaction (overflow -> exact fallback)
   bool pf_cand_union = true;  // prefill layers 24..36 score only the per-tile union of candidate blocks (0: dense

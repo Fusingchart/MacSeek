@@ -46,7 +46,7 @@ Options Options::from_env() {
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
-  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0;
+  o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 0) != 0;
   o.pf_cand_union = env_int("MACSEEK_ATTN_PF_UNION", 1) != 0;
   o.pf_mpp = env_int("MACSEEK_ATTN_PF_MPP", 1) != 0;
   o.dec_mpp = env_int("MACSEEK_ATTN_DEC_MPP", 0) != 0;

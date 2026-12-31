@@ -625,10 +625,13 @@ kernel void attn_topk_finalize(device const int* Ri [[buffer(0)]], device const 
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// Decode fast path: tensor-op scoring (M = 32 heads, N = 64 keys, K = 128) + 4096-bin histogram of the top 12 key bits,
-// then a grid-wide compaction and a small final select (attn_topk_compact / attn_topk_final).
+// Decode fast path: tensor-op scoring (M = 32 heads, N = 64 keys for dec2/dec2_list or N = 32 keys for
+// dec2_list_opt, K = 128) + 4096-bin histogram of the top 12 key bits, then a grid-wide compaction and a small final
+// select (attn_topk_compact / attn_topk_final).
 struct AttnIdxDec2Args {
-  int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows;
+  int pos, len, nvirt, actq;
+  int tiles_per_tg;  // tiles per threadgroup: 64-key tiles in dec2/dec2_list, 32-key tiles in dec2_list_opt
+  int cand_src, krows;
 };
 // SIMD-ballot zero-coalesced accumulation into a 4096-bin histogram.
 inline void attn_hist_add_score(device atomic_uint* hist, float sc, bool valid, ushort t) {
@@ -1227,9 +1230,9 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
   }
 }
 
-// Optimized decode candidate-list scorer (layers 24..36): 32-key tiles with aliased Kg/T union
-// (Qs 8192 B + max(Kg 8192 B, T 4224 B) + ws 128 B = 16,512 B TG SRAM, 2x occupancy),
-// stride-33 T (conflict-free), and cached scaled weights ws[ATTN_IH].
+// Optimized decode candidate-list scorer (layers 24..36): 32-key tiles (4 blocks; grid
+// ceil(ceil(nvirt/32)/tiles_per_tg), 128 threads) with aliased Kg/T union (Qs 8192 B + max(Kg 8192 B, T 4224 B) +
+// ws 128 B = 16,512 B TG SRAM, 2x occupancy), stride-33 T (conflict-free), and cached scaled weights ws[ATTN_IH].
 kernel void attn_idx_score_dec2_list_opt(device const float* qraw [[buffer(0)]], device const float* wraw [[buffer(1)]],
                                          device const float2* tab [[buffer(2)]], device const half* ikey [[buffer(3)]],
                                          device float* scores [[buffer(4)]], device const int* blist [[buffer(5)]],
