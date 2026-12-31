@@ -155,7 +155,10 @@ main.nosettings .chat { border-right: none; }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
 .msg-imgs { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
 .msg-text-atts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
-.msg-text-att-chip { border: var(--hair); padding: 2px 7px; font-size: var(--fs-xs); background: var(--code-bg); color: var(--ink); font-variant-numeric: tabular-nums; }
+.msg-text-att-chip { display: inline-flex; align-items: stretch; border: var(--hair); font-size: var(--fs-xs); background: var(--code-bg); color: var(--ink); font-variant-numeric: tabular-nums; }
+.msg-text-att-chip.omitted { background: var(--paper); }
+.msg-text-att-label { padding: 2px 7px; display: inline-flex; align-items: center; }
+.msg-text-att-badge { background: var(--ink); color: var(--paper); padding: 2px 6px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; display: inline-flex; align-items: center; border-left: var(--hair); }
 .msg-thumb {
   width: 96px; height: 96px; border: var(--hair); background: var(--code-bg); padding: 3px;
   cursor: zoom-in; display: block; flex-shrink: 0;
@@ -514,8 +517,28 @@ textarea.box.tools-box { min-height: 104px; font-size: var(--fs-xs); line-height
 .row-btns.single { grid-template-columns: minmax(0, 1fr); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs); min-width: 0; overflow-wrap: anywhere; }
 .row-btns button + button { border-left: var(--hair); }
-.row-btns button:hover { background: var(--ink); color: var(--paper); }
-.row-btns button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.row-btns button:not(:disabled):hover { background: var(--ink); color: var(--paper); }
+.row-btns button:not(:disabled):hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -4px; }
+.row-btns button:disabled { color: var(--mute); cursor: not-allowed; }
+.storage-notice,
+.storage-confirm { border-top: var(--hair); padding: 6px 10px; font-size: var(--fs-2xs); line-height: 1.4; text-transform: uppercase; letter-spacing: .06em; background: var(--code-bg); color: var(--ink); }
+.storage-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.storage-notice[hidden],
+.storage-confirm[hidden] { display: none; }
+.storage-notice span { min-width: 0; word-break: break-word; font-weight: 700; }
+.storage-notice button { border: var(--hair); background: var(--paper); color: var(--ink); padding: 2px 6px; font-size: var(--fs-2xs); font-weight: 700; cursor: pointer; flex-shrink: 0; }
+.storage-notice button:hover { background: var(--ink); color: var(--paper); }
+.storage-notice button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm { display: flex; flex-direction: column; gap: 6px; background: var(--paper); }
+.storage-confirm span { font-weight: 700; word-break: break-word; }
+.storage-confirm-acts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.storage-confirm-acts button { border: var(--hair); background: var(--paper); color: var(--ink); padding: 4px 8px; font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; cursor: pointer; }
+.storage-confirm-acts button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.storage-confirm-acts button:hover:not(:disabled):focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm-acts button.primary { background: var(--ink); color: var(--paper); }
+.storage-confirm-acts button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.storage-confirm-acts button.primary:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
+.storage-confirm-acts button.primary:hover:not(:disabled):focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
 .kv { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px;
   padding: 5px 10px; border-top: var(--hair); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; }
 .kv span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -685,6 +708,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     outline-offset: -2px;
   }
   .msg.user .who,
+  .msg-text-att-badge,
   .alert,
   #budget-bar.overflow,
   .tools-bar.invalid,
@@ -979,7 +1003,25 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <section>
         <h2><span>06</span><em>STORAGE</em></h2>
         <div class="tkv"><span class="k">STORE</span><span class="v" id="e-storage">IDB · 0 B</span></div>
-        <div class="row-btns single"><button type="button" id="sidebar-export-json">EXPORT TRANSCRIPT JSON</button></div>
+        <div class="row-btns">
+          <button type="button" id="sidebar-export-json">EXPORT JSON</button>
+          <button type="button" id="sidebar-export-md">EXPORT MD</button>
+        </div>
+        <div class="row-btns single">
+          <button type="button" id="sidebar-import-json">IMPORT JSON</button>
+        </div>
+        <input id="import-json-input" type="file" accept=".json,application/json" hidden>
+        <div class="storage-notice" id="storage-import-notice" role="alert" hidden>
+          <span id="storage-import-notice-text"></span>
+          <button type="button" id="storage-import-notice-close" aria-label="Dismiss import notice">×</button>
+        </div>
+        <div class="storage-confirm" id="storage-import-confirm" role="alert" hidden>
+          <span id="storage-import-confirm-text">REPLACE ACTIVE TRANSCRIPT?</span>
+          <div class="storage-confirm-acts">
+            <button type="button" class="primary" id="storage-import-confirm-ok">REPLACE</button>
+            <button type="button" id="storage-import-confirm-cancel">CANCEL</button>
+          </div>
+        </div>
       </section>
     </div>
   </aside>
@@ -1456,10 +1498,233 @@ function exportTranscript() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function trimTrailingNewline(s) {
+  const str = String(s == null ? "" : s);
+  return str.endsWith("\n") ? str.slice(0, -1) : str;
+}
+function formatTranscriptMarkdown(path = getActivePath()) {
+  const sections = ["# MacSeek Transcript"];
+  for (let idx = 0; idx < path.length; idx++) {
+    const m = path[idx];
+    const num = pad(idx + 1);
+    if (m.role === "user") {
+      const parts = [`## ${num} · User`];
+      if (Array.isArray(m.images) && m.images.length) {
+        const validImgs = m.images.filter((img) => img && safeImageUrl(img.dataUrl));
+        if (validImgs.length) {
+          parts.push(validImgs.map((img) => {
+            const dims = Number(img.width) && Number(img.height) ? ` (${Number(img.width)}x${Number(img.height)})` : "";
+            return `- Image: \`${img.name || "image"}\`${dims}`;
+          }).join("\n"));
+        }
+      }
+      if (Array.isArray(m.attachments) && m.attachments.length) {
+        for (const a of m.attachments) {
+          if (!a || typeof a.name !== "string") continue;
+          const tokStr = a.tokens != null ? `, ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} tok` : "";
+          const header = `### Attachment: ${a.name} (${formatAttBytes(Number(a.size) || 0)}${tokStr})`;
+          if (a.textOmitted || typeof a.text !== "string") {
+            parts.push(`${header}\n\n> [Attachment content omitted from saved storage]`);
+          } else {
+            const f = fenceFor(a.text);
+            parts.push(`${header}\n\n${f}${fileLang(a.name)}\n${trimTrailingNewline(a.text)}\n${f}`);
+          }
+        }
+      }
+      if (m.content && String(m.content).trim()) {
+        parts.push(String(m.content));
+      }
+      sections.push(parts.join("\n\n"));
+    } else if (m.role === "tool") {
+      const callId = m.tool_call_id || "";
+      const fnName = findToolNameForCallId(idx, callId, path);
+      const heading = `## ${num} · Tool Result${fnName ? ` · ${fnName}` : ""}${callId ? ` (\`${callId}\`)` : ""}`;
+      const formatted = formatJsonBlock(m.content || "");
+      const f = fenceFor(formatted);
+      sections.push(`${heading}\n\n${f}json\n${trimTrailingNewline(formatted)}\n${f}`);
+    } else {
+      const parts = [`## ${num} · Model`];
+      if (m.reasoning) {
+        const f = fenceFor(m.reasoning);
+        parts.push(`### Reasoning\n\n${f}text\n${trimTrailingNewline(m.reasoning)}\n${f}`);
+      }
+      if (m.content && String(m.content).trim()) {
+        parts.push(String(m.content));
+      }
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        for (const tc of m.tool_calls) {
+          if (!tc || typeof tc !== "object") continue;
+          const fnName = tc.function && tc.function.name ? tc.function.name : "tool";
+          const args = formatJsonBlock(tc.function && tc.function.arguments != null ? tc.function.arguments : "");
+          const f = fenceFor(args);
+          const tcHeading = `### Tool Call: ${fnName}${tc.id ? ` (\`${tc.id}\`)` : ""}`;
+          parts.push(`${tcHeading}\n\n${f}json\n${trimTrailingNewline(args)}\n${f}`);
+        }
+      }
+      if (m.error) {
+        parts.push(`> Error: ${m.error}`);
+      }
+      sections.push(parts.join("\n\n"));
+    }
+  }
+  return sections.join("\n\n") + "\n";
+}
+function exportMarkdown() {
+  const mdText = formatTranscriptMarkdown(getActivePath());
+  const blob = new Blob([mdText], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "macseek-transcript.md";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const MAX_IMPORT_JSON_BYTES = 32 * 1024 * 1024;
+let pendingImportTree = null;
+
+function showImportNotice(msg) {
+  const el = $("#storage-import-notice");
+  const txt = $("#storage-import-notice-text");
+  if (txt) txt.textContent = msg;
+  if (el) el.hidden = false;
+}
+function clearImportNotice() {
+  const el = $("#storage-import-notice");
+  const txt = $("#storage-import-notice-text");
+  if (txt) txt.textContent = "";
+  if (el) el.hidden = true;
+}
+function showImportConfirm(importedTree, nodeCount) {
+  pendingImportTree = importedTree;
+  const el = $("#storage-import-confirm");
+  const txt = $("#storage-import-confirm-text");
+  if (txt) txt.textContent = `REPLACE ACTIVE CHAT WITH ${nodeCount} MSG${nodeCount === 1 ? "" : "S"}?`;
+  if (el) el.hidden = false;
+}
+function clearImportConfirm() {
+  pendingImportTree = null;
+  const el = $("#storage-import-confirm");
+  if (el) el.hidden = true;
+}
+function parseAndValidateImportedTree(rawText, byteSize) {
+  const size = typeof byteSize === "number" && Number.isFinite(byteSize)
+    ? byteSize
+    : (typeof TextEncoder !== "undefined" ? new TextEncoder().encode(String(rawText || "")).length : String(rawText || "").length);
+  if (size > MAX_IMPORT_JSON_BYTES) {
+    return { ok: false, error: `IMPORT FAILED · FILE EXCEEDS ${formatBytes(MAX_IMPORT_JSON_BYTES)} LIMIT` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "IMPORT FAILED · INVALID JSON" };
+  }
+  const isFlatArray = Array.isArray(parsed);
+  const isTreeObj = Boolean(parsed && typeof parsed === "object" && !isFlatArray && parsed.nodes && typeof parsed.nodes === "object" && !Array.isArray(parsed.nodes));
+  if (!isFlatArray && !isTreeObj) {
+    return { ok: false, error: "IMPORT FAILED · UNRECOGNIZED TRANSCRIPT FORMAT" };
+  }
+  const loaded = loadTree(parsed);
+  const nodeCount = Object.keys(loaded.tree.nodes).length;
+  if (!nodeCount || !loaded.tree.rootIds.length) {
+    return { ok: false, error: "IMPORT FAILED · NO VALID MESSAGES FOUND" };
+  }
+  return { ok: true, tree: loaded.tree, nodeCount };
+}
+function applyImportedTree(importedTree) {
+  resetNewchatConfirm();
+  clearImportNotice();
+  clearImportConfirm();
+  for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
+  tree = importedTree;
+  editingId = null;
+  staged = [];
+  attachments = [];
+  $("#input").value = "";
+  autosize();
+  setAttachError("");
+  clearTextNotice();
+  save();
+  render();
+  renderTray();
+  renderAttachments();
+  updateCurl();
+  scheduleBudget(true);
+}
+async function importTranscriptFile(file) {
+  if (!file || busy) return;
+  clearImportNotice();
+  clearImportConfirm();
+  if (typeof file.size === "number" && file.size > MAX_IMPORT_JSON_BYTES) {
+    showImportNotice(`IMPORT FAILED · FILE EXCEEDS ${formatBytes(MAX_IMPORT_JSON_BYTES)} LIMIT`);
+    return;
+  }
+  let text;
+  try {
+    if (typeof file.text === "function") {
+      text = await file.text();
+    } else if (typeof FileReader !== "undefined") {
+      text = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ""));
+        fr.onerror = () => reject(fr.error || new Error("Read failed"));
+        fr.readAsText(file);
+      });
+    } else {
+      throw new Error("Unsupported file reader");
+    }
+  } catch {
+    showImportNotice("IMPORT FAILED · COULD NOT READ FILE");
+    return;
+  }
+  if (busy) return;
+  const res = parseAndValidateImportedTree(text, typeof file.size === "number" ? file.size : undefined);
+  if (!res.ok) {
+    showImportNotice(res.error);
+    return;
+  }
+  const hasActive = tree.rootIds.length > 0 || staged.length > 0 || attachments.length > 0;
+  if (hasActive) {
+    showImportConfirm(res.tree, res.nodeCount);
+  } else {
+    applyImportedTree(res.tree);
+  }
+}
+
 for (const id of ["#export-json", "#warn-export", "#sidebar-export-json"]) {
   const btn = $(id);
   if (btn) btn.addEventListener("click", exportTranscript);
 }
+const sidebarExportMdBtn = $("#sidebar-export-md");
+if (sidebarExportMdBtn) sidebarExportMdBtn.addEventListener("click", exportMarkdown);
+const sidebarImportBtn = $("#sidebar-import-json");
+const importJsonInput = $("#import-json-input");
+if (sidebarImportBtn && importJsonInput) {
+  sidebarImportBtn.addEventListener("click", () => {
+    if (busy) return;
+    clearImportNotice();
+    clearImportConfirm();
+    importJsonInput.value = "";
+    importJsonInput.click();
+  });
+  importJsonInput.addEventListener("change", () => {
+    const file = importJsonInput.files && importJsonInput.files[0];
+    importJsonInput.value = "";
+    if (file) importTranscriptFile(file);
+  });
+}
+const importNoticeCloseBtn = $("#storage-import-notice-close");
+if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", clearImportNotice);
+const importConfirmOkBtn = $("#storage-import-confirm-ok");
+if (importConfirmOkBtn) importConfirmOkBtn.addEventListener("click", () => {
+  if (busy || !pendingImportTree) return;
+  applyImportedTree(pendingImportTree);
+});
+const importConfirmCancelBtn = $("#storage-import-confirm-cancel");
+if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", clearImportConfirm);
 const warnDismissBtn = $("#warn-dismiss");
 if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => {
   storageState.warningDismissed = true;
@@ -1851,7 +2116,7 @@ function sanitizeNodeData(raw) {
         bytes: Number(img.bytes) || 0,
         width: Number(img.width) || 0,
         height: Number(img.height) || 0,
-        dataUrl: img.dataUrl,
+        dataUrl: safeImageUrl(img.dataUrl),
       }));
     if (cleanImgs.length) n.images = cleanImgs;
   }
@@ -2828,9 +3093,13 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
       }
     }
     if (Array.isArray(m.attachments) && m.attachments.length) {
-      html += `<div class="msg-text-atts">${m.attachments.map((a) =>
-        `<span class="msg-text-att-chip">${esc(a.name)} · ${formatAttBytes(Number(a.size) || 0)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} TOK` : ""}</span>`
-      ).join("")}</div>`;
+      html += `<div class="msg-text-atts">${m.attachments.map((a) => {
+        const omitted = Boolean(a && a.textOmitted);
+        const label = `${esc(a.name)} · ${formatAttBytes(Number(a.size) || 0)}${a.tokens != null ? ` · ${a.exact === false ? "~" : ""}${Number(a.tokens).toLocaleString()} TOK` : ""}`;
+        const titleAttr = omitted ? ` title="Attachment content was omitted from saved storage after quota fallback"` : "";
+        const badge = omitted ? `<span class="msg-text-att-badge">OMITTED</span>` : "";
+        return `<span class="msg-text-att-chip${omitted ? " omitted" : ""}"${titleAttr}><span class="msg-text-att-label">${label}</span>${badge}</span>`;
+      }).join("")}</div>`;
     }
     if (m.content || !html) html += `<p>${esc(String(m.content || "")).replace(/\n/g, "<br>")}</p>`;
     body.innerHTML = `${html}${live ? "" : toolsHtml(m, idx, isLatest, path)}`;
@@ -3841,11 +4110,13 @@ function scheduleBudget(immediate = false) {
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
-  if (b) resetNewchatConfirm();
+  if (b) { resetNewchatConfirm(); clearImportConfirm(); }
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : (isOverflow() ? "PROMPT EXCEEDS CONTEXT LIMIT" : "READY");
   $("#newchat").disabled = b;
+  const importBtn = $("#sidebar-import-json");
+  if (importBtn) importBtn.disabled = b;
   document.querySelectorAll('#log .msg .tools button:not([data-act="copy"])').forEach((btn) => {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
@@ -4248,6 +4519,7 @@ document.addEventListener("keydown", (e) => {
     if (busy) ctrl && ctrl.abort();
     else {
       resetNewchatConfirm();
+      clearImportConfirm();
       if (editingId) {
         const prevEditId = editingId;
         editingId = null;
@@ -4275,6 +4547,8 @@ newchat.addEventListener("click", () => {
     return;
   }
   resetNewchatConfirm();
+  clearImportNotice();
+  clearImportConfirm();
   for (const k of Object.keys(toolDrafts)) delete toolDrafts[k];
   tree = emptyTree(); editingId = null; staged = []; attachments = []; $("#input").value = "";
   setAttachError(""); clearTextNotice(); save(); render(); renderTray(); renderAttachments(); autosize(); updateCurl(); scheduleBudget(true); input.focus();
