@@ -122,6 +122,42 @@ SynthTensor make_tensor(const std::string& name, std::vector<uint64_t> ne, bool 
   return t;
 }
 
+SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, uint64_t& seed, float scale) {
+  SynthTensor t;
+  t.name = name;
+  t.ne = ne;
+  t.gtype = 8u;  // GGML_TYPE_Q8_0
+  size_t nel = 1;
+  for (uint64_t d : ne) nel *= (size_t)d;
+  CHECK(nel % 32 == 0);
+  const size_t nblocks = nel / 32;
+  t.raw.resize(nblocks * 34);
+  t.f32.resize(nel);
+  for (size_t b = 0; b < nblocks; b++) {
+    float vals[32];
+    float amax = 0.0f;
+    for (int i = 0; i < 32; i++) {
+      seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+      vals[i] = ((float)(int32_t)(seed >> 32) / 2147483648.0f) * scale;
+      amax = std::max(amax, std::fabs(vals[i]));
+    }
+    const float d = amax > 0.0f ? amax / 127.0f : 1.0f;
+    const _Float16 h = (_Float16)d;
+    uint16_t d_bits;
+    memcpy(&d_bits, &h, 2);
+    memcpy(t.raw.data() + b * 34, &d_bits, 2);
+    const float d_quant = (float)h;
+    for (int i = 0; i < 32; i++) {
+      int q = (int)std::lrintf(vals[i] / d);
+      q = std::clamp(q, -127, 127);
+      t.raw[b * 34 + 2 + (size_t)i] = (uint8_t)(int8_t)q;
+      // read_bf16_into() stores the dequantized values as BF16; mirror that in the CPU reference.
+      t.f32[b * 32 + (size_t)i] = bf16_to_f32(f32_to_bf16(d_quant * (float)q));
+    }
+  }
+  return t;
+}
+
 std::vector<uint8_t> make_test_image(int w, int h, CFStringRef uti = CFSTR("public.png")) {
   std::vector<uint8_t> rgba((size_t)w * h * 4, 255);
   for (int y = 0; y < h; y++) {
@@ -417,14 +453,19 @@ struct SynthTensors {
 
 // Build a self-contained synthetic mmproj GGUF with NL ViT layers, a 3x3 pixel-unshuffle Aligner and delimiters, and
 // write it to a temp file. Returns the path (caller unlinks); S.ts holds dequantized weights, S.bi the layer indices.
-std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, int PD, SynthTensors& S) {
+std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, int PD, SynthTensors& S,
+                                   bool q8_0_weights = false) {
   uint64_t seed = 42;
   auto& ts = S.ts;
   auto& bi = S.bi;
   ts.clear();
   bi.clear();
   auto add = [&](const std::string& n, std::vector<uint64_t> ne, bool bf16, float sc) -> size_t {
-    ts.push_back(make_tensor(n, ne, bf16, seed, sc));
+    if (q8_0_weights && bf16) {
+      ts.push_back(make_tensor_q8_0(n, ne, seed, sc));
+    } else {
+      ts.push_back(make_tensor(n, ne, bf16, seed, sc));
+    }
     return ts.size() - 1;
   };
   const uint64_t uD = (uint64_t)D, uI = (uint64_t)I, uP = (uint64_t)P, uPD = (uint64_t)PD;
@@ -509,11 +550,11 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
 // reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
 // K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
-void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0) {
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0, bool q8_0_weights = false) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
-  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S);
+  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S, q8_0_weights);
   const auto& ts = S.ts;
   const auto& bi = S.bi;
   const size_t i_pw = S.i_pw, i_pb = S.i_pb, i_pl = S.i_pl, i_m1w = S.i_m1w, i_m1b = S.i_m1b, i_m2w = S.i_m2w,
@@ -880,6 +921,9 @@ int main() {
   run_synthetic_parity(2, 8, 10);
   run_synthetic_parity(2, 10, 11);
   run_synthetic_parity(2, 8, 16);
+  // Q8_0 mmproj linear weights, matching the ISTA-DASLab Q8_0 projector.
+  run_synthetic_parity(2, 0, 0, true);
+  run_synthetic_parity(32, 0, 0, true);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
@@ -1327,7 +1371,7 @@ int main() {
         // plan_grid() with downsample == 1 and extreme aspect ratios must never yield best_h == 0 or best_w == 0
         {
           SynthTensors S1;
-          const std::string r1_gguf = write_synthetic_mmproj(1, D, H, I, P, /*R=*/1, PD, S1);
+          const std::string r1_gguf = write_synthetic_mmproj(1, 128, 2, 256, P, /*R=*/1, PD, S1);
           err.clear();
           auto ve_r1 = ds41::VisionEncoder::load(r1_gguf, &err, false);
           unlink(r1_gguf.c_str());

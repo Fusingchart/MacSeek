@@ -9,6 +9,7 @@
 #include "model/vision.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -32,9 +33,7 @@ namespace {
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
 inline float f16_to_f32(uint16_t h) {
-  __fp16 fp;
-  memcpy(&fp, &h, 2);
-  return (float)fp;
+  return static_cast<float>(std::bit_cast<_Float16>(h));
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
@@ -95,6 +94,91 @@ bool check_allowed_image_source_uti(CGImageSourceRef src, std::string* err) {
     *err = "unsupported image format (" + name + "); allowed: PNG, JPEG, WebP, GIF, HEIC, BMP";
   }
   return false;
+}
+
+// Apple ImageIO returns kCGImageStatusComplete and silently renders partial pixels for truncated PNG/JPEG streams.
+// Verify both ImageIO status and container framing (PNG chunks through IEND, JPEG markers through EOI).
+bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, size_t len, std::string* err) {
+  if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
+      CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  CFStringRef uti = CGImageSourceGetType(src);
+  if (!uti || !bytes) return true;
+  if (CFStringCompare(uti, CFSTR("public.png"), 0) == kCFCompareEqualTo) {
+    if (len < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) != 0) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_idat = false;
+    size_t pos = 8;
+    while (pos + 12 <= len) {
+      const uint32_t clen = ((uint32_t)bytes[pos] << 24) | ((uint32_t)bytes[pos + 1] << 16) |
+                            ((uint32_t)bytes[pos + 2] << 8) | (uint32_t)bytes[pos + 3];
+      if ((size_t)clen > len - pos - 12) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (memcmp(bytes + pos + 4, "IDAT", 4) == 0) {
+        saw_idat = true;
+      } else if (memcmp(bytes + pos + 4, "IEND", 4) == 0) {
+        if (clen == 0 && saw_idat) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      pos += 12 + (size_t)clen;
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  if (CFStringCompare(uti, CFSTR("public.jpeg"), 0) == kCFCompareEqualTo) {
+    if (len < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_sos = false;
+    size_t pos = 2;
+    while (pos < len) {
+      if (bytes[pos] != 0xFF) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      while (pos < len && bytes[pos] == 0xFF) pos++;
+      if (pos >= len) break;
+      const uint8_t marker = bytes[pos++];
+      if (marker == 0xD9) {
+        if (saw_sos) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (pos + 2 > len) break;
+      const size_t seg_len = ((size_t)bytes[pos] << 8) | (size_t)bytes[pos + 1];
+      if (seg_len < 2 || seg_len > len - pos) break;
+      pos += seg_len;
+      if (marker == 0xDA) {
+        saw_sos = true;
+        // Scan entropy-coded data until a non-stuffed, non-restart 0xFF marker.
+        while (pos < len) {
+          if (bytes[pos] != 0xFF) { pos++; continue; }
+          size_t m = pos;
+          while (m < len && bytes[m] == 0xFF) m++;
+          if (m >= len) { pos = len; break; }
+          const uint8_t next = bytes[m];
+          if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) {
+            pos = m + 1;
+            continue;
+          }
+          // Found the next marker at `pos`; let the outer loop parse it.
+          break;
+        }
+      }
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  return true;
 }
 
 bool base64_decode(std::string_view in, std::vector<uint8_t>& out, size_t max_out_bytes,
@@ -390,6 +474,26 @@ bool read_bf16_into(const Gguf& g, const std::string& name, size_t expected_nel,
       return false;
     }
     for (size_t i = 0; i < expected_nel; i++) dst[i] = f32_to_bf16_bits(f16_to_f32(tmp[i]));
+  } else if (ti->type == GType::Q8_0) {
+    // Q8_0: blocks of 32 elements, fp16 scale + 32 signed quants (34 bytes per block).
+    if (expected_nel % 32 != 0) {
+      if (err) *err = "mmproj Q8_0 tensor size not block-aligned on " + name;
+      return false;
+    }
+    const size_t nblocks = expected_nel / 32;
+    std::vector<uint8_t> tmp(nblocks * 34);
+    if (pread_full(g.fd(ti->split), tmp.data(), tmp.size(), ti->offset) != (long long)tmp.size()) {
+      if (err) *err = "mmproj read failed on " + name;
+      return false;
+    }
+    const uint8_t* p = tmp.data();
+    for (size_t b = 0; b < nblocks; b++, p += 34) {
+      uint16_t d_bits;
+      memcpy(&d_bits, p, 2);
+      const float d = f16_to_f32(d_bits);
+      const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
+      for (int i = 0; i < 32; i++) dst[b * 32 + (size_t)i] = f32_to_bf16_bits(d * (float)qs[i]);
+    }
   } else {
     if (err) *err = "mmproj unsupported tensor type on " + name;
     return false;
@@ -512,7 +616,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
     return nullptr;
   }
   const Gguf& g = *gp;
-  auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
+  auto ve = std::make_unique<VisionEncoder>();
   ve->path_ = mmproj_path;
   const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
   const int64_t dim = g.get_i64("clip.vision.embedding_length", 1024);
@@ -878,10 +982,8 @@ bool VisionEncoder::decode_to_patches(const uint8_t* bytes, size_t len, std::vec
       CFRelease(src);
       return false;
     }
-    if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
-        CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+    if (!check_image_source_complete(src, bytes, len, err)) {
       CFRelease(src);
-      if (err) *err = "truncated or incomplete image data";
       return false;
     }
     CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)dec_opts);
