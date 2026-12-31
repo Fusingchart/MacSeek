@@ -1032,18 +1032,98 @@ void Server::worker_loop() {
 }
 
 void Server::accept_loop() {
+  struct PendingReject {
+    int fd = -1;
+    size_t offset = 0;
+    SteadyClock::time_point deadline{};
+  };
+
+  const std::string reject_body = error_json("server busy: max connections reached", "server_error");
+  std::string reject_resp = "HTTP/1.1 503 " + std::string(status_text(503)) + "\r\n";
+  reject_resp += "Content-Type: application/json\r\n";
+  reject_resp += "Content-Length: " + std::to_string(reject_body.size()) + "\r\n";
+  reject_resp += "Connection: close\r\n";
+  reject_resp += "\r\n";
+  reject_resp += reject_body;
+
+  const int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
+  const int nb_send_flags = send_flags(true);
+
+  // Attempt one non-blocking ::send (retrying only EINTR). Returns true if more bytes remain
+  // and the socket should wait for POLLOUT; returns false if complete or a fatal error occurred.
+  auto advance_reject = [&](int fd, size_t& offset) -> bool {
+    while (offset < reject_resp.size()) {
+      ssize_t k = ::send(fd, reject_resp.data() + offset, reject_resp.size() - offset, nb_send_flags);
+      if (k > 0) {
+        offset += (size_t)k;
+        return offset < reject_resp.size();
+      }
+      if (k == 0) return false;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+      return false;
+    }
+    return false;
+  };
+
+  std::vector<PendingReject> pending_rejects;
+  struct PendingRejectGuard {
+    std::vector<PendingReject>& list;
+    ~PendingRejectGuard() {
+      for (const auto& pr : list) {
+        if (pr.fd >= 0) ::close(pr.fd);
+      }
+      list.clear();
+    }
+  } pending_guard{pending_rejects};
+
+  std::vector<struct pollfd> pfds;
   while (!stopping_.load(std::memory_order_relaxed)) {
-    struct pollfd pfds[2]{};
-    pfds[0].fd = listen_fd_;
-    pfds[0].events = POLLIN;
-    pfds[1].fd = wake_pipe_[0];
-    pfds[1].events = POLLIN;
-    int rc = ::poll(pfds, 2, -1);
+    pfds.clear();
+    pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+    pfds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
+    int poll_to = -1;
+    if (!pending_rejects.empty()) {
+      for (const auto& pr : pending_rejects) {
+        const int rem = remaining_ms(pr.deadline);
+        poll_to = (poll_to < 0) ? rem : std::min(poll_to, rem);
+        pfds.push_back(pollfd{pr.fd, POLLOUT, 0});
+      }
+    }
+    int rc = ::poll(pfds.data(), (nfds_t)pfds.size(), poll_to);
     if (rc < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
+
+    if (!pending_rejects.empty()) {
+      const auto now = SteadyClock::now();
+      size_t keep = 0;
+      for (size_t i = 0; i < pending_rejects.size(); i++) {
+        auto& pr = pending_rejects[i];
+        const short revents = pfds[2 + i].revents;
+        bool close_now = false;
+        if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          close_now = true;
+        } else {
+          const bool expired = now >= pr.deadline;
+          if ((revents & POLLOUT) || expired) {
+            if (!advance_reject(pr.fd, pr.offset) || expired) {
+              close_now = true;
+            }
+          }
+        }
+        if (close_now) {
+          ::close(pr.fd);
+        } else {
+          if (keep != i) pending_rejects[keep] = pr;
+          keep++;
+        }
+      }
+      pending_rejects.resize(keep);
+    }
+
     if (!(pfds[0].revents & POLLIN)) continue;
 
     while (!stopping_.load(std::memory_order_relaxed)) {
@@ -1080,11 +1160,14 @@ void Server::accept_loop() {
         pool_cv_.notify_one();
       } else {
         if (!stopping_.load(std::memory_order_relaxed)) {
-          int reject_to = cfg_.write_timeout_ms > 0 ? std::min(cfg_.write_timeout_ms, 250) : 250;
-          send_response(fd, 503, error_json("server busy: max connections reached", "server_error"),
-                        false, "", reject_to);
+          size_t offset = 0;
+          if (advance_reject(fd, offset) && (int)pending_rejects.size() < max_conns_) {
+            pending_rejects.push_back(
+                PendingReject{fd, offset, SteadyClock::now() + std::chrono::milliseconds(reject_to)});
+            fd = -1;
+          }
         }
-        ::close(fd);
+        if (fd >= 0) ::close(fd);
       }
     }
   }

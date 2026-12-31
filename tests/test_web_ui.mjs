@@ -1982,3 +1982,30 @@ test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> 
   h.api.closeZoom();
   assert.equal(h.document.activeElement, h.byId.get("input"));
 });
+
+test("composer uses rem container query to stack actions and wraps #text-attachments-bar", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  // form#composer must declare inline-size container containment
+  assert.match(styleBlock, /form#composer\s*\{[^}]*container-type:\s*inline-size/i);
+
+  // @container query must use rem threshold and stack .composer-row with 44px touch targets
+  const containerIdx = styleBlock.search(/@container\s+composer\s*\(\s*max-width:\s*38rem\s*\)/);
+  assert.ok(containerIdx >= 0, "Expected @container composer (max-width: 38rem) rule");
+  const maxHeightIdx = styleBlock.indexOf("@media (max-height: 450px)");
+  const maxWidth860Idx = styleBlock.indexOf("@media (max-width: 860px)");
+  assert.ok(containerIdx > maxWidth860Idx, "@container rule must appear after @media (max-width: 860px)");
+  assert.ok(containerIdx < maxHeightIdx, "@container rule must appear before @media (max-height: 450px)");
+
+  const containerBlock = styleBlock.slice(containerIdx, maxHeightIdx);
+  assert.match(containerBlock, /\.composer-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(containerBlock, /#input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  assert.match(containerBlock, /min-width:\s*0/);
+  assert.match(containerBlock, /min-height:\s*44px/);
+  assert.match(containerBlock, /white-space:\s*normal/);
+
+  // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
+  assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});

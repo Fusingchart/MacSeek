@@ -239,143 +239,6 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
   }
 }
 
-bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gguf* engram_g) {
-  if (err) err->clear();
-  auto fail = [&](const std::string& msg) -> bool {
-    if (err) *err = msg;
-    return false;
-  };
-  auto fmt_type = [](GType gt) -> std::string {
-    char buf[64];
-    snprintf(buf, sizeof buf, "%s (%u)", type_name(gt), (unsigned)gt);
-    return buf;
-  };
-  auto check_linear = [&](const TensorInfo* t) -> bool {
-    const QType qt = (QType)(int)t->type;
-    if (!q::matvec_supported(qt) || !q::matvec_exact_supported(qt) || !q::matmul_supported(qt)) {
-      return fail("unsupported linear tensor type for '" + t->name + "': " + fmt_type(t->type));
-    }
-    return true;
-  };
-  auto check_f32 = [&](const TensorInfo* t) -> bool {
-    if (t->type != GType::F32) {
-      return fail("unsupported F32 tensor type for '" + t->name + "': " + fmt_type(t->type) + " (expected: F32)");
-    }
-    return true;
-  };
-  auto check_router = [&](const TensorInfo* t) -> bool {
-    if (t->type != GType::F32 && t->type != GType::BF16) {
-      return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) +
-                  " (supported: F32, BF16)");
-    }
-    return true;
-  };
-  auto check_idx_k = [&](const TensorInfo* t) -> bool {
-    if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
-      return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
-                  " (supported: BF16, Q8_0, F16, F32)");
-    }
-    return true;
-  };
-  auto req = [&](const std::string& name) -> const TensorInfo* {
-    const TensorInfo* t = g.find(name);
-    if (!t) fail("missing required tensor '" + name + "'");
-    return t;
-  };
-  auto check_role = [&](const std::string& name, bool required, auto&& check_fn) -> bool {
-    const TensorInfo* t = required ? req(name) : g.find(name);
-    if (!t) return !required;
-    return check_fn(t);
-  };
-
-  if (n_layers <= 0) return fail("invalid layer count " + std::to_string(n_layers));
-
-  if (const TensorInfo* t = req("token_embd.weight"); !t) return false;
-  else if (!arch::embed_supported((int)t->type)) {
-    return fail("unsupported token_embd tensor type for '" + t->name + "': " + fmt_type(t->type) +
-                " (supported: Q6_K, Q5_K, Q8_0, BF16, F16)");
-  }
-  const TensorInfo* engram_t = g.find("per_layer_token_embd.weight");
-  if (!engram_t && engram_g) engram_t = engram_g->find("per_layer_token_embd.weight");
-  if (!engram_t) return fail("missing required tensor 'per_layer_token_embd.weight'");
-  if (!arch::engram_row_supported((int)engram_t->type)) {
-    return fail("unsupported engram tensor type for '" + engram_t->name + "': " + fmt_type(engram_t->type) +
-                " (supported: IQ4_NL, Q4_K, Q3_K, Q2_K, Q5_K, Q6_K, Q8_0, BF16, F8_E4M3)");
-  }
-  if (!check_role("output.weight", true, check_linear)) return false;
-  if (!check_role("output_norm.weight", true, check_f32)) return false;
-
-  static constexpr const char* kReqLinear[] = {
-      "attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight",
-  };
-  static constexpr const char* kReqF32[] = {
-      "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-      "attn_sinks.weight",     "exp_probs_b.bias",     "hc_attn_fn.weight",    "hc_attn_scale.weight",
-      "hc_attn_base.weight",   "hc_ffn_fn.weight",     "hc_ffn_scale.weight",  "hc_ffn_base.weight",
-  };
-
-  const Config cfg;
-  for (int l = 0; l < n_layers; l++) {
-    for (const char* s : kReqLinear) {
-      if (!check_role(ln(l, s), true, check_linear)) return false;
-    }
-    for (const char* s : kReqF32) {
-      if (!check_role(ln(l, s), true, check_f32)) return false;
-    }
-    if (!check_role(ln(l, "ffn_gate_inp.weight"), true, check_router)) return false;
-    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
-
-    const bool kvsrc = cfg.is_kv_source(l);
-    const bool idxsrc = cfg.is_index_source(l);
-    const bool engram = cfg.is_engram(l);
-    // Compressor gate is only used (and present in GGUFs) on ratio>1 KV-source layers; layer 20 has ratio 1.
-    const bool cgate_req = kvsrc && l < (int)cfg.compress_ratio.size() && cfg.compress_ratio[l] > 1;
-
-    if (!check_role(ln(l, "attn_compressor_kv.weight"), kvsrc, check_linear)) return false;
-    if (!check_role(ln(l, "attn_compressor_gate.weight"), cgate_req, check_linear)) return false;
-    if (!check_role(ln(l, "attn_compressor_norm.weight"), kvsrc, check_f32)) return false;
-    if (!check_role(ln(l, "indexer.attn_k.weight"), kvsrc, check_idx_k)) return false;
-    if (!check_role(ln(l, "indexer.k_norm.weight"), kvsrc, check_f32)) return false;
-    if (!check_role(ln(l, "indexer.attn_q_b.weight"), idxsrc, check_linear)) return false;
-    if (!check_role(ln(l, "indexer.proj.weight"), idxsrc, check_linear)) return false;
-    if (!check_role(ln(l, "engram_kv.weight"), engram, check_linear)) return false;
-    if (!check_role(ln(l, "engram_gate.weight"), engram, check_f32)) return false;
-
-    const TensorInfo* sg = req(ln(l, "ffn_gate_shexp.weight"));
-    const TensorInfo* su = sg ? req(ln(l, "ffn_up_shexp.weight")) : nullptr;
-    const TensorInfo* sd = su ? req(ln(l, "ffn_down_shexp.weight")) : nullptr;
-    if (!sg || !su || !sd) return false;
-    for (const TensorInfo* t : {sg, su, sd}) {
-      if (!q::moe_shared_supported((QType)(int)t->type)) {
-        return fail("unsupported shared-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
-      }
-    }
-    if (su->type != sg->type) {
-      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
-                  fmt_type(sg->type) + " but '" + su->name + "' is " + fmt_type(su->type));
-    }
-    if (sd->type != sg->type) {
-      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
-                  fmt_type(sg->type) + " but '" + sd->name + "' is " + fmt_type(sd->type));
-    }
-
-    const TensorInfo* rg = req(ln(l, "ffn_gate_exps.weight"));
-    const TensorInfo* ru = rg ? req(ln(l, "ffn_up_exps.weight")) : nullptr;
-    const TensorInfo* rd = ru ? req(ln(l, "ffn_down_exps.weight")) : nullptr;
-    if (!rg || !ru || !rd) return false;
-    for (const TensorInfo* t : {rg, ru, rd}) {
-      if (!q::moe_routed_supported((QType)(int)t->type)) {
-        return fail("unsupported routed-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
-      }
-    }
-    if (ru->type != rg->type) {
-      return fail("routed-expert gate/up type mismatch on layer " + std::to_string(l) + ": '" + rg->name + "' is " +
-                  fmt_type(rg->type) + " but '" + ru->name + "' is " + fmt_type(ru->type));
-    }
-  }
-  return true;
-}
-
 // y[n][rows] = x[n][cols] . W^T  (picks decode / small-n / prefill kernel)
 static int mvn_max() { static const int v = (int)env_int("MACSEEK_MATVEC_N_MAX", 16); return v; }   // small-n path
 static void linear(Enc& e, const W& w, const Buffer& x, const Buffer& y, int n, bool acc = false) {
@@ -466,10 +329,14 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
     }
   }
   const bool parallel_router_init = env_int("MACSEEK_PARALLEL_ROUTER_INIT", 1) != 0;
+  const bool fused_router_init = env_int("MACSEEK_FUSED_ROUTER_INIT", 1) != 0;
+  const bool pred_q4 = env_int("MACSEEK_PRED_Q4", 1) != 0;
+  bool pred_done = false;
   {  // Router weights: use native BF16 buffers directly (zero extra RAM on BF16 packs like ISTA-DASLab GSQ-RCO);
      // for F32 packs whose low 16 bits are all zero, pack a bit-exact BF16 copy (halves 315 MB/tok DRAM reads).
      // Only widen BF16 router weights to F32 if the user explicitly disables BF16 routing (MACSEEK_ROUTER_BF16=0).
-    const size_t n_el = 384ull * 5120ull;
+    const int R = 384, C = 5120, nb = C / 32;
+    const size_t n_el = (size_t)R * (size_t)C;
     const bool router_bf16_en = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
     int n_bf16 = 0;
     std::vector<int> f32_layers;
@@ -477,12 +344,12 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
     for (int l = 0; l < cfg_.n_layers; l++) {
       const W& gi = P.L[l].gate_inp;
       if (gi.t == QType::BF16) {
-        if (gi.rows != 384 || gi.cols != 5120) {
+        if (gi.rows != R || gi.cols != C) {
           fprintf(stderr, "macseek: unexpected ffn_gate_inp shape [%d, %d]\n", gi.rows, gi.cols);
           abort();
         }
         n_bf16++;
-      } else if (gi.t == QType::F32 && gi.rows == 384 && gi.cols == 5120) {
+      } else if (gi.t == QType::F32 && gi.rows == R && gi.cols == C) {
         f32_layers.push_back(l);
         f32_srcs.push_back((const uint32_t*)gi.b.cpu());
       }
@@ -503,8 +370,33 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
       for (int l = 0; l < cfg_.n_layers; l++) {
         if (P.L[l].gate_inp.t == QType::BF16) P.L[l].gate_inp_bf16 = P.L[l].gate_inp.b;
       }
-      if (!f32_layers.empty() &&
-          router_layers_all_bf16_exact(f32_srcs.data(), (int)f32_srcs.size(), n_el, parallel_router_init)) {
+      if (fused_router_init && f32_layers.size() == (size_t)cfg_.n_layers) {
+        const size_t bb = pred_q4 ? 18 : 34;
+        const size_t rb = (size_t)nb * bb;
+        Buffer bf16_all = d.alloc(n_el * 2 * f32_layers.size(), "gate_inp_bf16", false);
+        Buffer pred_all = d.alloc(rb * R * cfg_.n_layers, "pred_w", false);
+        std::vector<const float*> f32_float_srcs(f32_layers.size());
+        for (size_t i = 0; i < f32_layers.size(); i++) {
+          f32_float_srcs[i] = (const float*)P.L[f32_layers[i]].gate_inp.b.cpu();
+        }
+        const bool all_exact = router_prepare_weights(f32_float_srcs.data(), (uint16_t*)bf16_all.cpu(),
+                                                      (uint8_t*)pred_all.cpu(), cfg_.n_layers, R, C, pred_q4,
+                                                      parallel_router_init);
+        if (all_exact) {
+          for (size_t i = 0; i < f32_layers.size(); i++) {
+            P.L[f32_layers[i]].gate_inp_bf16 = bf16_all.sub(i * n_el * 2, n_el * 2);
+          }
+        } else {
+          d.release(bf16_all);
+        }
+        P.pred_w.resize(cfg_.n_layers);
+        for (int l = 0; l < cfg_.n_layers; l++) {
+          W w; w.b = pred_all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
+          P.pred_w[l] = w;
+        }
+        pred_done = true;
+      } else if (!f32_layers.empty() &&
+                 router_layers_all_bf16_exact(f32_srcs.data(), (int)f32_srcs.size(), n_el, parallel_router_init)) {
         Buffer all = d.alloc(n_el * 2 * f32_layers.size(), "gate_inp_bf16", false);
         router_f32_to_bf16(f32_srcs.data(), (uint16_t*)all.cpu(), (int)f32_srcs.size(), n_el, parallel_router_init);
         for (size_t i = 0; i < f32_layers.size(); i++) {
@@ -513,8 +405,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
       }
     }
   }
-  {  // Q4_0 (default) or Q8_0 router copies for next-layer prediction (100% output-invariant; Q4_0 halves DRAM + frees 39.3 MB RAM)
-    const bool pred_q4 = env_int("MACSEEK_PRED_Q4", 1) != 0;
+  if (!pred_done) {  // Q4_0 (default) or Q8_0 router copies for next-layer prediction (100% output-invariant; Q4_0 halves DRAM + frees 39.3 MB RAM)
     const int R = 384, C = 5120, nb = C / 32;
     const size_t bb = pred_q4 ? 18 : 34;
     const size_t rb = (size_t)nb * bb;
@@ -682,7 +573,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
     }
     sc.cap = settle_cap;
     sc.gpu_budget = budget.has_gpu_budget ? budget.gpu_budget : 0;
-    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 0) != 0;
+    sc.adaptive = env_int("MACSEEK_SETTLE_ADAPTIVE", 1) != 0;
     ms0 = settle_memory(ms0, sc, [] { return mem_status(); },
                         [](int us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); });
     breq.mem = ms0;
@@ -2770,6 +2661,84 @@ struct Fnv1a64 {
       update_val(x32);
     }
   }
+  uint64_t digest() const { return h; }
+};
+
+struct WideHash64 {
+  static constexpr uint64_t kP1 = 11400714785074694791ull;
+  static constexpr uint64_t kP2 = 14029467366897019727ull;
+  static constexpr uint64_t kP3 = 1609587929392839161ull;
+  static constexpr uint64_t kP5 = 2870177450012600261ull;
+
+  uint64_t s0 = kP1 + kP2;
+  uint64_t s1 = kP2;
+  uint64_t s2 = 0;
+  uint64_t s3 = 0ull - kP1;
+  uint64_t total_len = 0;
+
+  static uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+  }
+
+  static uint64_t round64(uint64_t acc, uint64_t input) {
+    acc ^= input * kP2;
+    acc = rotl64(acc, 31);
+    acc *= kP1;
+    return acc;
+  }
+
+  void update(const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    total_len += n;
+
+    uint64_t v0 = s0, v1 = s1, v2 = s2, v3 = s3;
+    while (n >= 32) {
+      uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+      std::memcpy(&w0, p + 0, 8);
+      std::memcpy(&w1, p + 8, 8);
+      std::memcpy(&w2, p + 16, 8);
+      std::memcpy(&w3, p + 24, 8);
+      v0 = round64(v0, w0);
+      v1 = round64(v1, w1);
+      v2 = round64(v2, w2);
+      v3 = round64(v3, w3);
+      p += 32;
+      n -= 32;
+    }
+    while (n >= 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p, 8);
+      v0 = round64(v0, w);
+      p += 8;
+      n -= 8;
+    }
+    while (n > 0) {
+      v0 ^= (uint64_t)(*p++) * kP5;
+      v0 = rotl64(v0, 11) * kP1;
+      n--;
+    }
+    s0 = v0;
+    s1 = v1;
+    s2 = v2;
+    s3 = v3;
+  }
+
+  template <typename T>
+  void update_val(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&v, sizeof(T));
+  }
+
+  uint64_t digest() const {
+    uint64_t h = rotl64(s0, 1) + rotl64(s1, 7) + rotl64(s2, 12) + rotl64(s3, 18);
+    h ^= total_len;
+    h ^= h >> 33;
+    h *= kP2;
+    h ^= h >> 29;
+    h *= kP3;
+    h ^= h >> 32;
+    return h;
+  }
 };
 
 bool write_exact(std::ofstream& f, const void* src, size_t n) {
@@ -2867,7 +2836,7 @@ bool save_state_file(const std::string& path, const Config& cfg, const attn::Sta
   pack_hasher_state(hs, hs_buf);
   if (!write_exact(f, hs_buf, sizeof(hs_buf))) return false;
 
-  Fnv1a64 cksum;
+  WideHash64 cksum;
   cksum.update(hs_buf, sizeof(hs_buf));
 
   for (const auto& s : spans) {
@@ -2882,7 +2851,7 @@ bool save_state_file(const std::string& path, const Config& cfg, const attn::Sta
     }
   }
 
-  const uint64_t payload_cksum = cksum.h;
+  const uint64_t payload_cksum = cksum.digest();
   if (!write_exact(f, &payload_cksum, sizeof(payload_cksum))) return false;
   return (bool)f;
 }
@@ -2901,7 +2870,7 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 
   uint64_t hdr[5] = {};
   if (!read_exact(f, hdr, sizeof(hdr))) return false;
-  if (hdr[0] != kStateMagic || hdr[1] != kStateVersion) return false;
+  if (hdr[0] != kStateMagic || (hdr[1] != kStateVersion && hdr[1] != kStateVersionV2)) return false;
   if (hdr[2] != state_config_fingerprint(cfg)) return false;
 
   const int max_pos = ast.opt.max_pos;
@@ -2940,24 +2909,29 @@ bool load_state_file(const std::string& path, const Config& cfg, attn::State& as
 
   if (before_mutate) before_mutate();
 
-  Fnv1a64 cksum;
-  cksum.update(hs_buf, sizeof(hs_buf));
-
-  for (auto& s : spans) {
-    uint64_t b = 0;
-    if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return fail_mid_load();
-    cksum.update_val(b);
-    if (s.bytes > 0) {
-      void* ptr = s.buf.cpu();
-      if (!ptr || !read_exact(f, ptr, s.bytes)) return fail_mid_load();
-      cksum.update(ptr, s.bytes);
+  auto stream_and_verify = [&](auto& cksum) -> bool {
+    cksum.update(hs_buf, sizeof(hs_buf));
+    for (auto& s : spans) {
+      uint64_t b = 0;
+      if (!read_exact(f, &b, sizeof(b)) || b != (uint64_t)s.bytes) return false;
+      cksum.update_val(b);
+      if (s.bytes > 0) {
+        void* ptr = s.buf.cpu();
+        if (!ptr || !read_exact(f, ptr, s.bytes)) return false;
+        cksum.update(ptr, s.bytes);
+      }
     }
-  }
+    uint64_t stored_cksum = 0;
+    if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.digest()) {
+      return false;
+    }
+    return true;
+  };
 
-  uint64_t stored_cksum = 0;
-  if (!read_exact(f, &stored_cksum, sizeof(stored_cksum)) || stored_cksum != cksum.h) {
-    return fail_mid_load();
-  }
+  const bool ok = (hdr[1] == kStateVersion)
+      ? [&]() { WideHash64 c; return stream_and_verify(c); }()
+      : [&]() { Fnv1a64 c; return stream_and_verify(c); }();
+  if (!ok) return fail_mid_load();
 
   attn::reset_tail(ast, loaded_pos);
   hs = loaded_hs;
