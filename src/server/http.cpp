@@ -225,6 +225,112 @@ static bool parse_content_length(std::string_view s, size_t& out) {
   return true;
 }
 
+static bool iequals_ascii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    unsigned char ca = (unsigned char)a[i];
+    unsigned char cb = (unsigned char)b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+static bool is_valid_port(std::string_view port) {
+  if (port.empty() || port.size() > 5) return false;
+  uint32_t val = 0;
+  for (char c : port) {
+    if (c < '0' || c > '9') return false;
+    val = val * 10u + (uint32_t)(c - '0');
+  }
+  return val >= 1u && val <= 65535u;
+}
+
+static bool is_valid_authority(std::string_view authority) {
+  if (authority.empty()) return false;
+  // RFC 9110 §4.2.4: reject deprecated userinfo (user@host) in http/https authorities.
+  if (authority.find('@') != std::string_view::npos) return false;
+
+  if (authority.front() == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string_view::npos || close <= 1) return false;
+    std::string_view ipv6 = authority.substr(1, close - 1);
+    if (ipv6.size() >= 64) return false;
+    char addr_buf[64];
+    for (size_t i = 0; i < ipv6.size(); i++) {
+      const char c = ipv6[i];
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                      (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+      if (!ok) return false;
+      addr_buf[i] = c;
+    }
+    addr_buf[ipv6.size()] = '\0';
+    struct in6_addr addr6{};
+    if (::inet_pton(AF_INET6, addr_buf, &addr6) != 1) return false;
+    std::string_view tail = authority.substr(close + 1);
+    if (tail.empty()) return true;
+    if (tail.front() != ':') return false;
+    return is_valid_port(tail.substr(1));
+  }
+
+  if (authority.find('[') != std::string_view::npos || authority.find(']') != std::string_view::npos) {
+    return false;
+  }
+  const size_t colon = authority.find(':');
+  std::string_view host = (colon == std::string_view::npos) ? authority : authority.substr(0, colon);
+  if (host.empty()) return false;
+  for (unsigned char c : host) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~';
+    if (!ok) return false;
+  }
+  if (colon != std::string_view::npos) {
+    return is_valid_port(authority.substr(colon + 1));
+  }
+  return true;
+}
+
+static bool normalize_request_target(std::string_view target, std::string& path_out, std::string& query_out,
+                                     std::string* authority_out = nullptr) {
+  if (authority_out) authority_out->clear();
+  if (target.empty()) return false;
+  if (target == "*") {
+    path_out.assign("*");
+    query_out.clear();
+    return true;
+  }
+  size_t qm = target.find('?');
+  std::string_view raw_path = (qm == std::string_view::npos) ? target : target.substr(0, qm);
+  std::string_view raw_query = (qm == std::string_view::npos) ? std::string_view{} : target.substr(qm + 1);
+  if (raw_path.empty()) return false;
+  if (raw_path[0] == '/') {
+    path_out.assign(raw_path);
+    query_out.assign(raw_query);
+    return true;
+  }
+  size_t auth_start = 0;
+  if (raw_path.size() >= 7 && iequals_ascii(raw_path.substr(0, 7), "http://")) {
+    auth_start = 7;
+  } else if (raw_path.size() >= 8 && iequals_ascii(raw_path.substr(0, 8), "https://")) {
+    auth_start = 8;
+  } else {
+    return false;
+  }
+  std::string_view rest = raw_path.substr(auth_start);
+  size_t slash = rest.find('/');
+  std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+  if (!is_valid_authority(authority)) return false;
+  if (authority_out) authority_out->assign(authority);
+  if (slash == std::string_view::npos) {
+    path_out.assign("/");
+  } else {
+    path_out.assign(rest.substr(slash));
+  }
+  query_out.assign(raw_query);
+  return true;
+}
+
 bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
                   int* http_status, size_t max_header_bytes, size_t max_header_count,
                   size_t max_request_line_bytes, ReadTimeouts timeouts, ReadError* err_kind) {
@@ -297,9 +403,10 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   }
   rq.method.assign(method);
   rq.version.assign(version);
-  size_t qm = target.find('?');
-  rq.path.assign(qm == std::string_view::npos ? target : target.substr(0, qm));
-  if (qm != std::string_view::npos) rq.query.assign(target.substr(qm + 1));
+  std::string target_authority;
+  if (!normalize_request_target(target, rq.path, rq.query, &target_authority)) {
+    return fail(400, ReadError::BadRequest, "invalid request target");
+  }
 
   size_t pos = (le == std::string_view::npos) ? head.size() : le + 2;
   size_t header_count = 0;
@@ -334,6 +441,11 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
       te_count++;
     }
     rq.headers[std::move(name)] = std::move(val);
+  }
+  // RFC 9112 §3.2.2: when an absolute-form request-target is received, ignore the received
+  // Host header (if any) and use the validated authority from the request-target instead.
+  if (!target_authority.empty()) {
+    rq.headers["host"] = std::move(target_authority);
   }
   if (cl_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Content-Length header");
