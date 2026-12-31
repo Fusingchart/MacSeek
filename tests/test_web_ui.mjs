@@ -3449,6 +3449,135 @@ test("fast startup deduplicates /v1/tokenize when initStorage() finishes before 
   assert.equal(emptyTokenizeCalls, 0);
 });
 
+test("same-length edits to system prompt, tools JSON, schema, and input invalidate budget freshness and re-tokenize", async () => {
+  let tokenizeCalls = 0;
+  const h = createHarness([{ role: "user", content: "Hello" }], {
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        return { ok: true, json: async () => ({ count: 10 + tokenizeCalls, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const baseline = tokenizeCalls;
+  assert.ok(baseline >= 1);
+
+  // Same-length edit to system prompt must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.system = "Be helpful.";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 1);
+  h.api.prefs.system = "Be concise."; // exact same length (11 chars)
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 2, "Same-length system prompt edit must trigger /v1/tokenize");
+
+  // Same-length edit to tools JSON must invalidate freshness and trigger a new /v1/tokenize call.
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"foo"}}]';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 3);
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"bar"}}]'; // exact same length
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 4, "Same-length tools JSON edit must trigger /v1/tokenize");
+
+  // Same-length middle edit to input (> 64 chars so prefix & suffix match) must trigger /v1/tokenize.
+  const pad = "a".repeat(40);
+  h.byId.get("input").value = `${pad}XXXX${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 5);
+  h.byId.get("input").value = `${pad}YYYY${pad}`;
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 6, "Same-length middle edit to #input must trigger /v1/tokenize");
+
+  // Same-length edit to schema_body must also invalidate freshness.
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = '{"type":"object","properties":{"a":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 7);
+  h.api.prefs.schema_body = '{"type":"object","properties":{"b":{"type":"string"}}}';
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, baseline + 8, "Same-length schema_body edit must trigger /v1/tokenize");
+});
+
+test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
+  const puts = [];
+  const customIdb = {
+    open() {
+      const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get() {
+                    const gr = { result: undefined, onsuccess: null, onerror: null };
+                    queueMicrotask(() => { if (gr.onsuccess) gr.onsuccess(); });
+                    return gr;
+                  },
+                  put(val) {
+                    const pr = { onsuccess: null, onerror: null };
+                    puts.push({ val, finish: () => { if (pr.onsuccess) pr.onsuccess(); if (tx.oncomplete) tx.oncomplete(); } });
+                    return pr;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+
+  const h = createHarness([], { indexedDB: customIdb });
+  await new Promise((r) => setImmediate(r));
+
+  // First save with large payload.
+  h.api.addNode(null, { role: "user", content: "x".repeat(4000) });
+  const p1 = h.api.save();
+  const largeBytes = h.api.getStorageState().bytes;
+  assert.ok(largeBytes > 4000);
+
+  // Before save #1 finishes, replace with a much smaller chat and trigger save #2.
+  h.api.setMsgs([{ role: "user", content: "tiny" }]);
+  const p2 = h.api.save();
+  const smallBytes = h.api.getStorageState().bytes;
+  assert.ok(smallBytes < 500);
+
+  // Let save #1 complete while save #2 is still pending.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 1);
+  puts[0].finish();
+  await p1;
+  assert.equal(h.api.getStorageState().bytes, smallBytes, "Stale save #1 must not overwrite newer storageState.bytes");
+
+  // Now let save #2 complete.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(puts.length, 2);
+  puts[1].finish();
+  await p2;
+  assert.equal(h.api.getStorageState().bytes, smallBytes);
+});
+
 test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
   const html = fs.readFileSync(HTML_PATH, "utf8");
 

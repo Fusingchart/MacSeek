@@ -1287,6 +1287,7 @@ let idbConn = null;
 let transcriptDirty = false;
 let legacyChatPresent = false;
 let persistQueue = Promise.resolve();
+let persistSeq = 0;
 const storageState = { mode: "idb", bytes: 0, reason: "", warningDismissed: false };
 
 function formatBytes(n) {
@@ -1399,6 +1400,7 @@ function idbPut(db, key, val) {
   });
 }
 function enqueuePersistTreeData(data, bytes) {
+  const seq = ++persistSeq;
   const run = async () => {
     try {
       const db = await idbOpen();
@@ -1415,9 +1417,9 @@ function enqueuePersistTreeData(data, bytes) {
         compacted = true;
         showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
       }
-      return { ok: true, bytes: persistedBytes, compacted, error: null };
+      return { ok: true, bytes: persistedBytes, compacted, error: null, seq };
     } catch (error) {
-      return { ok: false, bytes, compacted: false, error };
+      return { ok: false, bytes, compacted: false, error, seq };
     }
   };
   const next = persistQueue.then(run, run);
@@ -1502,13 +1504,15 @@ async function initStorage() {
       const { data, bytes } = serializeTree(loadedTree);
       const res = await enqueuePersistTreeData(data, bytes);
       if (!res.ok) {
-        storageState.bytes = serializeTree(tree).bytes;
-        enterStorageFallback(res.error);
+        if (res.seq === persistSeq) {
+          storageState.bytes = serializeTree(tree).bytes;
+          enterStorageFallback(res.error);
+        }
         if (!transcriptDirty && tree.rootIds.length) scheduleBudget(true);
         return;
       }
       clearLegacyChatStorage();
-      if (!transcriptDirty) {
+      if (!transcriptDirty && res.seq === persistSeq) {
         tree = loadedTree;
         storageState.mode = "idb";
         storageState.reason = "";
@@ -3538,13 +3542,15 @@ function save() {
   renderStorageBar();
   return enqueuePersistTreeData(data, bytes).then((res) => {
     if (res.ok) {
-      storageState.bytes = res.bytes;
       clearLegacyChatStorage();
-      storageState.mode = "idb";
-      storageState.reason = "";
-      storageState.warningDismissed = false;
-      renderStorageBar();
-    } else {
+      if (res.seq === persistSeq) {
+        storageState.bytes = res.bytes;
+        storageState.mode = "idb";
+        storageState.reason = "";
+        storageState.warningDismissed = false;
+        renderStorageBar();
+      }
+    } else if (res.seq === persistSeq) {
       enterStorageFallback(res.error);
     }
     return res;
@@ -4103,11 +4109,23 @@ function estimatePayloadTokens(messages) {
   return n;
 }
 
+function hashString(s) {
+  const str = String(s || "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 function computeDraftKey() {
   const path = getActivePath();
   const inputVal = $("#input") ? $("#input").value : "";
   const attSig = attachments.map((a) => `${a.id}:${a.size}:${a.name}`).join(",");
-  return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${prefs.system.length}|${(prefs.tools || "").length}|${inputVal.length}:${inputVal.slice(0, 32)}:${inputVal.slice(-32)}|${attSig}`;
+  return `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}|${hashString(inputVal)}|${attSig}`;
 }
 
 function isOverflow() {
