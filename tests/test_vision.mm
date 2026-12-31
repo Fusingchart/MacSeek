@@ -142,7 +142,7 @@ SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, 
       amax = std::max(amax, std::fabs(vals[i]));
     }
     const float d = amax > 0.0f ? amax / 127.0f : 1.0f;
-    const __fp16 h = (__fp16)d;
+    const _Float16 h = (_Float16)d;
     uint16_t d_bits;
     memcpy(&d_bits, &h, 2);
     memcpy(t.raw.data() + b * 34, &d_bits, 2);
@@ -211,18 +211,20 @@ std::vector<uint8_t> make_test_pdf(int w, int h) {
   return std::vector<uint8_t>(bytes, bytes + [out length]);
 }
 
-std::string write_bad_mmproj_meta(int64_t n_layers, int64_t patch_size, int64_t downsample, int64_t min_pixels) {
+std::string write_bad_mmproj_meta(int64_t n_layers, int64_t patch_size, int64_t downsample, int64_t min_pixels,
+                                  int64_t dim = 128, int64_t n_heads = 2, int64_t inter_dim = 256,
+                                  int64_t proj_dim = 256) {
   std::vector<uint8_t> gguf;
   gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
   write_u32(gguf, 3);
   write_u64(gguf, 0);  // 0 tensors
   write_u64(gguf, 9);  // 9 metadata KVs
   write_kv_i64(gguf, "clip.vision.block_count", n_layers);
-  write_kv_i64(gguf, "clip.vision.embedding_length", 128);
-  write_kv_i64(gguf, "clip.vision.attention.head_count", 2);
-  write_kv_i64(gguf, "clip.vision.feed_forward_length", 256);
+  write_kv_i64(gguf, "clip.vision.embedding_length", dim);
+  write_kv_i64(gguf, "clip.vision.attention.head_count", n_heads);
+  write_kv_i64(gguf, "clip.vision.feed_forward_length", inter_dim);
   write_kv_i64(gguf, "clip.vision.patch_size", patch_size);
-  write_kv_i64(gguf, "clip.vision.projection_dim", 256);
+  write_kv_i64(gguf, "clip.vision.projection_dim", proj_dim);
   write_kv_i64(gguf, "clip.vision.projector.scale_factor", downsample);
   write_kv_i64(gguf, "clip.vision.image_min_pixels", min_pixels);
   write_kv_f32(gguf, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
@@ -233,6 +235,21 @@ std::string write_bad_mmproj_meta(int64_t n_layers, int64_t patch_size, int64_t 
   size_t off = 0;
   while (off < gguf.size()) {
     ssize_t w = write(fd, gguf.data() + off, gguf.size() - off);
+    CHECK(w > 0);
+    off += (size_t)w;
+  }
+  close(fd);
+  return std::string(tmpl);
+}
+
+std::string write_raw_temp_file(const void* data, size_t len) {
+  char tmpl[] = "/tmp/macseek_bad_gguf_XXXXXX";
+  int fd = mkstemp(tmpl);
+  CHECK(fd >= 0);
+  const uint8_t* p = (const uint8_t*)data;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = write(fd, p + off, len - off);
     CHECK(w > 0);
     off += (size_t)w;
   }
@@ -1158,6 +1175,53 @@ int main() {
                                       make_chat_body({"data:image/png;base64,bm90LWEtcG5n"}));
       CHECK(r_bad.status == 400);
 
+      // Truncated PNG (missing IEND, mid-IDAT cut) and truncated JPEG (missing EOI) -> decode failure + HTTP 400
+      {
+        // (a) PNG missing trailing 12-byte IEND chunk
+        CHECK(png_120x80.size() > 12 && memcmp(png_120x80.data() + png_120x80.size() - 8, "IEND", 4) == 0);
+        const std::vector<uint8_t> png_no_iend(png_120x80.begin(), png_120x80.end() - 12);
+
+        // (b) PNG cut midway through its IDAT chunk payload
+        size_t idat_cut = 0;
+        for (size_t pos = 8; pos + 12 <= png_320x240.size();) {
+          const uint32_t clen = ((uint32_t)png_320x240[pos] << 24) | ((uint32_t)png_320x240[pos + 1] << 16) |
+                                ((uint32_t)png_320x240[pos + 2] << 8) | (uint32_t)png_320x240[pos + 3];
+          if (memcmp(png_320x240.data() + pos + 4, "IDAT", 4) == 0 && clen >= 2) {
+            idat_cut = pos + 8 + (size_t)(clen / 2);
+            break;
+          }
+          pos += 12 + (size_t)clen;
+        }
+        CHECK(idat_cut > 0 && idat_cut < png_320x240.size());
+        const std::vector<uint8_t> png_mid_idat(png_320x240.begin(), png_320x240.begin() + (ptrdiff_t)idat_cut);
+
+        // (c) JPEG missing trailing 2-byte EOI marker (0xFF 0xD9)
+        CHECK(jpg_320x240.size() > 4 && jpg_320x240[jpg_320x240.size() - 2] == 0xFF &&
+              jpg_320x240[jpg_320x240.size() - 1] == 0xD9);
+        const std::vector<uint8_t> jpg_no_eoi(jpg_320x240.begin(), jpg_320x240.end() - 2);
+
+        struct TruncCase {
+          const std::vector<uint8_t>* data;
+          const char* mime;
+        };
+        const TruncCase trunc_cases[] = {
+            {&png_no_iend, "image/png"},
+            {&png_mid_idat, "image/png"},
+            {&jpg_no_eoi, "image/jpeg"},
+        };
+        for (const auto& tc : trunc_cases) {
+          std::vector<float> tmp_patches;
+          int tvh = 0, tvw = 0, tlh = 0, tlw = 0;
+          bool ob = false;
+          err.clear();
+          CHECK(!ve->decode_to_patches(tc.data->data(), tc.data->size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob));
+          CHECK(!ob && tmp_patches.empty() && !err.empty());
+          const std::string url =
+              std::string("data:") + tc.mime + ";base64," + b64_encode(tc.data->data(), tc.data->size());
+          CHECK(http_post_json(port, "/v1/chat/completions", make_chat_body({url})).status == 400);
+        }
+      }
+
       // Disallowed ImageIO UTIs (TIFF, PDF) rejected in inspect_image_header, decode_to_patches, and HTTP 400;
       // allowed formats (BMP, GIF) pass inspect_image_header.
       {
@@ -1190,6 +1254,10 @@ int main() {
 
         CHECK(ve->inspect_image_header(bmp_img.data(), bmp_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
         CHECK(ve->inspect_image_header(gif_img.data(), gif_img.size(), iw, ih, &err, &ob) && iw == 32 && ih == 32);
+        CHECK(ve->decode_to_patches(bmp_img.data(), bmp_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob) &&
+              !tmp_patches.empty());
+        CHECK(ve->decode_to_patches(gif_img.data(), gif_img.size(), tmp_patches, tvh, tvw, tlh, tlw, &err, &ob) &&
+              !tmp_patches.empty());
       }
 
       // Strict base64 validation: reject mid-stream '=', trailing garbage after '=', invalid padding counts,
@@ -1265,6 +1333,66 @@ int main() {
           auto bad_ve = ds41::VisionEncoder::load(bad_path, &err, false);
           unlink(bad_path.c_str());
           CHECK(!bad_ve && !err.empty());
+        }
+
+        // Malformed / truncated mmproj GGUF files rejected cleanly without throwing uncaught exceptions
+        {
+          const char bad_magic[] = "NOT_A_GGUF_FILE!";
+          const std::string p_magic = write_raw_temp_file(bad_magic, sizeof(bad_magic) - 1);
+          err.clear();
+          auto ve_magic = ds41::VisionEncoder::load(p_magic, &err, false);
+          unlink(p_magic.c_str());
+          CHECK(!ve_magic && !err.empty());
+
+          const uint8_t trunc_hdr[] = {'G', 'G', 'U', 'F', 3, 0, 0, 0};
+          const std::string p_trunc = write_raw_temp_file(trunc_hdr, sizeof(trunc_hdr));
+          err.clear();
+          auto ve_trunc = ds41::VisionEncoder::load(p_trunc, &err, false);
+          unlink(p_trunc.c_str());
+          CHECK(!ve_trunc && !err.empty());
+        }
+
+        // Oversized combined-dimension mmproj (passes individual bounds, exceeds total Metal weight cap)
+        {
+          struct OversizedCase { int64_t nl, d, h, i, ps, ds, pd; };
+          const OversizedCase oversized_cases[] = {
+              {64, 4096, 64, 16384, 14, 3, 4096},        // ~34 GB > 8 GiB cap
+              {256, 65536, 1024, 262144, 256, 16, 65536}, // ~34 TiB > 8 GiB cap
+          };
+          for (const auto& oc : oversized_cases) {
+            const std::string p_big = write_bad_mmproj_meta(oc.nl, oc.ps, oc.ds, 7056, oc.d, oc.h, oc.i, oc.pd);
+            err.clear();
+            auto ve_big = ds41::VisionEncoder::load(p_big, &err, false);
+            unlink(p_big.c_str());
+            CHECK(!ve_big && !err.empty());
+          }
+        }
+
+        // plan_grid() with downsample == 1 and extreme aspect ratios must never yield best_h == 0 or best_w == 0
+        {
+          SynthTensors S1;
+          const std::string r1_gguf = write_synthetic_mmproj(1, 128, 2, 256, P, /*R=*/1, PD, S1);
+          err.clear();
+          auto ve_r1 = ds41::VisionEncoder::load(r1_gguf, &err, false);
+          unlink(r1_gguf.c_str());
+          CHECK(ve_r1 && err.empty());
+          const std::pair<int, int> extreme_dims[] = {
+              {15312, 15}, {15, 7656}, {16384, 15}, {15, 16384}, {16384, 1}, {1, 16384},
+          };
+          for (auto [iw, ih] : extreme_dims) {
+            int glh = 0, glw = 0, gbh = 0, gbw = 0;
+            ve_r1->plan_grid(iw, ih, glh, glw, gbh, gbw);
+            const int ntok = glh * (glw + 1) + 2;
+            CHECK(gbh >= P && gbw >= P && gbh % P == 0 && gbw % P == 0);
+            CHECK(glh >= 1 && glw >= 1 && ntok <= ve_r1->max_image_tokens());
+          }
+          const auto wide_png = make_test_png(15312, 15);
+          std::vector<float> wide_patches;
+          int wvh = 0, wvw = 0, wlh = 0, wlw = 0;
+          bool ob = false;
+          err.clear();
+          CHECK(ve_r1->decode_to_patches(wide_png.data(), wide_png.size(), wide_patches, wvh, wvw, wlh, wlw, &err, &ob));
+          CHECK(!ob && wvh >= 1 && wvw >= 1 && !wide_patches.empty());
         }
       }
 

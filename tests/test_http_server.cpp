@@ -6,7 +6,12 @@
 //   - Clean teardown (Server::stop() and ~Server()) unblocking active sockets and joining all threads
 //   - Async-signal-safe wait() wakeup on SIGINT / SIGTERM
 //   - Latency / throughput check on healthy streaming and non-streaming requests
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -14,13 +19,16 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "server/http.hpp"
@@ -55,6 +63,78 @@ static int g_fail = 0;
   } while (0)
 
 namespace {
+
+enum class Send503Fault : int {
+  Off = 0,
+  EagainAll = 1,
+  ShortWriteOnce = 2,
+};
+
+std::atomic<int> g_send_503_fault{0};
+std::atomic<int> g_send_503_hits{0};
+std::mutex g_short_write_mu;
+std::unordered_set<int> g_short_written_fds;
+
+using RealSendFn = ssize_t (*)(int, const void*, size_t, int);
+RealSendFn get_real_send() {
+  static RealSendFn fn = reinterpret_cast<RealSendFn>(::dlsym(RTLD_NEXT, "send"));
+  return fn;
+}
+
+struct ScopedSend503Fault {
+  explicit ScopedSend503Fault(Send503Fault mode) {
+    {
+      std::lock_guard<std::mutex> lk(g_short_write_mu);
+      g_short_written_fds.clear();
+    }
+    g_send_503_hits.store(0, std::memory_order_relaxed);
+    g_send_503_fault.store((int)mode, std::memory_order_release);
+  }
+  ~ScopedSend503Fault() {
+    g_send_503_fault.store((int)Send503Fault::Off, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_short_write_mu);
+    g_short_written_fds.clear();
+  }
+};
+
+int count_open_fds() {
+#if defined(__APPLE__)
+  const char* dir_path = "/dev/fd";
+#else
+  const char* dir_path = "/proc/self/fd";
+#endif
+  DIR* d = ::opendir(dir_path);
+  if (!d) return -1;
+  int n = 0;
+  while (struct dirent* e = ::readdir(d)) {
+    if (e->d_name[0] != '.') n++;
+  }
+  ::closedir(d);
+  return n;
+}
+
+bool peer_closed_within(int fd, int timeout_ms) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (true) {
+    auto now = std::chrono::steady_clock::now();
+    int rem = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (rem < 0) rem = 0;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, rem);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (rc == 0) return false;
+    char tmp[64];
+    ssize_t k = ::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
+    if (k == 0) return true;
+    if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    if (rem == 0) return false;
+  }
+}
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -274,6 +354,8 @@ void test_connection_cap_503(const tok::Tokenizer& tk) {
     if (r.status == 503) {
       got_503++;
       CHECK(r.headers.find("Connection: close") != std::string::npos);
+      CHECK(r.body.find("server busy: max connections reached") != std::string::npos);
+      CHECK(r.body.find("server_error") != std::string::npos);
     }
   }
   CHECK_EQ(got_503, 8);
@@ -653,7 +735,397 @@ void test_keep_alive_no_starvation(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: Non-blocking 503 rejections under send-buffer pressure (short writes + EAGAIN backpressure)
+// ---------------------------------------------------------------------------------------------------------------
+void test_nonblocking_503_backpressure(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  cfg.max_connections = 8;
+  cfg.worker_threads = 8;
+  cfg.write_timeout_ms = 250;
+
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+  int port = srv.port();
+
+  // Fill all max_connections slots.
+  std::vector<int> held;
+  for (int i = 0; i < cfg.max_connections; i++) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    held.push_back(fd);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  // 8a. Short write on initial 503 ::send() must complete via POLLOUT multiplexing with exact payload.
+  {
+    ScopedSend503Fault fault(Send503Fault::ShortWriteOnce);
+    Resp r = http_req(port, "GET", "/health", "", 2000);
+    CHECK_EQ(r.status, 503);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    CHECK(r.headers.find("Content-Type: application/json") != std::string::npos);
+    CHECK(r.body.find("server busy: max connections reached") != std::string::npos);
+    CHECK(r.body.find("server_error") != std::string::npos);
+    CHECK(g_send_503_hits.load(std::memory_order_relaxed) >= 1);
+  }
+
+  // 8b. 8 excess connections hitting EAGAIN on 503 writes must not stall accept_loop for GET /health.
+  {
+    ScopedSend503Fault fault(Send503Fault::EagainAll);
+    std::vector<int> excess;
+    for (int i = 0; i < 8; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      excess.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Free one slot and verify GET /health is accepted promptly (well under reject_to = 250 ms).
+    ::close(held.back());
+    held.pop_back();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    auto t0 = SteadyClock::now();
+    Resp ok = http_req(port, "GET", "/health", "", 2000);
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(ok.status, 200);
+    CHECK(ms < 50.0);
+    CHECK(g_send_503_hits.load(std::memory_order_relaxed) >= 8);
+
+    for (int fd : excess) ::close(fd);
+  }
+
+  for (int fd : held) ::close(fd);
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Bounded pending_rejects cap and descriptor leak cleanup under excess connection floods
+// ---------------------------------------------------------------------------------------------------------------
+void test_pending_rejects_bounded_no_fd_leak(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 4;
+    cfg.write_timeout_ms = 120;
+
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    constexpr int kFlood = 16;
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault fault(Send503Fault::EagainAll);
+      for (int i = 0; i < kFlood; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      // Give accept_loop time to accept all 16 excess connections; at most max_connections (4)
+      // may remain in pending_rejects while the other 12 overflow sockets close immediately.
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      int closed_early = 0;
+      for (int fd : excess) {
+        if (peer_closed_within(fd, 0)) closed_early++;
+      }
+      CHECK(closed_early >= kFlood - cfg.max_connections);
+
+      // After reject_to (120 ms) elapses, all remaining pending_rejects entries must expire and close.
+      int closed_after_expiry = 0;
+      for (int fd : excess) {
+        if (peer_closed_within(fd, 350)) closed_after_expiry++;
+      }
+      CHECK_EQ(closed_after_expiry, kFlood);
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 10: Server::stop() completes in < 50 ms during active 503 backpressure and closes pending rejects
+// ---------------------------------------------------------------------------------------------------------------
+void test_stop_fast_during_503_backpressure(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 4;
+    cfg.write_timeout_ms = 250;
+
+    server::Server srv(tk, be, cfg);
+    CHECK(srv.start());
+    int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault fault(Send503Fault::EagainAll);
+      for (int i = 0; i < cfg.max_connections; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+      auto t0 = SteadyClock::now();
+      srv.stop();
+      double stop_ms = elapsed_ms(t0);
+      CHECK(stop_ms < 50.0);
+
+      // Every pending rejected socket must have been closed immediately by accept_loop's exit guard.
+      for (int fd : excess) {
+        CHECK(peer_closed_within(fd, 50));
+      }
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 11: /v1/tokenize & /tokenize prompt byte limits and direct token ID serialization
+// ---------------------------------------------------------------------------------------------------------------
+class FixedContextBackend : public server::EchoBackend {
+ public:
+  FixedContextBackend(const tok::Tokenizer& tk, int max_ctx) : server::EchoBackend(tk), max_ctx_(max_ctx) {}
+  int max_context() const override { return max_ctx_; }
+
+ private:
+  int max_ctx_ = 0;
+};
+
+void test_tokenize_limits_and_serialization(const tok::Tokenizer& tk) {
+  // Part A: max_context() > 0 -> prompt_byte_limit() = min(max_body_bytes, max_ctx * 32)
+  {
+    constexpr int kMaxCtx = 16;  // limit = 512 bytes
+    constexpr size_t kLimit = (size_t)kMaxCtx * 32;
+    FixedContextBackend be(tk, kMaxCtx);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 4u << 20;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // Preserved HTTP 400 validation errors
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{bad").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", "{}").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize", R"({"content":123})").status, 400);
+    CHECK_EQ(http_req(port, "POST", "/v1/tokenize",
+                      R"({"content":"a","messages":[{"role":"user","content":"a"}]})")
+                 .status,
+             400);
+
+    // Oversized content -> HTTP 413 with standard error_json format on both /v1/tokenize and /tokenize
+    {
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(std::string(kLimit + 1, 'a')));
+      req.set("return_tokens", json::Value(true));
+      for (const char* path : {"/v1/tokenize", "/tokenize"}) {
+        Resp r = http_req(port, "POST", path, req.dump());
+        CHECK_EQ(r.status, 413);
+        json::Value j;
+        std::string jerr;
+        CHECK(json::parse(r.body, j, &jerr));
+        CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+        CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+      }
+    }
+
+    // Content exactly at prompt_byte_limit() -> HTTP 200 with exact token ID parity
+    {
+      const std::string exact(kLimit, 'b');
+      const auto expected = tk.encode(exact, true, false);
+      json::Value req = json::Value::object();
+      req.set("content", json::Value(exact));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), 0LL);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // Oversized messages (formatted prompt > max_prompt) -> HTTP 413
+    {
+      json::Value msg = json::Value::object();
+      msg.set("role", json::Value("user"));
+      msg.set("content", json::Value(std::string(kLimit + 1, 'c')));
+      json::Value msgs = json::Value::array();
+      msgs.push_back(std::move(msg));
+      json::Value req = json::Value::object();
+      req.set("messages", std::move(msgs));
+      req.set("return_tokens", json::Value(true));
+      Resp r = http_req(port, "POST", "/v1/tokenize", req.dump());
+      CHECK_EQ(r.status, 413);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK(j["error"]["message"].str().find("prompt too large") != std::string::npos);
+    }
+
+    // return_tokens: true with mixed text & special token -> exact JSON & token ID parity
+    {
+      const std::string text = "hello <think> world!";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/tokenize",
+                        R"({"content":"hello <think> world!","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(),
+               std::max<long long>(0, (long long)kMaxCtx - (long long)expected.size()));
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), expected.size());
+      for (size_t i = 0; i < expected.size() && i < j["tokens"].size(); i++) {
+        CHECK_EQ(j["tokens"][i].as_int(), (long long)expected[i]);
+      }
+    }
+
+    // return_tokens: false omits "tokens" key
+    {
+      const std::string text = "hello";
+      const auto expected = tk.encode(text, true, false);
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"hello","return_tokens":false})");
+      CHECK_EQ(r.status, 200);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), (long long)expected.size());
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx - (long long)expected.size());
+      CHECK(j.find("tokens") == nullptr);
+    }
+
+    // Empty input with return_tokens: true emits "tokens": []
+    {
+      Resp r = http_req(port, "POST", "/v1/tokenize",
+                        R"({"content":"","return_tokens":true})");
+      CHECK_EQ(r.status, 200);
+      CHECK(r.body.find("\"tokens\": []") != std::string::npos);
+      json::Value j;
+      std::string jerr;
+      CHECK(json::parse(r.body, j, &jerr));
+      CHECK_EQ(j["count"].as_int(), 0LL);
+      CHECK_EQ(j["context_max"].as_int(), (long long)kMaxCtx);
+      CHECK_EQ(j["remaining"].as_int(), (long long)kMaxCtx);
+      CHECK(j["tokens"].is_array());
+      CHECK_EQ(j["tokens"].size(), (size_t)0);
+    }
+
+    srv.stop();
+  }
+
+  // Part B: max_context() <= 0 falls back to cfg_.max_prompt_bytes
+  {
+    server::EchoBackend be(tk);  // max_context() == 0
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_body_bytes = 1u << 20;
+    cfg.max_prompt_bytes = 128;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    // 129 bytes > cfg.max_prompt_bytes (128) -> HTTP 413
+    json::Value over = json::Value::object();
+    over.set("content", json::Value(std::string(129, 'x')));
+    Resp r_over = http_req(port, "POST", "/v1/tokenize", over.dump());
+    CHECK_EQ(r_over.status, 413);
+
+    // 128 bytes == cfg.max_prompt_bytes -> HTTP 200, context_max == 0, remaining == 0
+    json::Value ok = json::Value::object();
+    ok.set("content", json::Value(std::string(128, 'x')));
+    ok.set("return_tokens", json::Value(true));
+    Resp r_ok = http_req(port, "POST", "/v1/tokenize", ok.dump());
+    CHECK_EQ(r_ok.status, 200);
+    json::Value j;
+    std::string jerr;
+    CHECK(json::parse(r_ok.body, j, &jerr));
+    CHECK_EQ(j["count"].as_int(), 128LL);
+    CHECK_EQ(j["context_max"].as_int(), 0LL);
+    CHECK_EQ(j["remaining"].as_int(), 0LL);
+    CHECK(j["tokens"].is_array());
+    CHECK_EQ(j["tokens"].size(), (size_t)128);
+
+    srv.stop();
+  }
+}
+
 }  // namespace
+
+extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
+  const int mode = g_send_503_fault.load(std::memory_order_acquire);
+  if (mode != (int)Send503Fault::Off && buf && len >= 12 &&
+      std::memcmp(buf, "HTTP/1.1 503", 12) == 0) {
+    g_send_503_hits.fetch_add(1, std::memory_order_relaxed);
+    if (mode == (int)Send503Fault::EagainAll) {
+      errno = EAGAIN;
+      return -1;
+    }
+    if (mode == (int)Send503Fault::ShortWriteOnce) {
+      bool do_short = false;
+      {
+        std::lock_guard<std::mutex> lk(g_short_write_mu);
+        do_short = g_short_written_fds.insert(fd).second;
+      }
+      if (do_short && len > 16) {
+        return get_real_send()(fd, buf, 16, flags);
+      }
+    }
+  }
+  return get_real_send()(fd, buf, len, flags);
+}
 
 int main() {
   auto tk = make_test_tokenizer();
@@ -666,6 +1138,10 @@ int main() {
   test_signal_shutdown(*tk);
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
+  test_nonblocking_503_backpressure(*tk);
+  test_pending_rejects_bounded_no_fd_leak(*tk);
+  test_stop_fast_during_503_backpressure(*tk);
+  test_tokenize_limits_and_serialization(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
