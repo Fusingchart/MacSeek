@@ -268,8 +268,15 @@ void test_file_validation_and_rollback(attn::State& st) {
     expect_pre_reject(b, cfg);
   }
 
-  // Bad version (v1 and v3)
-  for (uint64_t bad_ver : {1ull, 3ull, 0ull}) {
+  // Verify saved file writes current v3 format header
+  {
+    uint64_t saved_ver = 0;
+    memcpy(&saved_ver, good_bytes.data() + 8, 8);
+    CHECK(saved_ver == ds41::kStateVersion);
+  }
+
+  // Bad version (v0, v1, and v4)
+  for (uint64_t bad_ver : {0ull, 1ull, 4ull}) {
     auto b = good_bytes;
     memcpy(b.data() + 8, &bad_ver, 8);
     expect_pre_reject(b, cfg);
@@ -372,25 +379,176 @@ void test_file_validation_and_rollback(attn::State& st) {
     expect_mid_load_reset(b);
   }
 
-  // Flipped bit in span data (bad checksum)
-  {
+  // Flipped bit in span data across all four 8-byte lanes (bad checksum)
+  for (size_t lane_off : {0ull, 8ull, 16ull, 24ull, 31ull}) {
     auto b = good_bytes;
-    b[68] ^= 0x01;  // first byte of span 0 data
+    b[68 + lane_off] ^= 0x01;  // span 0 data
     expect_mid_load_reset(b);
   }
 
-  // Flipped bit in hs.hist[0] (hs.pos still matches, caught by payload checksum)
-  {
+  // Flipped bit in hs.hist[0] and hs.hist[2] (hs.pos still matches, caught by payload checksum)
+  for (size_t hs_off : {0ull, 11ull}) {
     auto b = good_bytes;
-    b[40] ^= 0x01;
+    b[40 + hs_off] ^= 0x01;
     expect_mid_load_reset(b);
   }
 
-  // Flipped bit in trailing checksum footer
+  // Flipped bit in trailing checksum footer (first and last byte)
+  {
+    auto b = good_bytes;
+    b[b.size() - 8] ^= 0x01;
+    expect_mid_load_reset(b);
+  }
   {
     auto b = good_bytes;
     b.back() ^= 0x01;
     expect_mid_load_reset(b);
+  }
+
+  // Downgrading v3 header version to v2 without recomputing Fnv1a64 checksum must fail mid-load
+  {
+    auto b = good_bytes;
+    const uint64_t v2_ver = ds41::kStateVersionV2;
+    memcpy(b.data() + 8, &v2_ver, 8);
+    expect_mid_load_reset(b);
+  }
+}
+
+void test_v2_compatibility(attn::State& st) {
+  printf("v2 backward compatibility (Fnv1a64 load and corruption rollback)\n");
+  const ds41::Config cfg;
+  const int saved_pos = 29;
+  fill_pattern(st, saved_pos, 0x3C);
+  EngramHasher::State saved_hs{};
+  saved_hs.hist[0] = 1001; saved_hs.hist[1] = 2002; saved_hs.hist[2] = 3003; saved_hs.pos = saved_pos;
+
+  // Build a valid v2 file manually using Fnv1a64
+  auto fnv1a_update = [](uint64_t& h, const void* data, size_t n) {
+    const auto* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
+  };
+
+  std::vector<uint8_t> v2_bytes;
+  auto push_raw = [&](const void* p, size_t n) {
+    const auto* c = (const uint8_t*)p;
+    v2_bytes.insert(v2_bytes.end(), c, c + n);
+  };
+
+  auto spans = attn::persistent_state(st, saved_pos);
+  CHECK(!spans.empty());
+  const uint64_t hdr[5] = {
+      ds41::kStateMagic,
+      ds41::kStateVersionV2,
+      ds41::state_config_fingerprint(cfg),
+      (uint64_t)saved_pos,
+      (uint64_t)spans.size(),
+  };
+  push_raw(hdr, sizeof(hdr));
+
+  uint8_t hs_buf[ds41::kHasherStateBytes] = {};
+  ds41::pack_hasher_state(saved_hs, hs_buf);
+  push_raw(hs_buf, sizeof(hs_buf));
+
+  uint64_t cksum = 14695981039346656037ull;
+  fnv1a_update(cksum, hs_buf, sizeof(hs_buf));
+  for (const auto& sp : spans) {
+    const uint64_t len = (uint64_t)sp.bytes;
+    push_raw(&len, sizeof(len));
+    fnv1a_update(cksum, &len, sizeof(len));
+    if (sp.bytes > 0) {
+      push_raw(sp.buf.cpu(), sp.bytes);
+      fnv1a_update(cksum, sp.buf.cpu(), sp.bytes);
+    }
+  }
+  push_raw(&cksum, sizeof(cksum));
+
+  // Valid v2 file must load cleanly
+  {
+    TempFile tf(make_temp_path("v2_good"));
+    write_all(tf.path, v2_bytes);
+    fill_pattern(st, 64, 0x88);
+    EngramHasher::State loaded_hs{};
+    loaded_hs.hist[0] = 999; loaded_hs.pos = 64;
+    int loaded_pos = 64;
+    bool mutated = false, mid_err = false;
+    CHECK(ds41::load_state_file(
+        tf.path, cfg, st, loaded_hs, loaded_pos,
+        [&]() { mutated = true; },
+        [&]() { mid_err = true; }));
+    CHECK(mutated && !mid_err);
+    CHECK(loaded_pos == saved_pos);
+    CHECK(loaded_hs.hist[0] == 1001 && loaded_hs.hist[1] == 2002 &&
+          loaded_hs.hist[2] == 3003 && loaded_hs.pos == saved_pos);
+    CHECK(check_pattern(st, saved_pos, 0x3C));
+  }
+
+  // Bit flips in v2 hs_buf, span data, and trailing checksum must trigger rollback
+  for (size_t flip_off : {(size_t)40, (size_t)68, v2_bytes.size() - 1}) {
+    auto bad = v2_bytes;
+    bad[flip_off] ^= 0x01;
+    TempFile tf(make_temp_path("v2_bad"));
+    write_all(tf.path, bad);
+    fill_pattern(st, 12, 0x7E);
+    EngramHasher::State hs{};
+    hs.hist[0] = 555; hs.pos = 12;
+    int pos = 12;
+    bool mutated = false;
+    CHECK(!ds41::load_state_file(tf.path, cfg, st, hs, pos, [&]() { mutated = true; }));
+    CHECK(mutated);
+    CHECK(pos == 0 && hs.pos == 0 && hs.hist[0] == EngramHasher::kNone);
+    CHECK(is_all_zero(st));
+  }
+}
+
+void test_v3_non_32_aligned_spans(const attn::State& base_st) {
+  printf("v3 non-32-byte-aligned spans round-trip and tail corruption\n");
+  const ds41::Config cfg;
+  attn::State st = base_st;
+  // Shrink several window/cst spans to non-32-byte-aligned sizes covering 32B + 8B + 1B paths
+  st.win[0].size = 37;  // 32 + 5
+  st.win[1].size = 15;  // 8 + 7
+  st.win[2].size = 7;   // 7 tail bytes only
+  st.win[3].size = 1;   // 1 tail byte only
+  st.cst[0].size = 25;  // 24 + 1
+
+  const int pos = 17;
+  fill_pattern(st, pos, 0x4D);
+  EngramHasher::State hs{};
+  hs.hist[0] = 7; hs.hist[1] = 8; hs.hist[2] = 9; hs.pos = pos;
+
+  TempFile tf(make_temp_path("v3_unaligned"));
+  CHECK(ds41::save_state_file(tf.path, cfg, st, hs, pos));
+  const std::vector<uint8_t> good_bytes = read_all(tf.path);
+
+  // Round-trip load succeeds
+  fill_pattern(st, 40, 0xAA);
+  EngramHasher::State loaded_hs{};
+  int loaded_pos = 40;
+  CHECK(ds41::load_state_file(tf.path, cfg, st, loaded_hs, loaded_pos));
+  CHECK(loaded_pos == pos && loaded_hs.hist[0] == 7 && loaded_hs.hist[1] == 8 &&
+        loaded_hs.hist[2] == 9 && loaded_hs.pos == pos);
+  CHECK(check_pattern(st, pos, 0x4D));
+
+  // Flip the last (tail) byte of win[0] (37B), win[1] (15B), win[2] (7B), and win[3] (1B)
+  const size_t off_win0_last = 40 + ds41::kHasherStateBytes + 8 + 37 - 1;
+  const size_t off_win1_last = off_win0_last + 1 + 8 + 15 - 1;
+  const size_t off_win2_last = off_win1_last + 1 + 8 + 7 - 1;
+  const size_t off_win3_last = off_win2_last + 1 + 8 + 1 - 1;
+  for (size_t off : {off_win0_last, off_win1_last, off_win2_last, off_win3_last}) {
+    auto bad = good_bytes;
+    bad[off] ^= 0x80;
+    TempFile bf(make_temp_path("v3_unaligned_bad"));
+    write_all(bf.path, bad);
+    fill_pattern(st, 12, 0x55);
+    EngramHasher::State cur_hs{};
+    cur_hs.pos = 12;
+    int cur_pos = 12;
+    bool mid_cb = false;
+    CHECK(!ds41::load_state_file(bf.path, cfg, st, cur_hs, cur_pos, {}, [&]() { mid_cb = true; }));
+    CHECK(mid_cb);
   }
 }
 
@@ -487,6 +645,8 @@ int main() {
   test_padding_free_output(st);
   test_file_roundtrip(st);
   test_file_validation_and_rollback(st);
+  test_v2_compatibility(st);
+  test_v3_non_32_aligned_spans(st);
   test_snapshot_restore(st);
 
   printf("ALL STATE IO TESTS PASSED\n");
