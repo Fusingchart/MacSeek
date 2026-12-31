@@ -2702,8 +2702,98 @@ function matchFenceOpen(line) {
   const langMatch = rest.match(/^([\w#.+-]+)/);
   return { ch: marker[0], len: marker.length, lang: langMatch ? langMatch[1] : "" };
 }
+function normalizeMdText(src) {
+  return src.includes("\r") ? src.replace(/\r\n?/g, "\n") : src;
+}
+function findCommittedMdBoundary(norm, startOffset = 0) {
+  const tail = startOffset > 0 ? norm.slice(startOffset) : norm;
+  if (!tail.includes("\n")) return startOffset;
+  const lines = tail.split("\n");
+  const completeCount = lines.length - 1;
+  const lineEnds = new Array(completeCount);
+  let pos = startOffset;
+  for (let k = 0; k < completeCount; k++) {
+    pos += lines[k].length + 1;
+    lineEnds[k] = pos;
+  }
+  let i = 0;
+  let committed = startOffset;
+  while (i < completeCount) {
+    const l = lines[i];
+    const fence = matchFenceOpen(l);
+    if (fence) {
+      const closeRe = new RegExp(`^ {0,3}${fence.ch}{${fence.len},}[ \\t]*$`);
+      let j = i + 1;
+      while (j < completeCount && !closeRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j];
+      i = j + 1;
+      continue;
+    }
+    if (/^\s*$/.test(l) || headingRe.test(l) || hrRe.test(l)) {
+      committed = lineEnds[i];
+      i++;
+      continue;
+    }
+    if (listItemRe.test(l)) {
+      let j = i + 1;
+      while (j < completeCount && !hrRe.test(lines[j]) && listItemRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j - 1];
+      i = j;
+      continue;
+    }
+    if (quoteRe.test(l)) {
+      let j = i + 1;
+      while (j < completeCount && quoteRe.test(lines[j])) j++;
+      if (j >= completeCount) break;
+      committed = lineEnds[j - 1];
+      i = j;
+      continue;
+    }
+    if (isTableRow(l)) {
+      if (i + 1 >= completeCount) break;
+      if (isTableSep(lines[i + 1])) {
+        let j = i + 2;
+        while (j < completeCount && isTableRow(lines[j])) j++;
+        if (j >= completeCount) break;
+        committed = lineEnds[j - 1];
+        i = j;
+        continue;
+      }
+    }
+    let j = i + 1;
+    let terminated = false;
+    while (j < completeCount) {
+      const next = lines[j];
+      if (
+        /^\s*$/.test(next) ||
+        matchFenceOpen(next) ||
+        headingRe.test(next) ||
+        hrRe.test(next) ||
+        listItemRe.test(next) ||
+        quoteRe.test(next)
+      ) {
+        terminated = true;
+        break;
+      }
+      if (isTableRow(next)) {
+        if (j + 1 >= completeCount) return committed;
+        if (isTableSep(lines[j + 1])) {
+          terminated = true;
+          break;
+        }
+      }
+      j++;
+    }
+    if (!terminated) break;
+    committed = lineEnds[j - 1];
+    i = j;
+  }
+  return committed;
+}
 function md(src, depth = 0) {
-  const out = []; const lines = src.replace(/\r\n?/g, "\n").split("\n"); let i = 0;
+  const out = []; const lines = normalizeMdText(src).split("\n"); let i = 0;
   while (i < lines.length) {
     const l = lines[i];
     const fence = matchFenceOpen(l);
@@ -3136,6 +3226,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
   const state = {
     msg: m, idx, slots,
     reasoningLen: 0, renderedContent: "", renderedToolCallsJson: "",
+    committedLen: 0, committedPrefix: "", contentTail: null,
     progress: null, progressPct: null,
     expectedOpen: false, userToggledThink: false, autoCollapsed: false,
   };
@@ -3147,7 +3238,9 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     state.reasoningLen = m.reasoning.length;
   }
   patchProgressSlot(slots, state, m);
-  if (m.content) {
+  if (live) {
+    if (m.content) patchContentSlot(state, m.content);
+  } else if (m.content) {
     slots.content.innerHTML = md(m.content);
     state.renderedContent = m.content;
   }
@@ -3195,6 +3288,54 @@ function cancelRenderSoon() {
   if (renderRafId != null) { cancelAnimationFrame(renderRafId); renderRafId = null; }
   renderQueued = false;
 }
+function resetContentSlot(state) {
+  state.slots.content.textContent = "";
+  state.committedLen = 0;
+  state.committedPrefix = "";
+  state.contentTail = null;
+  state.renderedContent = "";
+}
+function insertHtmlBefore(parent, html, refNode) {
+  if (!html) return;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  while (tmp.firstChild) parent.insertBefore(tmp.firstChild, refNode);
+}
+function patchContentSlot(state, content) {
+  const container = state.slots.content;
+  if (!content) {
+    resetContentSlot(state);
+    return;
+  }
+  const norm = normalizeMdText(content);
+  if (!state.contentTail || !norm.startsWith(state.committedPrefix)) {
+    resetContentSlot(state);
+    const tail = document.createElement("div");
+    tail.className = "slot-content-tail";
+    container.appendChild(tail);
+    state.contentTail = tail;
+  }
+  const nextCommitted = findCommittedMdBoundary(norm, state.committedLen);
+  if (nextCommitted > state.committedLen) {
+    const chunkHtml = md(norm.slice(state.committedLen, nextCommitted));
+    if (chunkHtml) insertHtmlBefore(container, chunkHtml, state.contentTail);
+    state.committedLen = nextCommitted;
+    state.committedPrefix = norm.slice(0, nextCommitted);
+  }
+  const tailText = norm.slice(state.committedLen);
+  state.contentTail.innerHTML = tailText ? md(tailText) : "";
+  state.renderedContent = content;
+}
+function flattenContentTail(state) {
+  const tail = state.contentTail;
+  if (!tail) return;
+  const container = state.slots.content;
+  while (tail.firstChild) container.insertBefore(tail.firstChild, tail);
+  tail.remove();
+  state.contentTail = null;
+  state.committedLen = 0;
+  state.committedPrefix = "";
+}
 function patchActiveFields(state) {
   const m = state.msg, slots = state.slots;
   const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
@@ -3212,8 +3353,7 @@ function patchActiveFields(state) {
       state.expectedOpen = false;
       slots.thinkDetails.open = false;
     }
-    slots.content.innerHTML = content ? md(content) : "";
-    state.renderedContent = content;
+    patchContentSlot(state, content);
   }
   const toolCallsJson = hasTools ? JSON.stringify(m.tool_calls) : "";
   if (toolCallsJson !== state.renderedToolCallsJson) {
@@ -3266,6 +3406,7 @@ function finalizeActiveMessage() {
   const path = getActivePath();
   const isLatest = !m.id || (path.length > 0 && path[path.length - 1].id === m.id);
   patchActiveFields(state);
+  flattenContentTail(state);
   if (slots.thinkDetails && !state.userToggledThink && slots.thinkDetails.open) {
     state.autoCollapsed = true;
     state.expectedOpen = false;
