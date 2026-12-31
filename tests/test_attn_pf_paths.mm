@@ -136,21 +136,30 @@ int main() {
     v = o; v.pf_fold_softmax = false; compare(on, run(v, layers, 40001, 160, 9), "pf_fold_softmax off", 5e-4);
     v = o; v.pf2_qblock = 16; compare(on, run(v, layers, 40001, 160, 9), "pf2_qblock 16 (10-stage pipeline) vs 64", 0.0);
     v = o; v.pf2_qblock = 160; compare(on, run(v, layers, 40001, 160, 9), "pf2_qblock 160 (one block) vs 64", 0.0);
+    v = o; v.pf2_packed = true; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed (<=16 KiB) vs baseline (qblock 64)", 0.0);
+    v = o; v.pf2_packed = true; v.pf2_qblock = 24; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed + pf2_qblock 24 vs baseline", 0.0);
+    v = o; v.pf2_packed = true; v.pf2_qblock = 16; compare(on, run(v, layers, 40001, 160, 9), "pf2_packed + pf2_qblock 16 vs baseline", 0.0);
     v = o; v.pf_idx_qblock = 0; compare(on, run(v, layers, 40001, 160, 9), "pf_idx_qblock 0 (unblocked)", 0.0);
     v = o; v.pf_idx_qblock = 34; compare(on, run(v, layers, 40001, 160, 9), "pf_idx_qblock 34 (5 blocks, odd tail)", 0.0);
     v = o; v.pf_merge_filter = false; compare(on, run(v, layers, 40001, 160, 9), "pf_merge_filter off", 0.0);
-    v = o; v.pf_idx_opt = false; compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt off", 0.0);
-    v = o; v.pf_dense_qblock = 0; compare(on, run(v, layers, 40001, 160, 9), "pf_dense_qblock 0 (unblocked)", 0.0);
-    v = o; v.pf_dense_qblock = 34; compare(on, run(v, layers, 40001, 160, 9), "pf_dense_qblock 34 (5 blocks, odd tail)", 0.0);
-    v = o; v.pf_merge_filter_2048 = false; compare(on, run(v, layers, 40001, 160, 9), "pf_merge_filter_2048 off", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 128; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 128, mfilter_2048)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 0; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 0 unblocked, mfilter_2048)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 34; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (dense_qblock 34, 5 blocks, odd tail)", 0.0);
+    v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 34; v.pf_merge_filter_2048 = false;
+    compare(on, run(v, layers, 40001, 160, 9), "pf_idx_opt on (mfilter_2048 off)", 0.0);
   }
   {
     printf("shallow: from position 0, chunk of 300 (invalid rows, -1 padding, skipped tiles)\n");
     A::Options o; o.max_pos = 4096; o.max_chunk = 300; o.key_chunk = 256;
     Out on = run(o, layers, 0, 300, 0);
     compare(on, run(all_off(o), layers, 0, 300, 0), "all fast paths vs all off", 5e-4);
-    A::Options v = o; v.pf_idx_opt = false;
-    compare(on, run(v, layers, 0, 300, 0), "shallow pf_idx_opt off (causal skip off)", 0.0);
+    A::Options v = o; v.pf_idx_opt = true; v.pf_dense_qblock = 128; v.pf_merge_filter_2048 = true;
+    compare(on, run(v, layers, 0, 300, 0), "shallow pf_idx_opt on (causal skip + dense_qblock + mfilter_2048)", 0.0);
+    A::Options vp = o; vp.pf2_packed = true; vp.pf2_qblock = 16;
+    compare(on, run(vp, layers, 0, 300, 0), "pf2_packed + pf2_qblock 16 vs baseline (shallow)", 0.0);
   }
   printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);
   return g_fail ? 1 : 0;

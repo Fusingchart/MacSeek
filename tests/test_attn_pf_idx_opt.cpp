@@ -385,23 +385,42 @@ static void test_env_and_dispatch_helpers() {
   ScopedEnv g_mf("MACSEEK_ATTN_PF_MFILTER", nullptr);
   ScopedEnv g_iqb("MACSEEK_ATTN_PF_IDX_QBLOCK", nullptr);
 
-  // Defaults
+  // Defaults (all opt-in off)
   {
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
-    CHECK(o.pf_idx_opt == true, "default pf_idx_opt should be true");
-    CHECK(o.pf_dense_qblock == 128, "default pf_dense_qblock should be 128");
-    CHECK(o.pf_merge_filter_2048 == true, "default pf_merge_filter_2048 should be true");
-    CHECK(ms::attn::effective_pf_idx_qblock(o, false, 4096) == 128, "dense default QBQ == 128");
+    CHECK(o.pf_idx_opt == false, "default pf_idx_opt should be false (opt-in)");
+    CHECK(o.pf_dense_qblock == 0, "default pf_dense_qblock should be 0 (opt-in)");
+    CHECK(o.pf_merge_filter_2048 == false, "default pf_merge_filter_2048 should be false (opt-in)");
+    CHECK(ms::attn::effective_pf_idx_qblock(o, false, 4096) == 4096, "dense default QBQ == whole chunk");
     CHECK(ms::attn::effective_pf_idx_qblock(o, true, 4096) == 256, "union default QBQ == 256");
     CHECK(ms::attn::use_pf_merge_filter(o, 512) == true, "mfilter enabled for k=512");
-    CHECK(ms::attn::use_pf_merge_filter(o, 2048) == true, "mfilter enabled for k=2048");
+    CHECK(ms::attn::use_pf_merge_filter(o, 2048) == false, "mfilter disabled for k=2048 by default");
     CHECK(ms::attn::use_pf_merge_filter(o, 4096) == false, "mfilter disabled for k>2048");
   }
 
-  // Master rollback: MACSEEK_ATTN_PF_IDX_OPT=0
+  // Opt-in enabled: MACSEEK_ATTN_PF_IDX_OPT=1 + MACSEEK_ATTN_PF_DENSE_QBLOCK=128 + MACSEEK_ATTN_PF_MFILTER_2048=1
+  {
+    ScopedEnv e1("MACSEEK_ATTN_PF_IDX_OPT", "1");
+    ScopedEnv e2("MACSEEK_ATTN_PF_DENSE_QBLOCK", "128");
+    ScopedEnv e3("MACSEEK_ATTN_PF_MFILTER_2048", "1");
+    ms::attn::Options o;
+    ms::attn::apply_pf_idx_opt_env(o);
+    CHECK(o.pf_idx_opt == true, "MACSEEK_ATTN_PF_IDX_OPT=1");
+    CHECK(o.pf_dense_qblock == 128, "MACSEEK_ATTN_PF_DENSE_QBLOCK=128");
+    CHECK(o.pf_merge_filter_2048 == true, "MACSEEK_ATTN_PF_MFILTER_2048=1");
+    CHECK(ms::attn::effective_pf_idx_qblock(o, false, 4096) == 128, "dense opt-in QBQ == 128");
+    CHECK(ms::attn::effective_pf_idx_qblock(o, true, 4096) == 256, "union default QBQ == 256");
+    CHECK(ms::attn::use_pf_merge_filter(o, 512) == true, "mfilter enabled for k=512");
+    CHECK(ms::attn::use_pf_merge_filter(o, 2048) == true, "mfilter enabled for k=2048 when opted in");
+    CHECK(ms::attn::use_pf_merge_filter(o, 4096) == false, "mfilter disabled for k>2048");
+  }
+
+  // Master rollback: MACSEEK_ATTN_PF_IDX_OPT=0 overrides dense qblock and mfilter_2048
   {
     ScopedEnv e1("MACSEEK_ATTN_PF_IDX_OPT", "0");
+    ScopedEnv e2("MACSEEK_ATTN_PF_DENSE_QBLOCK", "128");
+    ScopedEnv e3("MACSEEK_ATTN_PF_MFILTER_2048", "1");
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
     CHECK(o.pf_idx_opt == false, "MACSEEK_ATTN_PF_IDX_OPT=0");
@@ -411,8 +430,9 @@ static void test_env_and_dispatch_helpers() {
     CHECK(ms::attn::use_pf_merge_filter(o, 2048) == false, "OPT=0 disables k=2048 filtered merge");
   }
 
-  // Per-feature overrides: disable dense qblock, disable mfilter_2048, odd qblock rounding
+  // Per-feature overrides under OPT=1: disable dense qblock, disable mfilter_2048, odd qblock rounding
   {
+    ScopedEnv e0("MACSEEK_ATTN_PF_IDX_OPT", "1");
     ScopedEnv e1("MACSEEK_ATTN_PF_DENSE_QBLOCK", "0");
     ScopedEnv e2("MACSEEK_ATTN_PF_MFILTER_2048", "0");
     ms::attn::Options o;
@@ -423,19 +443,23 @@ static void test_env_and_dispatch_helpers() {
     CHECK(ms::attn::use_pf_merge_filter(o, 2048) == false, "MFILTER_2048=0 disables k=2048 filtered merge");
   }
   {
+    ScopedEnv e0("MACSEEK_ATTN_PF_IDX_OPT", "1");
     ScopedEnv e1("MACSEEK_ATTN_PF_DENSE_QBLOCK", "35");
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
     CHECK(ms::attn::effective_pf_idx_qblock(o, false, 2048) == 34, "odd DENSE_QBLOCK rounds down to even");
   }
   {
+    ScopedEnv e0("MACSEEK_ATTN_PF_IDX_OPT", "1");
     ScopedEnv e1("MACSEEK_ATTN_PF_DENSE_QBLOCK", "1");
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
     CHECK(ms::attn::effective_pf_idx_qblock(o, false, 2048) == 2, "DENSE_QBLOCK=1 clamps to 2");
   }
   {
-    ScopedEnv e1("MACSEEK_ATTN_PF_MFILTER", "0");
+    ScopedEnv e0("MACSEEK_ATTN_PF_IDX_OPT", "1");
+    ScopedEnv e1("MACSEEK_ATTN_PF_MFILTER_2048", "1");
+    ScopedEnv e2("MACSEEK_ATTN_PF_MFILTER", "0");
     ms::attn::Options o;
     ms::attn::apply_pf_idx_opt_env(o);
     CHECK(ms::attn::use_pf_merge_filter(o, 512) == false, "MFILTER=0 disables k=512");
@@ -454,11 +478,11 @@ static void test_sram_and_slc_budgets() {
   constexpr size_t kMergeFTgBytes = (2048 + 2048 + 1920 + 1920 + 40 + 1) * 4;
   CHECK(kMergeFTgBytes <= 32768, "attn_topk_merge_f TG SRAM %zu exceeds 32 KiB", kMergeFTgBytes);
 
-  // Dense query blocking SLC budget: at KC=16384 and default pf_dense_qblock=128,
+  // Dense query blocking SLC budget: at KC=16384 and opt-in pf_dense_qblock=128,
   // 2 blocks in flight of (S + BS) = 2 * 128 * (16384 + 2048) * 4 = 18 MiB <= 24 MiB SLC.
   ms::attn::Options o;
   const size_t per_query_bytes = (size_t)(o.key_chunk + o.key_chunk / 8) * 4;
-  const size_t two_blocks_bytes = 2 * (size_t)o.pf_dense_qblock * per_query_bytes;
+  const size_t two_blocks_bytes = 2 * (size_t)128 * per_query_bytes;
   CHECK(two_blocks_bytes <= (24ull << 20), "2-block dense S+BS working set %zu B exceeds 24 MiB SLC", two_blocks_bytes);
 }
 

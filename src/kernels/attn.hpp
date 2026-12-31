@@ -3,7 +3,10 @@
 // All encode_* functions only encode into the given Enc (no commit / wait). They insert the barriers they need
 // internally and end with a barrier, so outputs are safe to consume by the next dispatch.
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 #include "core/env.hpp"
@@ -21,7 +24,6 @@ inline bool is_kv_source(int L) { return L == 2 || L == 8 || L == 14 || L == 20;
 inline int kv_source_of(int L) { return L < 2 ? -1 : L < 8 ? 2 : L < 14 ? 8 : L < 20 ? 14 : 20; }
 inline int src_slot(int s) { return s == 2 ? 0 : s == 8 ? 1 : s == 14 ? 2 : 3; }
 inline bool is_index_source(int L) { return is_kv_source(L) || L == 24 || L == 28 || L == 32 || L == 36; }
-inline int index_source_of(int L) { if (L < 20) return kv_source_of(L); return L < 24 ? 20 : 24 + 4 * ((L - 24) / 4); }
 inline bool is_cand_source(int L) { return L == 20; }
 inline bool uses_cand(int L) { return L > 20 && is_index_source(L); }
 
@@ -34,6 +36,8 @@ struct Options {
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
+  bool dec_list_opt = false;   // opt-in 32-key aliased TG SRAM candidate-list decode scorer (0: 64-key baseline, 1: opt-in).
+                               // env MACSEEK_IDX_DEC_LIST_OPT
   int dec_cand_cap = 32768;    // candidate capacity of the decode compaction (overflow -> exact fallback)
   bool pf_cand_union = true;  // prefill layers 24..36 score only the per-tile union of candidate blocks (0: dense
                               // scoring of all keys + mask). env MACSEEK_ATTN_PF_UNION
@@ -47,15 +51,16 @@ struct Options {
                                 // P = exp(S - m_tile) half; no f32 score matrix / softmax dispatch). env MACSEEK_ATTN_PF_FOLD
   bool pf_merge_filter = true;  // prefill running top-k merge (k=512): only chunk elements above the running minimum
                                 // are compacted and merged (exact). env MACSEEK_ATTN_PF_MFILTER
-  int pf2_qblock = 64;   // folded path: queries per pipelined block (2 scratch sets of ~150 KB/query). env MACSEEK_ATTN_PF2_QBLOCK
+  int pf2_qblock = 64;   // folded path: queries per pipelined block (2 scratch sets of ~150 KB/query; 16 or 24 for SLC). env MACSEEK_ATTN_PF2_QBLOCK
+  bool pf2_packed = false;  // folded path: <= 16 KiB threadgroup SRAM variants (attn_pf2_scores_packed / attn_pf2_pv_packed). env MACSEEK_ATTN_PF2_PACKED
   int pf_idx_qblock = 256;  // prefill candidate-union layers: score/merge per block of this many queries, 2 blocks in
                             // flight (score rows stay cache-resident; 0: whole chunk). env MACSEEK_ATTN_PF_IDX_QBLOCK
-  bool pf_idx_opt = true;   // prefill indexer optimization path: causal tile skip in attn_idx_score_pf2, dense query
-                            // blocking, and k=2048 filtered merge (0: baseline). env MACSEEK_ATTN_PF_IDX_OPT
-  int pf_dense_qblock = 128;  // dense prefill index layers (L2/8/14/20): queries per block, 2 blocks in flight so S+BS
-                              // stay within 24-32 MiB SLC (0: whole chunk). env MACSEEK_ATTN_PF_DENSE_QBLOCK
-  bool pf_merge_filter_2048 = true;  // prefill Layer 20 BS running top-k merge (k=2048) uses threshold-filtered
-                                     // compaction (exact). env MACSEEK_ATTN_PF_MFILTER_2048
+  bool pf_idx_opt = false;  // opt-in prefill indexer optimization path: causal tile skip in attn_idx_score_pf2,
+                            // dense query blocking, and k=2048 filtered merge (0: baseline). env MACSEEK_ATTN_PF_IDX_OPT
+  int pf_dense_qblock = 0;  // opt-in dense prefill index layers (L2/8/14/20): queries per block (e.g. 128), 2 blocks
+                            // in flight so S+BS stay within 24-32 MiB SLC (0: whole chunk). env MACSEEK_ATTN_PF_DENSE_QBLOCK
+  bool pf_merge_filter_2048 = false;  // opt-in prefill Layer 20 BS running top-k merge (k=2048) threshold-filtered
+                                      // compaction (exact). env MACSEEK_ATTN_PF_MFILTER_2048
   int pf_heads_tg = 8;     // heads per sparse-attention threadgroup, prefill (8: 128 threads | 16: 256 threads). env MACSEEK_ATTN_PF_HEADS
   static Options from_env();
 };
@@ -82,6 +87,30 @@ inline bool use_pf_merge_filter(const Options& o, int k) {
 
 inline bool pf2_tile_causally_empty(int start, int q0, int ratio, int kc0, int tg_x) {
   return kc0 + tg_x * 128 >= (start + q0 + 2) / ratio;
+}
+
+// Portable parsers for MACSEEK_ATTN_PF2_PACKED and MACSEEK_ATTN_PF2_QBLOCK (shared by Options::from_env and CPU tests).
+inline bool parse_pf2_packed_str(const char* v, bool dflt = false) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+inline int parse_pf2_qblock_str(const char* v, int dflt = 64) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0' || parsed < 1 || parsed > INT_MAX) return dflt;
+  return (int)parsed;
+}
+inline bool pf2_packed_from_env(bool dflt = false) {
+  return parse_pf2_packed_str(std::getenv("MACSEEK_ATTN_PF2_PACKED"), dflt);
+}
+inline int pf2_qblock_from_env(int dflt = 64) {
+  return parse_pf2_qblock_str(std::getenv("MACSEEK_ATTN_PF2_QBLOCK"), dflt);
 }
 
 // All attention-side state + scratch. Layouts (all row-major, little endian):

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/metal.hpp"
+#include "model/vision_pipeline.hpp"
 #include "tok/json.hpp"
 
 namespace ms::ds41 {
@@ -40,6 +41,18 @@ struct EncodedImageSpan {
   std::vector<float> embeds;     // [n_tokens * proj_dim] F32 (BF16-rounded to match reference h.dtype)
 };
 
+// CPU-prepared image patches ready for Metal 4 ViT encoding (or a cache hit with empty `patches`).
+struct PreparedImagePatches {
+  VisionHashKey bytes_key;
+  VisionHashKey payload_key;
+  int orig_w = 0, orig_h = 0;
+  uint64_t source_pixels = 0;
+  int n_vit_h = 0, n_vit_w = 0;
+  int n_llm_h = 0, n_llm_w = 0;
+  std::vector<float> patches;
+  std::shared_ptr<const EncodedImageSpan> cached;
+};
+
 // Discover mmproj*.gguf alongside `model_path` (or from $MACSEEK_MMPROJ; "none"/"0"/"off" disables).
 std::string find_mmproj_path(const std::string& model_path);
 
@@ -57,9 +70,6 @@ class VisionEncoder {
                                              bool verbose = true);
 
   int proj_dim() const { return proj_dim_; }
-  int patch_size() const { return patch_size_; }
-  int downsample_ratio() const { return downsample_; }
-  int min_pixels() const { return min_pixels_; }
   int max_image_tokens() const { return max_n_token_; }
   const std::string& path() const { return path_; }
   const VisionLimits& limits() const { return limits_; }
@@ -100,7 +110,36 @@ class VisionEncoder {
                                                              bool* over_budget = nullptr,
                                                              uint64_t max_pixels_cap = 0) const;
 
+  // Staged CPU preparation + Metal 4 GPU encoding (enables bounded producer-consumer overlap across multi-image requests):
+  //   - Stage 1 (CPU): check LRU cache before header parse/decode; on miss, inspect header once and decode/resize/pad patches.
+  //   - Stage 2 (GPU): encode prepared patches under `exec_mu_` (or return cached span) and update LRU cache.
+  bool prepare_image_bytes(const uint8_t* bytes, size_t len, PreparedImagePatches& out,
+                           std::string* err = nullptr, bool* over_budget = nullptr,
+                           uint64_t max_pixels_cap = 0,
+                           const VisionHashKey* payload_key = nullptr) const;
+
+  bool prepare_json_block(const json::Value& block, bool allow_local_file, PreparedImagePatches& out,
+                          std::string* err = nullptr, bool* over_budget = nullptr,
+                          uint64_t* remaining_request_pixels = nullptr) const;
+
+  std::shared_ptr<const EncodedImageSpan> finish_prepared_image(const PreparedImagePatches& prep) const;
+
  private:
+  struct InspectedImageSource;
+
+  bool inspect_image_header_and_open(const uint8_t* bytes, size_t len, InspectedImageSource& out,
+                                     std::string* err, bool* over_budget) const;
+  bool decode_inspected_to_patches(const InspectedImageSource& inspected, std::vector<float>& patches,
+                                   int& n_vit_h, int& n_vit_w, int& n_llm_h, int& n_llm_w,
+                                   std::string* err, bool* over_budget, int* out_orig_w, int* out_orig_h,
+                                   uint64_t max_pixels_cap) const;
+  bool validate_cached_span_limits(const EncodedImageSpan& span, size_t byte_len, uint64_t max_pixels_cap,
+                                   const uint64_t* remaining_request_pixels, std::string* err,
+                                   bool* over_budget) const;
+  bool prepare_image_bytes_impl(const uint8_t* bytes, size_t len, PreparedImagePatches& out,
+                                std::string* err, bool* over_budget, uint64_t max_pixels_cap,
+                                uint64_t* remaining_request_pixels,
+                                const VisionHashKey* payload_key) const;
   struct BlockW {
     Buffer ln1_w;       // F32 [dim]
     Buffer qkv_w;       // BF16 [3*dim, dim]
@@ -141,15 +180,9 @@ class VisionEncoder {
   Buffer img_end_;      // F32 [proj_dim]
   Buffer img_newline_;  // F32 [proj_dim]
 
-  mutable std::mutex cache_mu_;
   mutable std::mutex exec_mu_;
   mutable Buffer ws_buf_;
-  struct CacheEntry {
-    uint64_t lo = 0, hi = 0;
-    size_t byte_len = 0;
-    std::shared_ptr<EncodedImageSpan> span;
-  };
-  mutable std::vector<CacheEntry> cache_;
+  mutable VisionSpanCache<EncodedImageSpan> cache_{128};
 };
 
 // Validate `cand` against `model_dim` before attaching to `dst`; rejects incompatible projector widths cleanly.

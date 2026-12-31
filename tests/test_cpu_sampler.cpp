@@ -495,6 +495,90 @@ void test_edge_cases() {
     CHECK(t_got == t_ref);
     CHECK(t_got >= 0 && t_got < 16);
   }
+
+  // 5. Extreme repetition_penalty (underflows to 0.0f or overflows to +INFINITY) with ignore_eos:
+  //    must not produce NaN or +INFINITY logits, and must keep EOG logits at -INFINITY.
+  for (double extreme_rp : {1e-50, 1e39}) {
+    sample::CpuSampler sampler(V, {0});
+    server::GenParams p;
+    p.temperature = 0.0;
+    p.ignore_eos = true;
+    p.repetition_penalty = extreme_rp;
+    p.repeat_last_n = 16;
+    sampler.begin_request({0, 1, 2, 3}, p);
+
+    std::vector<float> lg(V, -1.0f);
+    lg[0] = 5.0f;   // EOG token -> ignore_eos sets to -INFINITY
+    lg[1] = 2.0f;   // positive seen token
+    lg[2] = 0.0f;   // zero seen token
+    lg[3] = -2.0f;  // negative seen token
+    lg[4] = 3.0f;   // unseen highest token
+
+    std::mt19937_64 rng(66);
+    int32_t tok = sampler.sample(lg, p, rng);
+    CHECK(std::isinf(lg[0]) && lg[0] < 0.0f);
+    CHECK(std::isfinite(lg[1]) && lg[1] == 2.0f);
+    CHECK(std::isfinite(lg[2]) && lg[2] == 0.0f);
+    CHECK(std::isfinite(lg[3]) && lg[3] == -2.0f);
+    CHECK(tok == 4);
+  }
+
+  // 6. Normal repetition_penalty with ignore_eos and EOG in rep_active_: EOG must stay -INFINITY.
+  {
+    sample::CpuSampler sampler(V, {0});
+    server::GenParams p;
+    p.temperature = 0.0;
+    p.ignore_eos = true;
+    p.repetition_penalty = 1.5;
+    p.repeat_last_n = 16;
+    sampler.begin_request({0, 1}, p);
+
+    std::vector<float> lg(V, -1.0f);
+    lg[0] = 5.0f;
+    lg[1] = 3.0f;
+    lg[2] = 2.5f;
+
+    std::mt19937_64 rng(67);
+    int32_t tok = sampler.sample(lg, p, rng);
+    CHECK(std::isinf(lg[0]) && lg[0] < 0.0f);
+    CHECK(lg[1] == 2.0f);
+    CHECK(tok == 2);
+  }
+
+  // 7. sample_logits_cpu when lg[0] is NaN: must select max non-NaN logit instead of locking to token 0.
+  {
+    std::vector<float> lg(V, -2.0f);
+    lg[0] = NAN;
+    lg[1] = -INFINITY;
+    lg[5] = 4.25f;
+    lg[9] = NAN;
+
+    std::vector<std::pair<float, int32_t>> cand;
+    std::vector<float> probs;
+    std::mt19937_64 rng(68);
+
+    // Greedy
+    server::GenParams p_greedy;
+    p_greedy.temperature = 0.0;
+    CHECK(sample::sample_logits_cpu(lg.data(), V, p_greedy, rng, cand, probs) == 5);
+
+    // Stochastic (untruncated and truncated)
+    server::GenParams p_stoch;
+    p_stoch.temperature = 0.8;
+    p_stoch.top_p = 1.0;
+    p_stoch.top_k = 0;
+    for (int i = 0; i < 16; i++) {
+      int32_t tok = sample::sample_logits_cpu(lg.data(), V, p_stoch, rng, cand, probs);
+      CHECK(tok != 0 && tok != 1 && tok != 9);
+    }
+
+    p_stoch.top_k = 4;
+    p_stoch.top_p = 0.9;
+    for (int i = 0; i < 16; i++) {
+      int32_t tok = sample::sample_logits_cpu(lg.data(), V, p_stoch, rng, cand, probs);
+      CHECK(tok != 0 && tok != 1 && tok != 9);
+    }
+  }
 }
 
 void test_full_vocab_exact_expansion_with_penalties() {
@@ -569,6 +653,195 @@ void test_full_vocab_exact_expansion_with_penalties() {
   }
 }
 
+// Independent unoptimized full-vocabulary reference sampler (no logit-space pre-filtering, always computes z_full).
+int32_t ref_sample_logits_unopt(const float* lg, int vocab, const server::GenParams& p, std::mt19937_64& rng) {
+  if (vocab <= 0) return 0;
+  int best = 0;
+  for (int i = 1; i < vocab; i++) {
+    if (lg[i] > lg[best]) best = i;
+  }
+  if (!std::isfinite(p.temperature) || p.temperature < 1e-5 || p.top_k == 1 || !std::isfinite(lg[best])) return best;
+
+  const double inv_t = 1.0 / p.temperature;
+  const float mx = lg[best];
+  std::vector<std::pair<float, int32_t>> cand;
+  cand.reserve(vocab);
+  double z_full = 0.0;
+  for (int i = 0; i < vocab; i++) {
+    if (std::isfinite(lg[i])) {
+      cand.push_back({lg[i], i});
+      z_full += std::exp(((double)lg[i] - (double)mx) * inv_t);
+    }
+  }
+  const int N = (int)cand.size();
+  if (N <= 0 || !(z_full > 0.0) || !std::isfinite(z_full)) return best;
+
+  auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  };
+  std::sort(cand.begin(), cand.end(), cmp);
+
+  if (p.top_k > 0) {
+    const int K = std::min(p.top_k, N);
+    std::vector<double> pr(K);
+    double z = 0.0;
+    for (int i = 0; i < K; i++) {
+      pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t);
+      z += pr[i];
+    }
+    if (!(z > 0.0) || !std::isfinite(z)) return cand[0].second;
+    for (double& x : pr) x /= z;
+    int keep = K;
+    if (p.min_p > 0.0) {
+      const double th = p.min_p * pr[0];
+      for (int i = 1; i < keep; i++) {
+        if (pr[i] < th) { keep = i; break; }
+      }
+    }
+    if (p.top_p < 1.0) {
+      double acc = 0.0;
+      for (int i = 0; i < keep; i++) {
+        acc += pr[i];
+        if (acc >= p.top_p) { keep = i + 1; break; }
+      }
+    }
+    double tot = 0.0;
+    for (int i = 0; i < keep; i++) tot += pr[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return cand[0].second;
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), acc = 0.0;
+    for (int i = 0; i < keep; i++) {
+      acc += pr[i];
+      if (acc >= r) return cand[i].second;
+    }
+    return cand[0].second;
+  }
+
+  const double inv_z = 1.0 / z_full;
+  const double min_p_th = p.min_p * inv_z;
+  std::vector<double> pr(N);
+  int keep = 0;
+  double acc_top_p = 0.0;
+  for (int i = 0; i < N; i++) {
+    pr[i] = std::exp(((double)cand[i].first - (double)mx) * inv_t) * inv_z;
+    if (p.min_p > 0.0 && i > 0 && pr[i] < min_p_th) {
+      keep = i;
+      break;
+    }
+    keep = i + 1;
+    if (p.top_p < 1.0) {
+      acc_top_p += pr[i];
+      if (acc_top_p >= p.top_p) break;
+    }
+  }
+  double tot = 0.0;
+  for (int i = 0; i < keep; i++) tot += pr[i];
+  if (!(tot > 0.0) || !std::isfinite(tot)) return cand[0].second;
+  double r = std::uniform_real_distribution<double>(0.0, tot)(rng), acc = 0.0;
+  for (int i = 0; i < keep; i++) {
+    acc += pr[i];
+    if (acc >= r) return cand[i].second;
+  }
+  return cand[keep - 1].second;
+}
+
+void test_unoptimized_reference_parity() {
+  struct Combo {
+    int top_k;
+    double top_p;
+    double min_p;
+  };
+  const Combo combos[] = {
+      {40, 0.95, 0.00},
+      {40, 0.95, 0.05},
+      {0, 1.00, 0.05},
+      {0, 0.95, 0.05},
+  };
+
+  // Reuse a single CpuSampler across different sizes/modes to exercise pr_ scratch reuse.
+  const int V = 6000;
+  sample::CpuSampler sampler(V, {0, 1});
+  std::mt19937_64 lg_rng(0xC0FFEEull);
+  const std::vector<float> base_lg = make_logits(V, lg_rng);
+
+  for (const auto& c : combos) {
+    server::GenParams p;
+    p.temperature = 0.8;
+    p.top_k = c.top_k;
+    p.top_p = c.top_p;
+    p.min_p = c.min_p;
+    sampler.begin_request({10, 20, 30}, p);
+
+    for (uint64_t s = 0; s < 50; s++) {
+      std::mt19937_64 r_ref(7000 + s), r_got(7000 + s);
+      const int32_t t_ref = ref_sample_logits_unopt(base_lg.data(), V, p, r_ref);
+      const int32_t t_got = sampler.sample_logits(base_lg.data(), V, p, r_got);
+      CHECK(t_got == t_ref);
+    }
+  }
+
+  // Test rank > 4096 expansion followed by small top_k on the same CpuSampler instance (pr_ shrink/reuse).
+  {
+    std::vector<float> plateau(V, -25.0f);
+    for (int i = 0; i < 4500; i++) plateau[i] = 4.0f;
+
+    server::GenParams p_big;
+    p_big.temperature = 0.8;
+    p_big.top_k = 0;
+    p_big.top_p = 1.0;
+    p_big.min_p = 0.05;
+    for (uint64_t s = 0; s < 20; s++) {
+      std::mt19937_64 r_ref(8000 + s), r_got(8000 + s);
+      CHECK(sampler.sample_logits(plateau.data(), V, p_big, r_got) ==
+            ref_sample_logits_unopt(plateau.data(), V, p_big, r_ref));
+    }
+
+    server::GenParams p_small;
+    p_small.temperature = 0.8;
+    p_small.top_k = 16;
+    p_small.top_p = 0.95;
+    p_small.min_p = 0.05;
+    for (uint64_t s = 0; s < 20; s++) {
+      std::mt19937_64 r_ref(8100 + s), r_got(8100 + s);
+      CHECK(sampler.sample_logits(base_lg.data(), V, p_small, r_got) ==
+            ref_sample_logits_unopt(base_lg.data(), V, p_small, r_ref));
+    }
+  }
+
+  // Test min_p boundary + large |mx| + non-finite logits through CpuSampler::sample with penalties.
+  {
+    server::GenParams p;
+    p.temperature = 0.8;
+    p.top_k = 0;
+    p.top_p = 0.95;
+    p.min_p = 0.05;
+    p.repetition_penalty = 1.1;
+    p.repeat_last_n = 16;
+    p.ignore_eos = true;
+    sampler.begin_request({5, 6, 7}, p);
+
+    const float mx = 5e4f;
+    const double cut = (double)mx + p.temperature * std::log(p.min_p);
+    std::vector<float> lg(V, mx - 40.0f);
+    lg[0] = mx + 10.0f;  // EOG token -> becomes -INFINITY after apply_penalties
+    lg[2] = mx;
+    lg[3] = (float)(cut + 1e-4);
+    lg[4] = (float)(cut - 1e-4);
+    lg[8] = NAN;
+    lg[9] = -INFINITY;
+
+    std::vector<float> lg_pen = lg;
+    sampler.apply_penalties(lg_pen.data(), V, p);
+    for (uint64_t s = 0; s < 25; s++) {
+      std::vector<float> lg_copy = lg;
+      std::mt19937_64 r_ref(9000 + s), r_got(9000 + s);
+      const int32_t t_ref = ref_sample_logits_unopt(lg_pen.data(), V, p, r_ref);
+      const int32_t t_got = sampler.sample(lg_copy, p, r_got);
+      CHECK(t_got == t_ref);
+      CHECK(t_got != 0);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +850,7 @@ int main() {
   test_multi_request_reuse();
   test_edge_cases();
   test_full_vocab_exact_expansion_with_penalties();
+  test_unoptimized_reference_parity();
   printf("test_cpu_sampler: all checks OK\n");
   return 0;
 }
