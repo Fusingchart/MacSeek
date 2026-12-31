@@ -9,12 +9,16 @@
 #include "model/vision.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <string_view>
 
 #include "core/env.hpp"
@@ -29,9 +33,7 @@ namespace {
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
 inline float f16_to_f32(uint16_t h) {
-  __fp16 fp;
-  memcpy(&fp, &h, 2);
-  return (float)fp;
+  return static_cast<float>(std::bit_cast<_Float16>(h));
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
@@ -80,6 +82,91 @@ bool check_allowed_image_source_uti(CGImageSourceRef src, std::string* err) {
     *err = "unsupported image format (" + name + "); allowed: PNG, JPEG, WebP, GIF, HEIC, BMP";
   }
   return false;
+}
+
+// Apple ImageIO returns kCGImageStatusComplete and silently renders partial pixels for truncated PNG/JPEG streams.
+// Verify both ImageIO status and container framing (PNG chunks through IEND, JPEG markers through EOI).
+bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, size_t len, std::string* err) {
+  if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
+      CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  CFStringRef uti = CGImageSourceGetType(src);
+  if (!uti || !bytes) return true;
+  if (CFStringCompare(uti, CFSTR("public.png"), 0) == kCFCompareEqualTo) {
+    if (len < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) != 0) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_idat = false;
+    size_t pos = 8;
+    while (pos + 12 <= len) {
+      const uint32_t clen = ((uint32_t)bytes[pos] << 24) | ((uint32_t)bytes[pos + 1] << 16) |
+                            ((uint32_t)bytes[pos + 2] << 8) | (uint32_t)bytes[pos + 3];
+      if ((size_t)clen > len - pos - 12) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (memcmp(bytes + pos + 4, "IDAT", 4) == 0) {
+        saw_idat = true;
+      } else if (memcmp(bytes + pos + 4, "IEND", 4) == 0) {
+        if (clen == 0 && saw_idat) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      pos += 12 + (size_t)clen;
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  if (CFStringCompare(uti, CFSTR("public.jpeg"), 0) == kCFCompareEqualTo) {
+    if (len < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    bool saw_sos = false;
+    size_t pos = 2;
+    while (pos < len) {
+      if (bytes[pos] != 0xFF) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      while (pos < len && bytes[pos] == 0xFF) pos++;
+      if (pos >= len) break;
+      const uint8_t marker = bytes[pos++];
+      if (marker == 0xD9) {
+        if (saw_sos) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (pos + 2 > len) break;
+      const size_t seg_len = ((size_t)bytes[pos] << 8) | (size_t)bytes[pos + 1];
+      if (seg_len < 2 || seg_len > len - pos) break;
+      pos += seg_len;
+      if (marker == 0xDA) {
+        saw_sos = true;
+        // Scan entropy-coded data until a non-stuffed, non-restart 0xFF marker.
+        while (pos < len) {
+          if (bytes[pos] != 0xFF) { pos++; continue; }
+          size_t m = pos;
+          while (m < len && bytes[m] == 0xFF) m++;
+          if (m >= len) { pos = len; break; }
+          const uint8_t next = bytes[m];
+          if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) {
+            pos = m + 1;
+            continue;
+          }
+          // Found the next marker at `pos`; let the outer loop parse it.
+          break;
+        }
+      }
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  return true;
 }
 
 bool base64_decode(std::string_view in, std::vector<uint8_t>& out, size_t max_out_bytes,
@@ -509,8 +596,15 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
     return nullptr;
   }
   Timer t;
-  Gguf g(mmproj_path);
-  auto ve = std::unique_ptr<VisionEncoder>(new VisionEncoder());
+  std::unique_ptr<Gguf> gp;
+  try {
+    gp = std::make_unique<Gguf>(mmproj_path);
+  } catch (const std::exception& e) {
+    if (err) *err = std::string("failed to parse mmproj GGUF: ") + e.what();
+    return nullptr;
+  }
+  const Gguf& g = *gp;
+  auto ve = std::make_unique<VisionEncoder>();
   ve->path_ = mmproj_path;
   const int64_t n_layers = g.get_i64("clip.vision.block_count", 32);
   const int64_t dim = g.get_i64("clip.vision.embedding_length", 1024);
@@ -556,34 +650,63 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   const size_t PC = (size_t)ve->patch_cols_pad_;
 
   // Single 256-byte-aligned resident Metal weight buffer for all ViT + projector tensors
+  constexpr size_t kMaxVisionWeightBytes = 8ull << 30;  // 8 GiB (~7x headroom over ~1.1 GiB 32-layer projector)
+  auto mul_bytes = [](std::initializer_list<size_t> factors, size_t& out) -> bool {
+    size_t prod = 1;
+    for (size_t f : factors) {
+      if (f != 0 && prod > std::numeric_limits<size_t>::max() / f) return false;
+      prod *= f;
+    }
+    out = prod;
+    return true;
+  };
   size_t total_bytes = 0;
-  auto reserve = [&](size_t bytes) -> size_t {
-    size_t off = total_bytes;
-    total_bytes += align256(bytes);
+  bool size_ok = true;
+  auto reserve = [&](std::initializer_list<size_t> factors) -> size_t {
+    if (!size_ok) return 0;
+    size_t bytes = 0;
+    if (!mul_bytes(factors, bytes) || bytes > std::numeric_limits<size_t>::max() - 255) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t aligned = align256(bytes);
+    if (aligned > kMaxVisionWeightBytes || total_bytes > kMaxVisionWeightBytes - aligned) {
+      size_ok = false;
+      return 0;
+    }
+    const size_t off = total_bytes;
+    total_bytes += aligned;
     return off;
   };
-  const size_t off_patch_w = reserve(D * PC * 4);
-  const size_t off_patch_b = reserve(D * 4);
-  const size_t off_post_ln = reserve(D * 4);
-  const size_t off_mm1_w   = reserve(PD * (D * R * R) * 2);
-  const size_t off_mm1_b   = reserve(PD * 4);
-  const size_t off_mm2_w   = reserve(PD * PD * 2);
-  const size_t off_mm2_b   = reserve(PD * 4);
-  const size_t off_start   = reserve(PD * 4);
-  const size_t off_end     = reserve(PD * 4);
-  const size_t off_nl      = reserve(PD * 4);
+  const size_t off_patch_w = reserve({D, PC, 4});
+  const size_t off_patch_b = reserve({D, 4});
+  const size_t off_post_ln = reserve({D, 4});
+  const size_t off_mm1_w   = reserve({PD, D, R, R, 2});
+  const size_t off_mm1_b   = reserve({PD, 4});
+  const size_t off_mm2_w   = reserve({PD, PD, 2});
+  const size_t off_mm2_b   = reserve({PD, 4});
+  const size_t off_start   = reserve({PD, 4});
+  const size_t off_end     = reserve({PD, 4});
+  const size_t off_nl      = reserve({PD, 4});
 
   struct BlkOff { size_t ln1, qkv_w, qkv_b, out_w, out_b, ln2, gu_w, down_w; };
   std::vector<BlkOff> bo((size_t)ve->n_layers_);
   for (int l = 0; l < ve->n_layers_; l++) {
-    bo[(size_t)l].ln1   = reserve(D * 4);
-    bo[(size_t)l].qkv_w = reserve(3 * D * D * 2);
-    bo[(size_t)l].qkv_b = reserve(3 * D * 4);
-    bo[(size_t)l].out_w = reserve(D * D * 2);
-    bo[(size_t)l].out_b = reserve(D * 4);
-    bo[(size_t)l].ln2   = reserve(D * 4);
-    bo[(size_t)l].gu_w  = reserve(2 * I * D * 2);
-    bo[(size_t)l].down_w = reserve(D * I * 2);
+    bo[(size_t)l].ln1    = reserve({D, 4});
+    bo[(size_t)l].qkv_w  = reserve({3, D, D, 2});
+    bo[(size_t)l].qkv_b  = reserve({3, D, 4});
+    bo[(size_t)l].out_w  = reserve({D, D, 2});
+    bo[(size_t)l].out_b  = reserve({D, 4});
+    bo[(size_t)l].ln2    = reserve({D, 4});
+    bo[(size_t)l].gu_w   = reserve({2, I, D, 2});
+    bo[(size_t)l].down_w = reserve({D, I, 2});
+  }
+  if (!size_ok) {
+    if (err) {
+      *err = "mmproj weight buffer exceeds maximum supported size (" +
+             std::to_string(kMaxVisionWeightBytes >> 30) + " GiB)";
+    }
+    return nullptr;
   }
 
   auto& dev = Device::get();
@@ -686,6 +809,8 @@ bool attach_vision_projector(std::unique_ptr<VisionEncoder>& dst, std::unique_pt
 
 struct VisionEncoder::InspectedImageSource {
   CGImageSourceRef src = nullptr;
+  const uint8_t* bytes = nullptr;
+  size_t len = 0;
   int width = 0;
   int height = 0;
 
@@ -695,8 +820,11 @@ struct VisionEncoder::InspectedImageSource {
   }
   InspectedImageSource(const InspectedImageSource&) = delete;
   InspectedImageSource& operator=(const InspectedImageSource&) = delete;
-  InspectedImageSource(InspectedImageSource&& o) noexcept : src(o.src), width(o.width), height(o.height) {
+  InspectedImageSource(InspectedImageSource&& o) noexcept
+      : src(o.src), bytes(o.bytes), len(o.len), width(o.width), height(o.height) {
     o.src = nullptr;
+    o.bytes = nullptr;
+    o.len = 0;
     o.width = 0;
     o.height = 0;
   }
@@ -704,9 +832,13 @@ struct VisionEncoder::InspectedImageSource {
     if (this != &o) {
       if (src) CFRelease(src);
       src = o.src;
+      bytes = o.bytes;
+      len = o.len;
       width = o.width;
       height = o.height;
       o.src = nullptr;
+      o.bytes = nullptr;
+      o.len = 0;
       o.width = 0;
       o.height = 0;
     }
@@ -721,6 +853,8 @@ bool VisionEncoder::inspect_image_header_and_open(const uint8_t* bytes, size_t l
     CFRelease(out.src);
     out.src = nullptr;
   }
+  out.bytes = nullptr;
+  out.len = 0;
   out.width = 0;
   out.height = 0;
   if (!bytes || len == 0) {
@@ -808,6 +942,8 @@ bool VisionEncoder::inspect_image_header_and_open(const uint8_t* bytes, size_t l
     return false;
   }
   out.src = src;
+  out.bytes = bytes;
+  out.len = len;
   out.width = (int)w64;
   out.height = (int)h64;
   return true;
@@ -854,8 +990,8 @@ void VisionEncoder::plan_grid(int width, int height, int& n_llm_h, int& n_llm_w,
       best_w = (max_n_token_ - 3) * cell;
     } else {
       const double beta = std::min(std::floor(max_w_f) * cell / (double)w, std::floor(max_h_f) * cell / (double)h);
-      best_h = (int)std::floor((double)h * beta / p) * p;
-      best_w = (int)std::floor((double)w * beta / p) * p;
+      best_h = std::max(p, (int)std::floor((double)h * beta / p) * p);
+      best_w = std::max(p, (int)std::floor((double)w * beta / p) * p);
     }
     llm_grid(best_h, best_w, n_llm_h, n_llm_w);
   }
@@ -888,6 +1024,9 @@ bool VisionEncoder::decode_inspected_to_patches(const InspectedImageSource& insp
       (id)kCGImageSourceShouldCache : @NO,
       (id)kCGImageSourceShouldCacheImmediately : @NO,
     };
+    if (!check_image_source_complete(inspected.src, inspected.bytes, inspected.len, err)) {
+      return false;
+    }
     CGImageRef cg = CGImageSourceCreateImageAtIndex(inspected.src, 0, (__bridge CFDictionaryRef)dec_opts);
     if (!cg) {
       if (err) *err = "failed to decode image frame";
@@ -1365,9 +1504,9 @@ bool VisionEncoder::prepare_image_bytes_impl(const uint8_t* bytes, size_t len, P
     return false;
   }
   const uint64_t decoded_px = (uint64_t)orig_w * (uint64_t)orig_h;
+  const uint64_t budget_px = std::max(hdr_px, decoded_px);
   if (remaining_request_pixels) {
-    const uint64_t used = std::max(hdr_px, decoded_px);
-    if (used > *remaining_request_pixels) {
+    if (budget_px > *remaining_request_pixels) {
       if (over_budget) *over_budget = true;
       if (err) {
         *err = "total decoded image pixels in request exceed vision budget (" +
@@ -1375,14 +1514,14 @@ bool VisionEncoder::prepare_image_bytes_impl(const uint8_t* bytes, size_t len, P
       }
       return false;
     }
-    *remaining_request_pixels -= used;
+    *remaining_request_pixels -= budget_px;
   }
 
   out.bytes_key = bytes_key;
   if (payload_key && payload_key->valid()) out.payload_key = *payload_key;
   out.orig_w = orig_w;
   out.orig_h = orig_h;
-  out.source_pixels = decoded_px;
+  out.source_pixels = budget_px;
   out.n_vit_h = n_vit_h;
   out.n_vit_w = n_vit_w;
   out.n_llm_h = n_llm_h;

@@ -108,6 +108,10 @@ class MockElement extends MockNode {
     this._open = false;
     this._rawInnerHTML = null;
     this.innerHTMLWrites = 0;
+    this.isConnected = true;
+    this._ownerDocument = null;
+    this.showModalCalls = 0;
+    this.closeCalls = 0;
     this.classList = {
       add: (...classes) => {
         const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -190,7 +194,26 @@ class MockElement extends MockNode {
     const s = String(v);
     if (s) this.appendChild(new MockText(s));
   }
-  focus() {}
+  focus() {
+    if (this._ownerDocument) this._ownerDocument.activeElement = this;
+  }
+  showModal() {
+    this.showModalCalls++;
+    this._open = true;
+    this.attributes.set("open", "");
+  }
+  close() {
+    this.closeCalls++;
+    this._open = false;
+    this.attributes.delete("open");
+    this.dispatchEvent({ type: "close" });
+  }
+  contains(node) {
+    for (let cur = node; cur; cur = cur.parentNode) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
   click() {
     this.dispatchEvent({ type: "click", preventDefault() {} });
   }
@@ -321,7 +344,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "togglesettings", "main", "composer", "input", "attach-text", "text-file-input",
     "text-attach-notice", "text-attach-notice-text", "text-attach-notice-close",
     "text-attachments-bar", "text-attachments-list",
-    "budget-bar", "budget-text", "budget-rem", "budget-fill",
+    "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
     "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
@@ -336,13 +359,14 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
-    "f-api-key", "api-base", "api-curl",
+    "f-api-key", "api-key-err", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
     "f-max_tokens", "f-seed",
   ]) {
-    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id.startsWith("tab-btn-") ? "button" : "div");
+    makeEl(id, id === "input" || id === "system" || id === "tools-json" || id === "schema-body" ? "textarea" : id === "composer" ? "form" : id === "zoom-modal" ? "dialog" : id === "zoom-close" || id.startsWith("tab-btn-") ? "button" : "div");
   }
+  for (const el of byId.values()) el._ownerDocument = null;
   const tabSettingsBtn = byId.get("tab-btn-settings");
   tabSettingsBtn.setAttribute("role", "tab");
   tabSettingsBtn.dataset.tab = "settings";
@@ -357,6 +381,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
   byId.get("storage-warn").hidden = true;
+  byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -375,6 +400,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const document = {
     documentElement: new MockElement("html"),
     body: new MockElement("body"),
+    activeElement: null,
     execCommand: () => false,
     createElement: (tag) => new MockElement(tag),
     createTextNode: (data) => new MockText(data),
@@ -402,6 +428,10 @@ function createHarness(initialMsgs = [], opts = {}) {
       for (const fn of docListeners.get(ev.type) || []) fn(ev);
     },
   };
+
+  document.activeElement = document.body;
+  for (const el of byId.values()) el._ownerDocument = document;
+  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
 
   let fetchImpl = async () => ({
     ok: true,
@@ -456,7 +486,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, renderBudget, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1789,4 +1819,339 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("mobile header reflows status onto a full-width second row at <= 560px without hiding #model or clipping #phase", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Old 420px breakpoint that hid #model and truncated span:first-child must be removed.
+  assert.ok(!/@media\s*\(max-width:\s*420px\)/.test(css), "Legacy @media (max-width: 420px) breakpoint should be replaced by 560px");
+
+  // Extract @media (max-width: 560px) block.
+  const m560 = css.match(/@media\s*\(max-width:\s*560px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(m560, "Expected @media (max-width: 560px) media query");
+  const block = m560[1];
+
+  assert.match(block, /header\s+\.brand\s*\{[^}]*order:\s*1\b/, "header .brand should have order: 1");
+  assert.match(block, /header\s+\.acts\s*\{[^}]*order:\s*2\b/, "header .acts should have order: 2");
+  assert.match(
+    block,
+    /header\s+\.status\s*\{[^}]*order:\s*3\b[^}]*flex:\s*1\s+0\s+100%[^}]*flex-wrap:\s*wrap[^}]*border-top:\s*var\(--hair\)/,
+    "header .status should span row two with order: 3, flex: 1 0 100%, flex-wrap: wrap, and border-top: var(--hair)"
+  );
+  assert.match(block, /header\s+\.status\s*>\s*span:first-child\s*\{[^}]*flex:\s*0\s+0\s+auto\b/, "header .status > span:first-child should keep flex: 0 0 auto");
+  assert.match(
+    block,
+    /header\s+\.status\s*>\s*#model\s*\{[^}]*flex:\s*1\s+1\s+120px[^}]*min-width:\s*0[^}]*border-right:\s*none\b/,
+    "header .status > #model should have flex: 1 1 120px, min-width: 0, and border-right: none"
+  );
+  assert.ok(!/display:\s*none/.test(block), "@media (max-width: 560px) must not hide #model");
+
+  // Preserve 860px single-row tablet rules and 44px touch targets.
+  assert.match(css, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.status\s*>\s*#model\s*\{\s*flex:\s*1\s+1\s+0;\s*\}/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{[\s\S]*?header\s+\.acts\s+button[\s\S]*?min-height:\s*44px;/);
+});
+
+test("@media (forced-colors: active) styles overflow budget bar, invalid banners, and tool/input focus outlines", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+
+  // Overflow budget bar and nested track/fill must match specificity (1,1,1) and contrast with Highlight/HighlightText.
+  assert.match(fcBlock, /#budget-bar\.overflow\s*,[\s\S]*?background:\s*Highlight;[\s\S]*?color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-track\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#budget-bar\.overflow\s+\.budget-fill\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*HighlightText;/,
+  );
+
+  // Invalid error banners and buttons on inverted surfaces must use Highlight/HighlightText.
+  assert.match(fcBlock, /\.tools-bar\.invalid\s*,[\s\S]*?\.schema-status\.invalid\s*\{[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/);
+  assert.match(
+    fcBlock,
+    /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+
+  // Missing focus and focus-visible selectors must be present in forced-colors mode.
+  assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
+});
+
+test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = style.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `Expected CSS rule for ${selector}`);
+    return m[2];
+  };
+
+  // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
+  const tabsBtn = rule(".tabs button");
+  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
+  assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
+
+  // Requirement 2: .tkv and .tkv-bar .row wrap without white-space: nowrap
+  assert.match(rule(".tkv"), /flex-wrap:\s*wrap/);
+  assert.doesNotMatch(rule(".tkv .k"), /white-space:\s*nowrap/);
+  assert.doesNotMatch(rule(".tkv .v"), /white-space:\s*nowrap/);
+  assert.match(rule(".tkv-bar .row"), /flex-wrap:\s*wrap/);
+
+  // Requirement 3: .field and .toggle-row use rem-based tracks bounded by percentage cap
+  assert.match(rule(".field"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*5\.5rem\s*,\s*\d+%\s*\)/);
+  assert.match(rule(".toggle-row"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+min\(\s*6rem\s*,\s*\d+%\s*\)/);
+
+  // Requirement 4: .tools-bar and .schema-bar wrap and .tstatus does not ellipsis-clip
+  assert.match(rule(".tools-bar"), /flex-wrap:\s*wrap/);
+  const tstatus = rule(".tools-bar .tstatus");
+  assert.doesNotMatch(tstatus, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(tstatus, /white-space:\s*nowrap/);
+  assert.match(rule(".schema-bar"), /flex-wrap:\s*wrap/);
+
+  // Requirement 5: .kv wraps so left-column labels do not collapse
+  assert.match(rule(".kv"), /flex-wrap:\s*wrap/);
+
+  // Guardrails: desktop aside stays 340px and coarse/mobile 44px touch targets remain intact
+  assert.match(rule("main"), /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+340px/);
+  assert.match(style, /@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)[\s\S]*?min-height:\s*44px/);
+});
+
+test("staged thumbnails use native buttons and #zoom-modal uses native <dialog> with focus management", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  assert.ok(html.includes('<dialog id="zoom-modal" aria-label="Image preview">'), "#zoom-modal must be a native <dialog>");
+  assert.ok(html.includes(".tile-thumb:focus-visible"), "Staged thumbnail buttons must style :focus-visible");
+  assert.ok(html.includes("#zoom-modal::backdrop"), "Native dialog must style ::backdrop");
+
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  const img = { id: 1, name: "diagram.png", bytes: 2048, width: 320, height: 240, dataUrl: "data:image/png;base64,AAAA" };
+  h.api.setStaged([img]);
+  h.api.renderTray();
+
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(trayHtml.includes('<button class="tile-thumb" type="button" data-zoom-staged="0" aria-label="Preview diagram.png">'));
+  assert.ok(trayHtml.includes('</button><button class="tile-rm" type="button" data-rm-staged="0" aria-label="Remove diagram.png">X</button>'));
+
+  const zModal = h.byId.get("zoom-modal");
+  const zClose = h.byId.get("zoom-close");
+  const zImg = h.byId.get("zoom-img");
+  const trigger = new MockElement("button");
+  trigger._ownerDocument = h.document;
+  trigger.isConnected = true;
+
+  // Opening via openZoom calls showModal() and focuses #zoom-close.
+  h.api.openZoom(img, trigger);
+  assert.equal(zModal.open, true);
+  assert.equal(zModal.showModalCalls, 1);
+  assert.equal(h.document.activeElement, zClose);
+  assert.equal(zImg.src, img.dataUrl);
+
+  // Global Escape listener must not clear inline editing while #zoom-modal is open.
+  const firstId = h.api.getMsgs()[0].id;
+  const editBtn = new MockElement("button");
+  editBtn.dataset.act = "edit";
+  editBtn.dataset.id = firstId;
+  editBtn.closest = () => editBtn;
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  assert.ok(h.api.findInlineEditor(firstId), "Inline editor should be active before Escape");
+  h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.ok(h.api.findInlineEditor(firstId), "Global Escape must not clear edit state while #zoom-modal is open");
+
+  // Closing restores focus to connected trigger and clears #zoom-img src attribute.
+  h.api.closeZoom();
+  assert.equal(zModal.open, false);
+  assert.equal(zModal.closeCalls, 1);
+  assert.equal(zImg.getAttribute("src"), null);
+  assert.equal(h.document.activeElement, trigger);
+
+  // If trigger is detached before close, focus falls back to #input.
+  h.api.openZoom(img, trigger);
+  trigger.isConnected = false;
+  h.api.closeZoom();
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("composer uses rem container query to stack actions and wraps #text-attachments-bar", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  // form#composer must declare inline-size container containment
+  assert.match(styleBlock, /form#composer\s*\{[^}]*container-type:\s*inline-size/i);
+
+  // @container query must use rem threshold and stack .composer-row with 44px touch targets
+  const containerIdx = styleBlock.search(/@container\s+composer\s*\(\s*max-width:\s*38rem\s*\)/);
+  assert.ok(containerIdx >= 0, "Expected @container composer (max-width: 38rem) rule");
+  const maxHeightIdx = styleBlock.indexOf("@media (max-height: 450px)");
+  const maxWidth860Idx = styleBlock.indexOf("@media (max-width: 860px)");
+  assert.ok(containerIdx > maxWidth860Idx, "@container rule must appear after @media (max-width: 860px)");
+  assert.ok(containerIdx < maxHeightIdx, "@container rule must appear before @media (max-height: 450px)");
+
+  const containerBlock = styleBlock.slice(containerIdx, maxHeightIdx);
+  assert.match(containerBlock, /\.composer-row\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(containerBlock, /#input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  assert.match(containerBlock, /min-width:\s*0/);
+  assert.match(containerBlock, /min-height:\s*44px/);
+  assert.match(containerBlock, /white-space:\s*normal/);
+
+  // #text-attachments-bar must wrap and .text-att-drop-hint must allow normal wrapping
+  assert.match(styleBlock, /#text-attachments-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(styleBlock, /\.text-att-drop-hint\s*\{[^}]*white-space:\s*normal/);
+});
+
+test("ARIA roles, error associations, progressbar values, and accessible labels are wired across workflows", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Static markup checks (Requirements 1-5)
+  assert.match(html, /id="attach-text"[^>]*aria-label="Attach local text or code files"/);
+  assert.match(html, /id="attach"[^>]*aria-label="Attach images"/);
+  assert.match(html, /class="budget-track"[^>]*role="progressbar"[^>]*aria-label="Token budget usage"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"[^>]*aria-valuetext=/);
+  assert.match(html, /id="schema-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /id="tools-err"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /id="api-key-err"[^>]*role="alert"[^>]*hidden/);
+
+  const h = createHarness();
+
+  // Requirement 1: renderBudget updates aria-valuenow and aria-valuetext on #budget-track
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 10000, default_max_tokens: 2000 }) };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 10000, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  const trackEl = h.byId.get("budget-track");
+  assert.equal(trackEl.getAttribute("aria-valuenow"), "20");
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("2,000"));
+  assert.ok(trackEl.getAttribute("aria-valuetext").includes("8,000 REMAINING"));
+
+  // Requirement 2: renderToolsStatus toggles aria-invalid and aria-describedby on #tools-json
+  const toolsEl = h.byId.get("tools-json");
+  h.api.prefs.tools = "{bad json";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), "true");
+  assert.equal(toolsEl.getAttribute("aria-describedby"), "tools-err");
+  assert.equal(h.byId.get("tools-err").hidden, false);
+
+  h.api.prefs.tools = '[{"type":"function","function":{"name":"get_weather"}}]';
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+  assert.equal(h.byId.get("tools-err").hidden, true);
+
+  h.api.prefs.tools = "";
+  h.api.renderToolsStatus();
+  assert.equal(toolsEl.getAttribute("aria-invalid"), null);
+  assert.equal(toolsEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 3: updateSchemaUI toggles aria-invalid and aria-describedby on #schema-body
+  const schemaEl = h.byId.get("schema-body");
+  h.api.prefs.output_format = "json_schema";
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  assert.equal(schemaEl.getAttribute("aria-describedby"), "schema-status");
+
+  h.api.prefs.schema_body = '{"type":"object"}';
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  h.api.prefs.schema_body = "{invalid";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), "true");
+  h.api.prefs.output_format = "text";
+  h.api.updateSchemaUI();
+  assert.equal(schemaEl.getAttribute("aria-invalid"), null);
+  assert.equal(schemaEl.getAttribute("aria-describedby"), null);
+
+  // Requirement 4: HTTP 401 from /props, /v1/stats, and /v1/chat/completions links #f-api-key to #api-key-err
+  const apiKeyEl = h.byId.get("f-api-key");
+  const apiKeyErrEl = h.byId.get("api-key-err");
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+  assert.ok(apiKeyErrEl.textContent.length > 0);
+
+  // Successful /props clears auth error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/stats sets error; 200 from /v1/stats clears it
+  h.setFetch(async () => ({ ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) }));
+  await h.api.refreshStats();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // 401 from /v1/chat/completions sets error (and finally's refreshStats also sees 401 until key is fixed)
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 2, context_max: 4096, remaining: 4094 }) };
+  });
+  h.byId.get("input").value = "hi";
+  h.byId.get("composer").requestSubmit();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), "true");
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), "api-key-err");
+  assert.equal(apiKeyErrEl.hidden, false);
+
+  // Subsequent 200 from /props clears error
+  h.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096 }) }));
+  await h.api.loadProps();
+  assert.equal(apiKeyEl.getAttribute("aria-invalid"), null);
+  assert.equal(apiKeyEl.getAttribute("aria-describedby"), null);
+  assert.equal(apiKeyErrEl.hidden, true);
+
+  // Requirement 6: toolCallsHtml includes fnName in textarea and button aria-labels (single & multi-pending)
+  const singleMsg = {
+    id: "m1",
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"NYC"}' } }],
+  };
+  const singleHtml = h.api.toolCallsHtml(singleMsg, 0, false, [singleMsg]);
+  assert.ok(singleHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(singleHtml.includes('aria-label="Submit tool result for get_weather and continue"'));
+  assert.ok(singleHtml.includes('aria-label="Save tool result for get_weather"'));
+
+  const multiMsg = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "lookup_time", arguments: "{}" } },
+    ],
+  };
+  const multiHtml = h.api.toolCallsHtml(multiMsg, 0, false, [multiMsg]);
+  assert.ok(multiHtml.includes('aria-label="Tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for get_weather"'));
+  assert.ok(multiHtml.includes('aria-label="Tool result for lookup_time"'));
+  assert.ok(multiHtml.includes('aria-label="Save tool result for lookup_time"'));
 });
