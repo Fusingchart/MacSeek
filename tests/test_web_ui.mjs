@@ -336,6 +336,10 @@ function createHarness(initialMsgs = [], opts = {}) {
     "d-q-she", "d-dense", "d-ram", "d-comp",
     "storage-bar", "storage-text", "export-json", "storage-warn", "storage-warn-text",
     "warn-trim", "warn-export", "warn-dismiss", "sidebar-export-json",
+    "sidebar-export-md", "sidebar-import-json", "import-json-input",
+    "storage-import-notice", "storage-import-notice-text", "storage-import-notice-close",
+    "storage-import-confirm", "storage-import-confirm-text",
+    "storage-import-confirm-ok", "storage-import-confirm-cancel",
     "f-api-key", "api-base", "api-curl",
     "f-temperature", "f-top_p", "f-top_k", "f-min_p", "f-presence_penalty",
     "f-frequency_penalty", "f-repetition_penalty", "f-repeat_last_n",
@@ -357,6 +361,8 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("tab-engine").hidden = true;
   byId.get("storage-bar").hidden = true;
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-confirm").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
   }
@@ -411,11 +417,37 @@ function createHarness(initialMsgs = [], opts = {}) {
   });
 
   const copied = [];
+  const downloads = [];
+  const blobUrls = new Map();
+  let nextBlobId = 1;
   let clipboardImpl = async (t) => copied.push(t);
+  const origCreateEl = document.createElement;
+  document.createElement = (tag) => {
+    const el = origCreateEl(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const origClick = el.click.bind(el);
+      el.click = () => {
+        if (el.download && el.href && blobUrls.has(el.href)) {
+          downloads.push({ download: el.download, blob: blobUrls.get(el.href) });
+        }
+        origClick();
+      };
+    }
+    return el;
+  };
   const context = vm.createContext({
     document,
     location: { origin: "http://127.0.0.1:8080" },
     innerHeight: 900,
+    Blob,
+    URL: {
+      createObjectURL: (blob) => {
+        const u = `blob:mock/${nextBlobId++}`;
+        blobUrls.set(u, blob);
+        return u;
+      },
+      revokeObjectURL: (u) => { blobUrls.delete(u); },
+    },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -456,7 +488,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, setBusy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -464,6 +496,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     byId,
     document,
     copied,
+    downloads,
     setClipboard: (fn) => { clipboardImpl = fn; },
     storage,
     api: context.__test,
@@ -1789,4 +1822,201 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("JSON export and import round-trip restores branching tree, sibling branches, and activeLeafId", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  // Build a branching tree: u1 -> a1 -> u2, plus sibling branch u1 -> a2 (active)
+  const u1 = h.api.addNode(null, { role: "user", content: "First question" });
+  const a1 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 1" });
+  h.api.addNode(a1.id, { role: "user", content: "Follow-up on branch 1" });
+  const a2 = h.api.addNode(u1.id, { role: "assistant", content: "Answer branch 2", reasoning: "Branch 2 thought" });
+
+  h.byId.get("sidebar-export-json").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.json");
+  const exportedJson = await h.downloads[0].blob.text();
+
+  // Clear chat via two-step NEW button.
+  h.byId.get("newchat").click();
+  h.byId.get("newchat").click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length, 0);
+
+  // Import exported JSON into empty chat (applies immediately without confirmation).
+  await h.api.importTranscriptFile({ size: exportedJson.length, text: async () => exportedJson });
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  const restoredTree = h.api.getTree();
+  assert.equal(Object.keys(restoredTree.nodes).length, 4);
+  assert.equal(restoredTree.activeLeafId, a2.id);
+  assert.equal(restoredTree.nodes[u1.id].children.length, 2);
+  const activePath = h.api.getMsgs();
+  assert.equal(activePath.length, 2);
+  assert.equal(activePath[0].content, "First question");
+  assert.equal(activePath[1].content, "Answer branch 2");
+  // Persisted to IndexedDB
+  const stored = idb.stores.get("transcripts").get("active");
+  assert.equal(stored.activeLeafId, a2.id);
+  assert.equal(Object.keys(stored.nodes).length, 4);
+});
+
+test("JSON import rejects malformed, empty, or oversized payloads without altering active conversation", async () => {
+  const h = createHarness([{ role: "user", content: "Keep me" }]);
+  const beforeId = h.api.getMsgs()[0].id;
+
+  // Malformed JSON
+  await h.api.importTranscriptFile({ size: 12, text: async () => "{not valid!!" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("INVALID JSON"));
+  assert.equal(h.api.getMsgs().length, 1);
+  assert.equal(h.api.getMsgs()[0].id, beforeId);
+
+  // Empty object {}
+  await h.api.importTranscriptFile({ size: 2, text: async () => "{}" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("UNRECOGNIZED"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Tree with zero valid nodes
+  const zeroNodes = JSON.stringify({ version: 2, nodes: { bad: { role: "bogus" } }, rootIds: [], activeLeafId: null });
+  await h.api.importTranscriptFile({ size: zeroNodes.length, text: async () => zeroNodes });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("NO VALID MESSAGES"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Oversized file (> 32 MB)
+  await h.api.importTranscriptFile({ size: 40 * 1024 * 1024, text: async () => "[]" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  assert.ok(h.byId.get("storage-import-notice-text").textContent.includes("EXCEEDS"));
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Dismiss notice
+  h.byId.get("storage-import-notice-close").click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+});
+
+test("JSON import on non-empty chat requires confirmation, cancels on Escape/Cancel, and blocks while busy", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([{ role: "user", content: "Existing message" }], { indexedDB: idb.indexedDB });
+  h.api.toolDrafts.call_1 = "unsaved draft";
+  h.api.setStaged([{ id: 1, name: "a.png", type: "image/png", bytes: 10, width: 1, height: 1, dataUrl: "data:image/png;base64,AA==" }]);
+
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported prompt" },
+    { role: "assistant", content: "Imported answer" },
+  ]);
+
+  // Blocked while busy
+  h.api.setBusy(true);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, true);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+  h.api.setBusy(false);
+  assert.equal(h.byId.get("sidebar-import-json").disabled, false);
+
+  // Non-empty chat shows confirmation first
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Escape cancels cleanly
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and cancel via Cancel button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  h.byId.get("storage-import-confirm-cancel").click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Existing message");
+
+  // Re-trigger and confirm via Replace button
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs().length, 2);
+  assert.equal(h.api.getMsgs()[0].content, "Imported prompt");
+  assert.equal(h.api.getMsgs()[1].content, "Imported answer");
+  assert.equal(Object.keys(h.api.toolDrafts).length, 0);
+  assert.equal(h.api.getStaged().length, 0);
+});
+
+test("exportMarkdown downloads macseek-transcript.md for active branch only with dynamic fences and attachment status", async () => {
+  const h = createHarness();
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Check these files",
+    attachments: [
+      { name: "snippet.md", size: 42, text: "Here is ```js\ncode()\n``` inside\n", tokens: 12, exact: true },
+      { name: "omitted.log", size: 1500000, textOmitted: true, tokens: 38420, exact: false },
+    ],
+  });
+  // Inactive sibling branch (must NOT appear in Markdown export)
+  h.api.addNode(u1.id, { role: "assistant", content: "INACTIVE BRANCH REPLY" });
+  // Active branch with reasoning, tool call, tool result, and final answer
+  const a2 = h.api.addNode(u1.id, {
+    role: "assistant",
+    reasoning: "Thinking with ```triple``` backticks",
+    content: "Running tool now.",
+    tool_calls: [{ id: "call_42", type: "function", function: { name: "get_stats", arguments: '{"detail":"```full```"}' } }],
+  });
+  const t1 = h.api.addNode(a2.id, { role: "tool", tool_call_id: "call_42", content: '{"ok":true,"note":"```done```"}' });
+  h.api.addNode(t1.id, { role: "assistant", content: "All checks passed." });
+
+  h.byId.get("sidebar-export-md").click();
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0].download, "macseek-transcript.md");
+  const mdText = await h.downloads[0].blob.text();
+
+  assert.ok(mdText.includes("# MacSeek Transcript"));
+  assert.ok(mdText.includes("## 01 · User"));
+  assert.ok(mdText.includes("### Attachment: snippet.md"));
+  assert.ok(mdText.includes("````md\nHere is ```js\ncode()\n``` inside\n````"), "Attachment with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Attachment: omitted.log"));
+  assert.ok(mdText.includes("> [Attachment content omitted from saved storage]"));
+  assert.ok(!mdText.includes("INACTIVE BRANCH REPLY"), "Inactive sibling branches must be excluded from Markdown export");
+  assert.ok(mdText.includes("### Reasoning"));
+  assert.ok(mdText.includes("````text\nThinking with ```triple``` backticks\n````"), "Reasoning with triple backticks must use 4-backtick fence");
+  assert.ok(mdText.includes("### Tool Call: get_stats (`call_42`)"));
+  assert.ok(mdText.includes("## 03 · Tool Result · get_stats (`call_42`)"));
+  assert.ok(mdText.includes("All checks passed."));
+});
+
+test("reloaded attachment chips with textOmitted render OMITTED badge and accessible title", async () => {
+  const idb = makeMockIndexedDB({ maxPutBytes: 1000 });
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  h1.api.addNode(null, {
+    role: "user",
+    content: "Summarize trace",
+    attachments: [{ name: "bench_200k_trace.log", size: 1468006, text: "x".repeat(5000), tokens: 38420, exact: false }],
+  });
+  await h1.api.save();
+
+  // Simulate reload from IndexedDB where textOmitted: true was stored.
+  const storedTree = idb.stores.get("transcripts").get("active");
+  const h2 = createHarness(storedTree);
+  const firstMsgHtml = h2.log.children[0].innerHTML;
+  assert.ok(firstMsgHtml.includes('class="msg-text-att-chip omitted"'), "Omitted attachment chip should have omitted class");
+  assert.ok(firstMsgHtml.includes('title="Attachment content was omitted from saved storage after quota fallback"'), "Omitted chip must have accessible title");
+  assert.ok(firstMsgHtml.includes('<span class="msg-text-att-badge">OMITTED</span>'), "Omitted chip must render OMITTED badge");
+
+  // Non-omitted attachment chip should NOT render the OMITTED badge.
+  const h3 = createHarness([{
+    role: "user",
+    content: "Normal file",
+    attachments: [{ name: "notes.txt", size: 120, text: "hello", tokens: 5, exact: true }],
+  }]);
+  const normalHtml = h3.log.children[0].innerHTML;
+  assert.ok(normalHtml.includes('class="msg-text-att-chip"'));
+  assert.ok(!normalHtml.includes("msg-text-att-badge"));
+  assert.ok(!normalHtml.includes("OMITTED"));
 });
