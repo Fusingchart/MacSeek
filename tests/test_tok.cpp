@@ -11,10 +11,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -27,6 +29,25 @@
 #include "tok/tokenizer.hpp"
 
 using namespace ms;
+
+static thread_local bool g_track_allocs = false;
+static thread_local uint64_t g_alloc_calls = 0;
+static thread_local uint64_t g_alloc_bytes = 0;
+
+void* operator new(std::size_t n) {
+  if (g_track_allocs) {
+    g_alloc_calls++;
+    g_alloc_bytes += n;
+  }
+  void* p = std::malloc(n ? n : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(c)                                                          \
@@ -2077,6 +2098,257 @@ static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
   }
   auto col_ids = tk.encode(colliding);
   CHECK(tk.decode(col_ids) == colliding);
+
+  // Below vs above 512-byte cache threshold: identical token IDs per unit and exact round-trip.
+  {
+    const std::string unit = " aaaaaaaa 12345 你好world!! \n";
+    auto unit_ids = tk.encode(unit, true, false);
+    CHECK(tk.decode(unit_ids) == unit);
+    for (int reps : {1, 2, 10, 15, 20, 40}) {
+      std::string s;
+      std::vector<int32_t> want;
+      for (int r = 0; r < reps; r++) {
+        s += unit;
+        want.insert(want.end(), unit_ids.begin(), unit_ids.end());
+      }
+      auto got = tk.encode(s, true, false);
+      CHECK(got == want);
+      CHECK(tk.decode(got) == s);
+    }
+    // Exact boundary lengths around 512 bytes (511, 512, 513).
+    for (size_t target_len : {(size_t)41, (size_t)511, (size_t)512, (size_t)513, (size_t)2048}) {
+      std::string s;
+      while (s.size() < target_len) s += "aaaaaaaa ";
+      s.resize(target_len);
+      auto ids_b = tk.encode(s, true, false);
+      CHECK(tk.decode(ids_b) == s);
+      std::vector<int32_t> appended;
+      tk.encode_append(s, appended, true);
+      CHECK(ids_b == appended);
+    }
+  }
+
+  // Overlapping special tokens with parse_special true/false, exercising both <= 64 (vector) and > 64 (set) paths.
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    int n_extra = 0;
+    for (int b = 0; b < 256; b++) {
+      bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
+      std::string s;
+      if (cp < 0x80) s += (char)cp;
+      else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+      vd.tokens.push_back(std::move(s));
+      vd.types.push_back(tok::kTokNormal);
+    }
+    auto add_s = [&](const std::string& t, tok::TokenType ty) -> int32_t {
+      int32_t id = (int32_t)vd.tokens.size();
+      vd.tokens.push_back(t);
+      vd.types.push_back(ty);
+      return id;
+    };
+    const int32_t id_ctrl_long = add_s("<|abcd|>", tok::kTokControl);
+    const int32_t id_ctrl_l = add_s("<|ab", tok::kTokControl);
+    const int32_t id_ctrl_r = add_s("cd|>", tok::kTokControl);
+    const int32_t id_ud_mid = add_s("|abcd|", tok::kTokUserDefined);
+    const int32_t id_ud_bc = add_s("bc", tok::kTokUserDefined);
+    const int32_t id_unk_ab = add_s("ab", tok::kTokUnknown);
+    (void)id_ctrl_l;
+    (void)id_ctrl_r;
+
+    tok::Tokenizer overlap_tk;
+    std::string err;
+    CHECK(overlap_tk.init(std::move(vd), &err));
+
+    const std::string pat = " x<|abcd|>y<|ab<|abcd|>cd|>z|abcd|abbc ";
+    auto ids_true_1 = overlap_tk.encode(pat, /*parse_special=*/true, false);
+    auto ids_false_1 = overlap_tk.encode(pat, /*parse_special=*/false, false);
+    CHECK(overlap_tk.decode(ids_true_1, true) == pat);
+    CHECK(overlap_tk.decode(ids_false_1, true) == pat);
+    // With parse_special=true, <|abcd|> wins over <|ab, cd|>, |abcd|, ab, bc.
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ctrl_long) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ud_mid) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_unk_ab) != ids_true_1.end());
+    CHECK(std::find(ids_true_1.begin(), ids_true_1.end(), id_ud_bc) != ids_true_1.end());
+    // With parse_special=false, control and unknown tokens are ignored while user-defined tokens still match.
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ctrl_long) == ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_unk_ab) == ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_mid) != ids_false_1.end());
+    CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_bc) != ids_false_1.end());
+
+    // Repeat 25x so occ.size() > 64 (exercises std::set sorted-interval path) and verify identical per-copy IDs.
+    std::string pat_many;
+    std::vector<int32_t> want_true_many, want_false_many;
+    const std::string sep = "\n";
+    auto sep_ids = overlap_tk.encode(sep, true, false);
+    for (int r = 0; r < 25; r++) {
+      pat_many += pat;
+      pat_many += sep;
+      want_true_many.insert(want_true_many.end(), ids_true_1.begin(), ids_true_1.end());
+      want_true_many.insert(want_true_many.end(), sep_ids.begin(), sep_ids.end());
+      want_false_many.insert(want_false_many.end(), ids_false_1.begin(), ids_false_1.end());
+      want_false_many.insert(want_false_many.end(), sep_ids.begin(), sep_ids.end());
+    }
+    CHECK(overlap_tk.encode(pat_many, true, false) == want_true_many);
+    CHECK(overlap_tk.encode(pat_many, false, false) == want_false_many);
+  }
+
+  // Invalid UTF-8 and CJK text below and above 512 bytes, mixed with special tokens.
+  {
+    std::string inv_frag("你好\xff\xc3world", 13);
+    std::string clean_frag = " aaaaaaaa 你好世界日本語テスト ";
+    std::string short_mix = inv_frag + "<think>" + clean_frag + "</think>";
+    auto short_ids = tk.encode(short_mix, true, false);
+    CHECK(tk.decode(short_ids) == "你好\xEF\xBF\xBD\xEF\xBF\xBDworld<think>" + clean_frag + "</think>");
+
+    std::string long_mix = inv_frag + "<think>";
+    for (int i = 0; i < 30; i++) long_mix += clean_frag;
+    long_mix += "</think><｜User｜>" + inv_frag;
+    CHECK(long_mix.size() >= 512);
+    auto long_ids = tk.encode(long_mix, true, false);
+    // Verify fragment-by-fragment equivalence (ensures sanitized views never poison sc.cache).
+    std::vector<int32_t> expected;
+    tk.encode_append(inv_frag, expected, true);
+    expected.push_back(tk.find_token("<think>"));
+    std::string clean_block;
+    for (int i = 0; i < 30; i++) clean_block += clean_frag;
+    tk.encode_append(clean_block, expected, true);
+    expected.push_back(tk.find_token("</think>"));
+    expected.push_back(tk.find_token("<｜User｜>"));
+    tk.encode_append(inv_frag, expected, true);
+    CHECK(long_ids == expected);
+  }
+
+  // Cross-Tokenizer reuse on the same thread: cache must never leak between instances.
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    int n_extra = 0;
+    for (int b = 0; b < 256; b++) {
+      bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      uint32_t cp = direct ? (uint32_t)b : (uint32_t)(256 + n_extra++);
+      std::string s;
+      if (cp < 0x80) s += (char)cp;
+      else { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+      vd.tokens.push_back(std::move(s));
+      vd.types.push_back(tok::kTokNormal);
+    }
+    // No merges in tk2 -> "aaaaaaaa" encodes as 8 byte tokens instead of 1 merged token.
+    tok::Tokenizer tk2;
+    std::string err;
+    CHECK(tk2.init(std::move(vd), &err));
+    std::string repeated;
+    for (int i = 0; i < 80; i++) repeated += "aaaaaaaa ";
+    CHECK(repeated.size() >= 512);
+    auto ids1_a = tk.encode(repeated, true, false);
+    auto ids2 = tk2.encode(repeated, true, false);
+    auto ids1_b = tk.encode(repeated, true, false);
+    CHECK(ids1_a == ids1_b);
+    CHECK(ids1_a.size() != ids2.size());
+    CHECK(tk.decode(ids1_a) == repeated);
+    CHECK(tk2.decode(ids2) == repeated);
+  }
+
+  // Post-large-input buffer shrinking (> 16384 vec/str cap and > 1024 frags) followed by short probe.
+  {
+    std::string huge;
+    huge.reserve(40000);
+    for (int i = 0; i < 1200; i++) {
+      huge += "aaaaaaaa ";
+      huge += (i % 10 == 0) ? "\xff<think>" : "<think>";
+    }
+    auto huge_ids = tk.encode(huge, true, false);
+    CHECK(!huge_ids.empty());
+    const std::string probe = "def compute_total(items): return sum(x)  ";
+    auto probe_ids = tk.encode(probe, false, false);
+    CHECK(tk.decode(probe_ids) == probe);
+  }
+}
+
+static void test_tokenizer_multithreaded_and_alloc(const tok::Tokenizer& tk) {
+  // 1) Multi-threaded stress test: 16 threads encoding mixed short/long/special/invalid-UTF-8 prompts.
+  struct Case {
+    std::string text;
+    bool parse_special;
+    std::vector<int32_t> want;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"def compute_total(items): return sum(x)  ", false, {}});
+  {
+    std::string s;
+    for (int i = 0; i < 80; i++) s += "aaaaaaaa 12345 ";
+    cases.push_back({std::move(s), true, {}});
+  }
+  {
+    std::string s;
+    s.reserve(24000);
+    for (int i = 0; i < 800; i++) {
+      s += "aaaaaaaa 你好 ";
+      if (i % 8 == 0) s += "<｜User｜>";
+      if (i % 12 == 0) s += std::string("\xff<think>", 8);
+    }
+    cases.push_back({std::move(s), true, {}});
+  }
+  {
+    std::string s;
+    for (int i = 0; i < 100; i++) s += "<｜User｜><think>aaaaaaaa</think> ";
+    cases.push_back({s, true, {}});
+    cases.push_back({std::move(s), false, {}});
+  }
+  for (auto& c : cases) c.want = tk.encode(c.text, c.parse_special, false);
+
+  std::atomic<int> mismatches{0};
+  std::vector<std::thread> threads;
+  constexpr int kThreads = 16;
+  constexpr int kIters = 100;
+  for (int t = 0; t < kThreads; t++) {
+    threads.emplace_back([&, t]() {
+      for (int it = 0; it < kIters; it++) {
+        const auto& c = cases[(size_t)(t + it) % cases.size()];
+        auto got = tk.encode(c.text, c.parse_special, false);
+        if (got != c.want) mismatches.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK_EQ(mismatches.load(), 0);
+
+  // 2) Allocation regression check on 41 B speculative decode probes.
+  const std::string probe41 = "def compute_total(items): return sum(x)  ";
+  CHECK_EQ(probe41.size(), (size_t)41);
+  // Warm up thread-local scratch.
+  std::vector<int32_t> out;
+  out.reserve(128);
+  for (int i = 0; i < 8; i++) {
+    out.clear();
+    tk.encode_append(probe41, out, false);
+  }
+
+  constexpr int kAllocIters = 500;
+  g_alloc_calls = 0;
+  g_alloc_bytes = 0;
+  g_track_allocs = true;
+  for (int i = 0; i < kAllocIters; i++) {
+    out.clear();
+    tk.encode_append(probe41, out, false);
+  }
+  g_track_allocs = false;
+  CHECK_EQ(g_alloc_calls, (uint64_t)0);
+  CHECK_EQ(g_alloc_bytes, (uint64_t)0);
+
+  // Also check Tokenizer::encode (which allocates only the returned output vector, << 35 KiB baseline).
+  g_alloc_calls = 0;
+  g_alloc_bytes = 0;
+  g_track_allocs = true;
+  for (int i = 0; i < kAllocIters; i++) {
+    auto ids = tk.encode(probe41, false, false);
+    if (ids.empty()) mismatches.fetch_add(1, std::memory_order_relaxed);
+  }
+  g_track_allocs = false;
+  CHECK(g_alloc_bytes / kAllocIters <= 1024);
 }
 
 class SyntheticBackend : public server::Backend {
@@ -2392,6 +2664,7 @@ int main() {
   if (auto syn = make_synthetic_tokenizer()) {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
+    test_tokenizer_multithreaded_and_alloc(*syn);
     test_synthetic_http_limits_and_streaming(*syn);
   }
   std::string path = tok::default_gguf_path(), err;
