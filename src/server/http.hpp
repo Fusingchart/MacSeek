@@ -10,8 +10,9 @@
 // Generation is delegated to a Backend (integration implements it on top of the model; EchoBackend is a dummy
 // used by tests and `macseek serve --echo`). The server owns prompt formatting (ms::chat), tokenization,
 // incremental detokenization (UTF-8 safe), stop strings, EOG handling and reply parsing (reasoning / tool calls).
-// One generation at a time (the backend is guarded by a mutex); connections are served on their own threads,
-// keep-alive supported, streamed responses use chunked transfer encoding.
+// One generation at a time (the backend is guarded by a mutex); connections are served by a bounded fixed
+// worker pool (worker_threads / max_connections, returning HTTP 503 when full) with HTTP/1.1 keep-alive and
+// bounded async SseWriter chunked streaming.
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
