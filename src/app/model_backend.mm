@@ -215,6 +215,9 @@ bool ModelBackend::inspect_image_header(const uint8_t* bytes, size_t len, int& w
     }
     return false;
   }
+  if (!ve->validate_for_model_dim(m_->config().dim, err)) {
+    return false;
+  }
   bool over_budget = false;
   if (!ve->inspect_image_header(bytes, len, width, height, err, &over_budget)) {
     if (over_budget && http_status) *http_status = 413;
@@ -232,6 +235,9 @@ bool ModelBackend::count_image_tokens(int width, int height, int& out_tokens,
     if (err) {
       *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
     }
+    return false;
+  }
+  if (!ve->validate_for_model_dim(m_->config().dim, err)) {
     return false;
   }
   if (width <= 0 || height <= 0) {

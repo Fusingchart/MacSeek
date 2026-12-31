@@ -2125,47 +2125,86 @@ struct TextStream {
   }
 };
 
-// Strict base64 decoder with upper byte bound (ignores ASCII whitespace).
+// Strict base64 decoder with upper byte bound (ignores ASCII whitespace; supports standard +/ and URL-safe -_).
+// Matches ds41::VisionEncoder's strict base64 rules: rejects invalid padding counts, mid-stream padding,
+// 1-char trailing remainders, and non-zero trailing padding bits.
 bool decode_base64_bounded(std::string_view src, std::vector<uint8_t>& out, size_t max_bytes, bool* over_budget) {
+  static const int8_t kLut[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   if (over_budget) *over_budget = false;
   out.clear();
-  auto val = [](unsigned char c) -> int {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-  };
   out.reserve(std::min(max_bytes, (src.size() / 4) * 3 + 3));
-  uint32_t acc = 0;
-  int bits = 0;
+  uint32_t val = 0;
+  int quantum = 0;
   int pad = 0;
   for (unsigned char c : src) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-    if (c == '=') {
+    int8_t d = kLut[c];
+    if (d == -2) continue;  // whitespace
+    if (d == -3) {          // '=' padding
       pad++;
-      if (pad > 2) return false;
+      if (pad > 2) {
+        out.clear();
+        return false;
+      }
       continue;
     }
-    if (pad > 0) return false;
-    const int v = val(c);
-    if (v < 0) return false;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      if (out.size() >= max_bytes) {
+    if (d < 0 || pad > 0) {
+      out.clear();
+      return false;
+    }
+    val = (val << 6) | (uint32_t)d;
+    quantum++;
+    if (quantum == 4) {
+      if (out.size() + 3 > max_bytes) {
+        out.clear();
         if (over_budget) *over_budget = true;
         return false;
       }
-      out.push_back((uint8_t)((acc >> bits) & 0xFFu));
+      out.push_back((uint8_t)((val >> 16) & 0xFFu));
+      out.push_back((uint8_t)((val >> 8) & 0xFFu));
+      out.push_back((uint8_t)(val & 0xFFu));
+      val = 0;
+      quantum = 0;
     }
   }
-  if (pad > 0) {
-    if (bits != pad * 2) return false;
-  } else if (bits >= 6) {
+  if (quantum == 0) {
+    if (pad != 0) {
+      out.clear();
+      return false;
+    }
+  } else if (quantum == 1) {
+    out.clear();
     return false;
+  } else if (quantum == 2) {
+    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 1 > max_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 4) & 0xFFu));
+  } else if (quantum == 3) {
+    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
+      out.clear();
+      return false;
+    }
+    if (out.size() + 2 > max_bytes) {
+      out.clear();
+      if (over_budget) *over_budget = true;
+      return false;
+    }
+    out.push_back((uint8_t)((val >> 10) & 0xFFu));
+    out.push_back((uint8_t)((val >> 2) & 0xFFu));
   }
   return !out.empty();
 }
@@ -2334,6 +2373,8 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   const bool return_tokens = body["return_tokens"].as_bool(false);
   std::vector<int32_t> ids;
   std::vector<Value> image_blocks;
+  std::vector<int> image_token_counts;
+  int32_t img_tok_id = -1;
   long long image_tokens = 0;
   const size_t max_prompt = prompt_byte_limit();
   if (has_msgs) {
@@ -2363,8 +2404,21 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
                        " > max " + std::to_string(caps.max_images_per_request) + ")"),
             keep_alive, cors_hdrs, wto);
       }
+      img_tok_id = tok_.find_token("<｜deepseek_image｜>");
+      size_t n_ph = 0;
+      if (img_tok_id >= 0) {
+        for (int32_t id : ids) if (id == img_tok_id) n_ph++;
+      }
+      if (n_ph != image_blocks.size()) {
+        return send_response(
+            fd, 400,
+            error_json("image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
+                       std::to_string(image_blocks.size()) + " image blocks)"),
+            keep_alive, cors_hdrs, wto);
+      }
       const size_t max_image_bytes = caps.max_image_bytes > 0 ? caps.max_image_bytes : (32ull << 20);
       uint64_t rem_pixels = caps.max_request_pixels;
+      image_token_counts.reserve(image_blocks.size());
       for (const Value& block : image_blocks) {
         int w = 0, h = 0;
         const int dim_rc = extract_explicit_image_dims(block, w, h, &err);
@@ -2409,6 +2463,7 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
           return send_response(fd, code, error_json(err), keep_alive, cors_hdrs, wto);
         }
         if (n_tokens < 1) n_tokens = 1;
+        image_token_counts.push_back(n_tokens);
         image_tokens += (long long)n_tokens;
       }
     }
@@ -2427,11 +2482,24 @@ bool Server::handle_tokenize(int fd, const HttpRequest& rq, bool keep_alive, con
   }
 
   const long long count = (long long)ids.size() + image_tokens - (long long)image_blocks.size();
+  if (return_tokens && !image_blocks.empty()) {
+    std::vector<int32_t> expanded;
+    expanded.reserve((size_t)count);
+    size_t img_idx = 0;
+    for (int32_t id : ids) {
+      if (id == img_tok_id) {
+        expanded.insert(expanded.end(), (size_t)image_token_counts[img_idx++], img_tok_id);
+      } else {
+        expanded.push_back(id);
+      }
+    }
+    ids = std::move(expanded);
+  }
   const long long ctx_max = (long long)be_.max_context();
   const long long remaining = ctx_max > 0 ? std::max<long long>(0, ctx_max - count) : 0;
 
   std::string resp;
-  resp.reserve(160 + (return_tokens ? ids.size() * 8 : 0));
+  resp.reserve(160 + (return_tokens ? (size_t)count * 8 : 0));
   auto append_int = [&](auto v) {
     char buf[32];
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);

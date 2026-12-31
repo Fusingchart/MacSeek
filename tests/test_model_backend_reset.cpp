@@ -106,6 +106,7 @@ TokenEmbd::~TokenEmbd() = default;
 
 namespace ds41 {
 VisionEncoder::~VisionEncoder() = default;
+bool VisionEncoder::validate_for_model_dim(int, std::string*) const { return true; }
 bool VisionEncoder::inspect_image_header(const uint8_t*, size_t, int&, int&, std::string* err, bool* over_budget) const {
   if (over_budget) *over_budget = false;
   if (err) *err = "vision header inspection unavailable in CPU reset stub";

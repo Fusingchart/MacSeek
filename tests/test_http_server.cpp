@@ -1248,6 +1248,37 @@ void test_tokenize_vision_and_schema(const tok::Tokenizer& tk) {
     Resp r_big_dim = http_req(port, "POST", "/v1/tokenize", big_dim_req, 2000);
     CHECK_EQ(r_big_dim.status, 413);
 
+    // return_tokens=true expands image placeholder tokens so tokens.size() == count.
+    const std::string ret_tok_req =
+        R"({"return_tokens":true,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"image_url","image_url":{"width":120,"height":80}},{"type":"text","text":"compare"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+    Resp r_ret_tok = http_req(port, "POST", "/v1/tokenize", ret_tok_req, 2000);
+    CHECK_EQ(r_ret_tok.status, 200);
+    json::Value j_ret_tok;
+    CHECK(json::parse(r_ret_tok.body, j_ret_tok));
+    const long long expected_img_toks = (long long)VisionTestBackend::siglip2_tokens(64, 64) +
+                                        (long long)VisionTestBackend::siglip2_tokens(120, 80);
+    CHECK_EQ(j_ret_tok["image_tokens"].as_int(), expected_img_toks);
+    CHECK(j_ret_tok["tokens"].is_array());
+    CHECK_EQ(j_ret_tok["tokens"].size(), (size_t)j_ret_tok["count"].as_int());
+    const int32_t img_tok_id = tk.find_token("<｜deepseek_image｜>");
+    long long expanded_img_count = 0;
+    for (const auto& tv : j_ret_tok["tokens"].arr()) {
+      if (tv.as_int() == (long long)img_tok_id) expanded_img_count++;
+    }
+    CHECK_EQ(expanded_img_count, expected_img_toks);
+
+    // Strict base64 rejection matches VisionEncoder (non-zero trailing padding bits, bad padding, 1-char remainder).
+    const std::vector<std::string> bad_b64 = {
+        "AB==", "AAB=", "AAAA=", "AA=", "AAA==", "AA=A", "AA==xyz", "A",
+    };
+    for (const auto& bad : bad_b64) {
+      const std::string bad_req =
+          std::string(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+          bad + R"("}}]}]})";
+      Resp r_bad = http_req(port, "POST", "/v1/tokenize", bad_req, 2000);
+      CHECK_EQ(r_bad.status, 400);
+    }
+
     srv.stop();
   }
 }
