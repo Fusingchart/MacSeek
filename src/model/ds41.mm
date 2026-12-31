@@ -191,7 +191,13 @@ static W wt(const Weights& w, const std::string& name) {
   const WTensor* t = w.find(name);
   if (!t) return W{};
   W r; r.b = t->buf; r.t = (QType)(int)t->type;
-  r.cols = (int)t->ne[0]; r.rows = t->n_dims > 1 ? (int)t->ne[1] : 1;
+  r.cols = (int)t->ne[0];
+  // GGUF stores tensors contiguously with ne[0] fastest. Block-diagonal weights (attn_output_a) are 3D
+  // [cols][rows_per_group][groups] and are consumed as one flat [groups*rows_per_group][cols] matrix with the
+  // group count passed by the caller; the logical row count is therefore the product of the outer dimensions.
+  int64_t rows = 1;
+  for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
+  r.rows = (int)rows;
   return r;
 }
 static std::string ln(int l, const char* s) { char b[128]; snprintf(b, sizeof b, "blk.%d.%s", l, s); return b; }
@@ -1076,7 +1082,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool dec_cpu_wait = env_int("MACSEEK_CPU_WAIT_IO", 0) != 0;
   // prefill: prefetch only the union of each token's predicted top-k (layer l+1's router on layer l's FFN input)
   // instead of all 384 experts of layer l+1. MACSEEK_PF_PRED=0: prefetch everything (previous behaviour).
-  static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
+  static const bool pf_pred_env = env_int("MACSEEK_PF_PRED", 0) != 0;
+  static const int pf_pred_max_n = (int)env_int("MACSEEK_PF_PRED_MAX_N", 0);
+  // Predicted prefill prefetch can be limited to short chunks; larger chunks keep the full-expert path.
+  const bool pf_pred = pf_pred_env && (pf_pred_max_n <= 0 || n <= pf_pred_max_n);
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
   static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
@@ -1808,7 +1817,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // accumulate into Y depends on cache timing, so outputs are not bit-reproducible. Default: fixed id order.
       static const bool cached_first = env_int("MACSEEK_PF_CACHED_FIRST", 0) != 0;
       if (cached_first) std::stable_partition(used.begin(), used.end(), [&](int x) { return cache_->contains(l, x); });
-      const int G = std::max(1, o_.moe_group);
+      static const int moe_group_small = (int)env_int("MACSEEK_MOE_GROUP_SMALL", 0);
+      static const int moe_group_small_max = (int)env_int("MACSEEK_MOE_GROUP_SMALL_MAX", 0);
+      const int G = std::max(1, (moe_group_small > 0 && n <= moe_group_small_max) ? moe_group_small : o_.moe_group);
       const int ngroups = ((int)used.size() + G - 1) / G;
       route_ms += troute.ms();
       experts_used += (long)used.size(); groups_run += ngroups;
