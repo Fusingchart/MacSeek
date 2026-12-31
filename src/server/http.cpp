@@ -17,9 +17,11 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <random>
 #include <string_view>
@@ -1181,7 +1183,13 @@ void Server::worker_loop() {
       fd = pending_fds_.front();
       pending_fds_.pop_front();
     }
-    serve_conn(fd);
+    try {
+      serve_conn(fd);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "http: uncaught exception in worker: %s\n", e.what());
+    } catch (...) {
+      fprintf(stderr, "http: uncaught unknown exception in worker\n");
+    }
     close_client_fd(fd);
   }
 }
@@ -1842,11 +1850,13 @@ struct TextStream {
     size_t from = emitted > hold ? emitted - hold : 0;
     size_t best = std::string::npos;
     for (auto& s : stop) {
+      if (s.empty()) continue;
       size_t p = text.find(s, from);
       if (p < best) best = p;
     }
     if (best != std::string::npos) {
       text.resize(best);
+      emitted = std::min(emitted, text.size());
       stopped = true;
       return false;
     }
@@ -1861,12 +1871,17 @@ struct TextStream {
   // releasable prefix length: everything except a tail that could still become a stop string
   size_t safe_end(bool final) const {
     if (final || stopped) return text.size();
+    size_t from = emitted > hold ? emitted - hold : 0;
     size_t h = 0;
-    for (auto& s : stop) h = std::max(h, partial_suffix(text, emitted, s));
+    for (auto& s : stop) {
+      if (s.empty()) continue;
+      h = std::max(h, partial_suffix(text, from, s));
+    }
     return utf8_floor(text, text.size() - h, emitted);
   }
   // longest k < pat.size() such that text[from..] ends with pat[0..k)
   static size_t partial_suffix(const std::string& text, size_t from, const std::string& pat) {
+    if (pat.empty()) return 0;
     size_t avail = text.size() - std::min(from, text.size());
     for (size_t k = std::min(pat.size() - 1, avail); k > 0; k--)
       if (text.compare(text.size() - k, k, pat, 0, k) == 0) return k;
@@ -2018,6 +2033,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = thinking ? 0 : 1;
+  bool has_think_end = false;
+  size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
   int n_gen = 0;
   SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_),
@@ -2047,18 +2064,41 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   auto pump = [&](bool final) {
     size_t end = ts.safe_end(final);
     if (phase == 0) {
-      if (end > ts.emitted) { send_delta("reasoning_content", ts.text.substr(ts.emitted, end - ts.emitted)); ts.emitted = end; }
+      const size_t reason_end = has_think_end ? std::min(end, think_end_pos) : end;
+      if (reason_end > ts.emitted) {
+        send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+        ts.emitted = reason_end;
+      }
       return;
     }
     if (phase == 1) {
+      if (has_think_end) {
+        // Flush any reasoning tail that was held back for a stop string spanning </think>,
+        // without emitting the </think> marker itself or advancing past it while a spanning
+        // stop prefix could still match.
+        const size_t reason_end = std::min(end, think_end_pos);
+        if (reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+          ts.emitted = reason_end;
+        }
+        if (end < content_start) return;
+        if (ts.emitted < content_start) ts.emitted = content_start;
+      }
       // hold back anything that could start the tool-call marker
+      content_start = std::min(content_start, ts.text.size());
       const size_t scan_from =
           std::max(content_start, ts.emitted > tc_marker.size() ? ts.emitted - tc_marker.size() : size_t(0));
       size_t m = ts.text.find(tc_marker, scan_from);
       if (m != std::string::npos) {
-        if (m > ts.emitted) send_delta("content", ts.text.substr(ts.emitted, m - ts.emitted));
-        ts.emitted = m;
-        phase = 2;
+        const size_t emit_end = std::min(m, end);
+        if (emit_end > ts.emitted) {
+          send_delta("content", ts.text.substr(ts.emitted, emit_end - ts.emitted));
+          ts.emitted = emit_end;
+        }
+        if (m <= end || final) {
+          ts.emitted = std::max(ts.emitted, m);
+          phase = 2;
+        }
         return;
       }
       if (!final) {  // hold back a tail that could still become the tool-call marker
@@ -2091,10 +2131,20 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       if (thinking && phase == 0 && tok == think_end_id) {
         // close the reasoning part: everything before </think> is reasoning
         ts.text += ts.dec.flush();
-        if (stream) pump(true);      // release the rest of the reasoning
+        if (!ts.check()) {
+          if (stream) pump(true);
+          return false;
+        }
+        has_think_end = true;
+        think_end_pos = ts.text.size();
         ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-        ts.emitted = content_start = ts.text.size();
+        content_start = ts.text.size();
+        if (!ts.check()) {
+          if (stream) pump(true);
+          return false;
+        }
         phase = 1;
+        if (stream) pump(false);
         return !stream || sse.ok();
       }
       bool go = ts.push(tok);
@@ -2139,7 +2189,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
         Value d = Value::object();
         d.set("tool_calls", std::move(tcs));
         sse.event(chunk_json(d, Value()));
-      } else {
+      } else if (ts.emitted < ts.text.size()) {
         send_delta("content", ts.text.substr(ts.emitted));  // malformed DSML: plain content
       }
     }
