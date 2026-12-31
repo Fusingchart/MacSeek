@@ -456,7 +456,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
+  const instrumented = `${script}\n;globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeNodeData, serializeTree, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getBudgetState: () => budgetState, addTextFiles, scheduleBudget, runBudget, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, getBusy: () => busy, setBusy, renderStorageBar, enterStorageFallback, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1789,4 +1789,208 @@ test("submit awaits /v1/tokenize with Bearer auth so rapid Enter within 250ms ca
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const afterRoot = styleBlock.slice(styleBlock.indexOf("* { box-sizing"));
   assert.ok(!afterRoot.includes("#ececec"), "Hardcoded #ececec should not appear outside :root theme variables");
+});
+
+test("RETRY on a failed assistant node with a sibling branch anchors to original user or tool parent", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Fresh reply" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Case 1: Branched under a user parent (sibling branch + failed assistant branch).
+  const u0 = h.api.addNode(null, { role: "user", content: "Hello" });
+  const a0Sib = h.api.addNode(u0.id, { role: "assistant", content: "Sibling reply" });
+  const a0Err = h.api.addNode(u0.id, { role: "assistant", content: "", error: "network timeout" });
+  h.api.render();
+
+  const retryBtn = { dataset: { act: "retry", i: "1", id: a0Err.id }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const t1 = h.api.getTree();
+  assert.equal(t1.nodes[a0Err.id], undefined, "Failed assistant node must be deleted");
+  assert.ok(t1.nodes[a0Sib.id], "Sibling branch must remain intact");
+  assert.equal(t1.nodes[u0.id].children.length, 2, "Original user parent must have sibling + retried child");
+  assert.equal(t1.nodes[u0.id].children[0], a0Sib.id);
+  const retriedId = t1.nodes[u0.id].children[1];
+  assert.equal(t1.nodes[retriedId].parentId, u0.id);
+  assert.equal(t1.nodes[retriedId].content, "Fresh reply");
+  assert.deepEqual(sentBodies[0].messages, [{ role: "user", content: "Hello" }]);
+
+  // Case 2: Branched under a tool parent (tool -> sibling assistant, tool -> failed assistant).
+  const uTool = h.api.addNode(null, { role: "user", content: "Use tool" });
+  const aCall = h.api.addNode(uTool.id, {
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+  });
+  const toolRes = h.api.addNode(aCall.id, { role: "tool", tool_call_id: "call_1", content: "42" });
+  const aToolSib = h.api.addNode(toolRes.id, { role: "assistant", content: "Old answer" });
+  const aToolErr = h.api.addNode(toolRes.id, { role: "assistant", content: "", error: "server 500" });
+  h.api.render();
+
+  const retryToolBtn = { dataset: { act: "retry", i: "3", id: aToolErr.id }, disabled: false, closest: () => retryToolBtn };
+  h.log.dispatchEvent({ type: "click", target: retryToolBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const t2 = h.api.getTree();
+  assert.equal(t2.nodes[aToolErr.id], undefined, "Failed tool-chain assistant node must be deleted");
+  assert.ok(t2.nodes[aToolSib.id], "Sibling branch under tool node must remain intact");
+  assert.equal(t2.nodes[toolRes.id].children.length, 2);
+  const retriedToolId = t2.nodes[toolRes.id].children[1];
+  assert.equal(t2.nodes[retriedToolId].parentId, toolRes.id);
+  assert.deepEqual(sentBodies[1].messages.map((m) => m.role), ["user", "assistant", "tool"]);
+});
+
+test("TRIM OLDEST stays disabled on single-turn tool chain and setBusy(false) preserves disabled state", () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Run tool" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "res" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+  ], { indexedDB: idb.indexedDB });
+
+  const path = h.api.getMsgs();
+  assert.equal(h.api.findNextUserTurnIndex(path, 3), -1);
+  const html = h.api.errHtml(path[3], 3, path);
+  assert.ok(html.includes('data-act="trim-retry"'), "Overflow error must render trim-retry button");
+  assert.ok(html.includes('data-can-trim="false"'), "Single-turn tool chain must mark data-can-trim=false");
+  assert.ok(html.includes(" disabled"), "TRIM OLDEST must be disabled when no later user turn exists");
+
+  // Verify setBusy(false) preserves disabled state based on data-can-trim.
+  const errEl = h.document.createElement("div");
+  errEl.className = "err";
+  const actsEl = h.document.createElement("div");
+  actsEl.className = "err-acts";
+  const btn = h.document.createElement("button");
+  btn.dataset.act = "trim-retry";
+  btn.dataset.i = "3";
+  btn.dataset.canTrim = "false";
+  btn.disabled = true;
+  actsEl.appendChild(btn);
+  errEl.appendChild(actsEl);
+  h.log.children[3].appendChild(errEl);
+
+  h.api.setBusy(true);
+  assert.equal(btn.disabled, true);
+  h.api.setBusy(false);
+  assert.equal(btn.disabled, true, "setBusy(false) must keep TRIM OLDEST disabled when data-can-trim is false");
+
+  // Programmatic trim-retry click or trimOldestTurn(true) must not mutate the tree.
+  const beforeIds = h.api.getMsgs().map((m) => m.id);
+  h.api.trimOldestTurn(true);
+  assert.deepEqual(h.api.getMsgs().map((m) => m.id), beforeIds, "trimOldestTurn(true) must abort without mutating");
+  const fakeBtn = { dataset: { act: "trim-retry", i: "3", id: path[3].id }, disabled: false, closest: () => fakeBtn };
+  h.log.dispatchEvent({ type: "click", target: fakeBtn });
+  assert.deepEqual(h.api.getMsgs().map((m) => m.id), beforeIds, "trim-retry handler must abort when no later user turn exists");
+});
+
+test("TRIM OLDEST on multi-turn tool chain removes entire oldest user turn atomically and preserves sibling roots", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // Create sibling root 0 and root 2 around the active root 1 to verify rootIds position preservation.
+  const rootBefore = h.api.addNode(null, { role: "user", content: "Other branch A" });
+  const u0 = h.api.addNode(null, { role: "user", content: "Turn 0" });
+  const a0 = h.api.addNode(u0.id, { role: "assistant", content: "", tool_calls: [{ id: "c0", type: "function", function: { name: "f", arguments: "{}" } }] });
+  const t0 = h.api.addNode(a0.id, { role: "tool", tool_call_id: "c0", content: "tool out" });
+  const a1 = h.api.addNode(t0.id, { role: "assistant", content: "Turn 0 done" });
+  const u1 = h.api.addNode(a1.id, { role: "user", content: "Turn 1" });
+  const a2Sib = h.api.addNode(u1.id, { role: "assistant", content: "Turn 1 sibling" });
+  const a2Err = h.api.addNode(u1.id, { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true });
+  const rootAfter = h.api.addNode(null, { role: "user", content: "Other branch B" });
+
+  // Switch active leaf back to a2Err on the middle root branch.
+  const tree = h.api.getTree();
+  tree.activeLeafId = a2Err.id;
+  h.api.render();
+
+  const path = h.api.getMsgs();
+  assert.equal(path.length, 6);
+  assert.equal(h.api.findNextUserTurnIndex(path, 5), 4);
+  const html = h.api.errHtml(path[5], 5, path);
+  assert.ok(html.includes('data-can-trim="true"'));
+  assert.ok(!html.includes(" disabled"));
+
+  const trimBtn = { dataset: { act: "trim-retry", i: "5", id: a2Err.id }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.deepEqual(sentBodies[0].messages, [{ role: "user", content: "Turn 1" }]);
+  assert.deepEqual(Array.from(tree.rootIds), [rootBefore.id, u1.id, rootAfter.id], "Promoted u1 must replace u0 at its former rootIds position");
+  assert.equal(tree.nodes[u0.id], undefined);
+  assert.equal(tree.nodes[a0.id], undefined);
+  assert.equal(tree.nodes[t0.id], undefined);
+  assert.equal(tree.nodes[a1.id], undefined);
+  assert.equal(tree.nodes[a2Err.id], undefined);
+  assert.ok(tree.nodes[a2Sib.id], "Sibling branch under u1 must remain intact");
+  assert.equal(tree.nodes[u1.id].parentId, null);
+  assert.equal(tree.nodes[u1.id].children.length, 2);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "Turn 1"],
+    ["assistant", "Recovered"],
+  ]);
+});
+
+test("#warn-trim on a single-turn branch with sibling roots deletes only the active root branch", () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+
+  const rootA = h.api.addNode(null, { role: "user", content: "Root A" });
+  const replyA = h.api.addNode(rootA.id, { role: "assistant", content: "Reply A" });
+  const rootB = h.api.addNode(null, { role: "user", content: "Root B" });
+  const replyB = h.api.addNode(rootB.id, { role: "assistant", content: "Reply B" });
+  h.api.render();
+
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  const warnTrim = h.byId.get("warn-trim");
+  assert.equal(warnTrim.disabled, false, "#warn-trim must be enabled when active path is non-empty and not busy");
+
+  h.api.setBusy(true);
+  assert.equal(warnTrim.disabled, true);
+  h.api.setBusy(false);
+  assert.equal(warnTrim.disabled, false, "setBusy(false) must re-enable #warn-trim when active path is non-empty");
+
+  warnTrim.click();
+
+  const tree = h.api.getTree();
+  assert.deepEqual(Array.from(tree.rootIds), [rootA.id], "Only active single-turn root branch B must be deleted");
+  assert.equal(tree.nodes[rootB.id], undefined);
+  assert.equal(tree.nodes[replyB.id], undefined);
+  assert.ok(tree.nodes[rootA.id] && tree.nodes[replyA.id], "Unrelated root branch A must be preserved");
+  assert.equal(tree.activeLeafId, replyA.id, "Active leaf must switch to remaining root branch A");
+  assert.equal(warnTrim.disabled, false, "#warn-trim stays enabled while remaining root branch is non-empty");
+
+  // Trimming the final remaining single-turn root empties the tree and disables #warn-trim.
+  warnTrim.click();
+  assert.deepEqual(Array.from(tree.rootIds), []);
+  assert.equal(tree.activeLeafId, null);
+  assert.equal(warnTrim.disabled, true);
 });
