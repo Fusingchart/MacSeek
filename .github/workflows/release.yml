@@ -37,6 +37,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Resolve release tag
@@ -53,7 +54,7 @@ jobs:
         run: |
           cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cpu --parallel
-          ctest --test-dir build-cpu -L cpu --output-on-failure
+          ctest --test-dir build-cpu -L cpu --no-tests=error --output-on-failure
 
       - name: Package source tarball and checksum
         run: |
@@ -91,14 +92,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Build all targets and run Metal GPU test suite
+        run: |
+          cmake -S . -B build-release -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release --parallel
+          ctest --test-dir build-release -L metal_gpu --no-tests=error --output-on-failure
 
       - name: Package macOS arm64 release tarball
         run: |
           TAG="${{ needs.source-release.outputs.tag }}"
-          ./tools/package_release.sh --version "$TAG" --build-dir build-release --out-dir dist
-
-      - name: Run Metal GPU test suite
-        run: ctest --test-dir build-release -L metal_gpu --output-on-failure
+          ./tools/package_release.sh --version "$TAG" --build-dir build-release --out-dir dist --skip-build
 
       - name: Upload macOS arm64 release artifact
         uses: actions/upload-artifact@v4
