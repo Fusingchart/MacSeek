@@ -22,7 +22,7 @@ MacBook Pro, M4 Pro, 24 GB, `UD-IQ1_S` weights, 1,205-token prompt, 1,000-token 
 | Original MacSeek, hand-tuned to fit | 3 GB | 5.1 |
 | This fork, default settings | 7 GB | 8.0 |
 
-A 3,000-token answer averaged 7.8 tok/s. At the same prompt settings, the text matches the original build exactly. The method, other cache sizes, and what did not help are in [docs/low-ram.md](docs/low-ram.md). Sizes between 24 GB and 64 GB should work but are untested.
+Long answers are slower. A 3,000-token answer averaged 7.8 tok/s, and a 17,326-token answer averaged 5.9, ending near 5.3. At the same prompt settings, the text matches the original build exactly. The method, other cache sizes, and what did not help are in [docs/low-ram.md](docs/low-ram.md). Sizes between 24 GB and 64 GB should work but are untested.
 
 ## Requirements
 

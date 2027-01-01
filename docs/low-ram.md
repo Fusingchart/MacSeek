@@ -45,6 +45,19 @@ Longer answers, with a 1,205-token prompt:
 | This version, 6 GB cache | 1,000 | 6.90 |
 | This version, 7 GB cache (default) | 1,000 | 8.03 |
 | This version, 7 GB cache (default) | 3,000 | 7.79 |
+| This version, 7 GB cache (default) | 17,326 | 5.94 |
+
+Speed drops as the answer grows. In the 17,326-token run (a different prompt), it changed like this:
+
+| Tokens written | tok/s |
+|---|---:|
+| 3,348 to 6,477 | 6.5 |
+| 6,477 to 9,303 | 5.9 |
+| 9,303 to 11,872 | 5.4 |
+| 11,872 to 14,491 | 5.5 |
+| 14,491 to 17,031 | 5.3 |
+
+The cause is not known yet. Swap did not grow during that run.
 
 Speed varies between runs. At 7 GB, the same 220-token test gave 6.8 in one sweep and 7.8 in another.
 
@@ -57,7 +70,7 @@ Reading a 2,899-token prompt at 7 GB:
 | 2,048 | 89.7 | 18.0 GB |
 | 4,096 | 102.0 | 18.3 GB |
 
-Not tested: answers longer than 3,000 tokens, speed near the end of the 49,152-token context, and images.
+Not tested: speed near the end of the 49,152-token context, and images.
 
 ## What changed in the engine
 
