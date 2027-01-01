@@ -129,11 +129,11 @@ fi
 
 if [ "$GPU_ONLY" -eq 0 ]; then
   echo "== Gate A (CPU): ctest -L cpu =="
-  ctest --test-dir "$BUILD_DIR" -L cpu --output-on-failure
+  ctest --test-dir "$BUILD_DIR" -L cpu --no-tests=error --output-on-failure
 fi
 
 echo "== Gate A (Metal GPU): ctest -L metal_gpu =="
-GPU_CTEST_ARGS=(--test-dir "$BUILD_DIR" -L metal_gpu --output-on-failure)
+GPU_CTEST_ARGS=(--test-dir "$BUILD_DIR" -L metal_gpu --no-tests=error --output-on-failure)
 if [ -n "$GPU_FILTER" ]; then
   GPU_CTEST_ARGS+=(-R "$GPU_FILTER")
 fi
