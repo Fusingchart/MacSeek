@@ -145,7 +145,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_DEC_FUSE` | `0` | `src/model/dec_layer.mm` | Enable experimental decode fusion defaults (`sgu_router` and `engram_bg`). |
 | `MACSEEK_DEC_REORDER` | `1` | `src/model/dec_layer.mm` | Reorder independent decode attention/HC dispatches to reduce barriers. |
 | `MACSEEK_DEC_NORMQB` | `0` | `src/model/dec_layer.mm` | Fuse RMSNorm into `q_b` matvec during decode (`1` = enabled). |
-| `MACSEEK_DEC_COMBINE` | `1` | `src/model/dec_layer.mm` | Use fused sparse-attention combine kernel in decode. |
+| `MACSEEK_DEC_COMBINE` | `1` | `src/model/dec_layer.mm`, `src/model/ds41.mm` | Use fused sparse-attention combine kernel in decode and speculative verify (`0` = split-combine fallback). |
 | `MACSEEK_DEC_SGU_ROUTER` | `0` (`1` if `MACSEEK_DEC_FUSE=1`) | `src/model/dec_layer.mm` | Overlap shared gate+up with router launch (`0`/`1`). |
 | `MACSEEK_DEC_ENGRAM_BG` | `0` (`2` if `MACSEEK_DEC_FUSE=1`) | `src/model/dec_layer.mm` | Background Engram preparation mode in decode (`0` = off, `1`/`2` = overlapped). |
 | `MACSEEK_DEC_HC_SPLIT` | `2` | `src/model/dec_layer.mm` | Row split factor for decode hyper-connection kernels. |
