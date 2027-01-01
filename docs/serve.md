@@ -77,6 +77,8 @@ Returns a read-only JSON snapshot of server limits, supported parameters, modali
   - `vision_limits` (object, present only when `vision_loaded` is `true`): `max_images_per_request`, `max_image_edge`,
     `max_image_pixels`, `max_request_pixels`, `max_image_bytes`.
   - `speculation`: `{ "enabled": bool, "spec_k": int }` (`enabled` is `spec_k >= 2`).
+  - `low_ram` (bool): `true` when the low-RAM startup profile is active. The web UI then starts first-time visitors in
+    Chat mode instead of High thinking, because long reasoning is slow at low-RAM decode speeds.
 - **Model telemetry (`props_extra()`, present on `ModelBackend`):**
   - `quant_profile`: `{ "routed_gate_up": string[], "routed_down": string[], "shared": string[], "token_embd": string, "engram": string }` — deduplicated quantization types across layers.
   - `engram` (present when Engram fetcher is active): `{ "external": bool, "filename": string, "type": string, "cache_bytes": int, "mode": string, "threads": int, "nocache": bool, "row_bytes": int, "n_rows": int }`.

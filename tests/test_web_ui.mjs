@@ -2758,6 +2758,32 @@ test("stats drift, in-flight guard, visibilitychange, currentModel fallback, and
   assert.equal(h.api.prefs.max_tokens, 6144);
 });
 
+test("low_ram servers start first-time visitors in Chat mode without overriding an existing choice", async () => {
+  const load = async (saved, lowRam, choose = () => {}) => {
+    const h = createHarness([], saved);
+    await new Promise((r) => setImmediate(r));
+    h.setFetch(async (url) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, status: 200, json: async () => ({ model: "m", n_ctx: 8192, low_ram: lowRam }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    });
+    choose(h);
+    await h.api.loadProps(true);
+    return h.api.prefs;
+  };
+  assert.equal((await load({}, true)).mode, "chat");
+  assert.equal((await load({}, true)).effort, "none");
+  assert.equal((await load({}, false)).mode, "thinking");
+  assert.equal((await load({ prefs: { mode: "thinking", effort: "high" } }, true)).effort, "high");
+  const pickBudget = (h) => {
+    const el = h.byId.get("f-budget");
+    el.value = "20";
+    el.dispatchEvent({ type: "input", target: el });
+  };
+  assert.equal((await load({}, true, pickBudget)).effort, 20, "a thinking budget chosen by the user must survive /props");
+});
+
 test("Reset Defaults omits max_tokens from persisted prefs so server default_max_tokens still syncs after reload", async () => {
   const h1 = createHarness();
   await new Promise((r) => setImmediate(r));

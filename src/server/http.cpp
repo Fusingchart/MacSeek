@@ -2030,6 +2030,7 @@ bool Server::handle(int fd, const HttpRequest& rq, bool& keep_alive) {
     spec.set("enabled", Value(cap.spec_k >= 2));
     spec.set("spec_k", Value((long long)cap.spec_k));
     r.set("speculation", std::move(spec));
+    r.set("low_ram", Value(be_.low_ram()));
     Value extra = be_.props_extra();
     if (extra.is_object()) {
       for (auto& kv : extra.obj()) {

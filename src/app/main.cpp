@@ -20,6 +20,7 @@
 #include "core/env.hpp"
 #include "core/timer.hpp"
 #include "server/http.hpp"
+#include "store/memguard.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
 #include "tok/tokenizer.hpp"
@@ -350,6 +351,13 @@ int main(int argc, char** argv) {
   if (cmd == "tokenize") return cmd_tokenize(a);
   if (cmd == "detok") return cmd_detok(a);
   if (cmd == "chat-format") return cmd_chat_format(a);
+  if (!(cmd == "serve" && a.flag("--echo"))) {
+    const MemStatus mem = mem_status();
+    const LowRamProfile lp = apply_low_ram_defaults(mem.total);
+    if (lp.active && !lp.supported)
+      fprintf(stderr, "macseek: warning: this Mac has %.0f GB of RAM; 24 GB is the smallest size known to work\n",
+              mem.total / 1073741824.0);
+  }
   if (cmd == "serve") return cmd_serve(a);
   if (cmd == "gen") return cmd_gen(a);
   if (cmd == "bench") return cmd_bench(a);
