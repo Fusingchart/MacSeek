@@ -47,7 +47,7 @@ Longer answers, with a 1,205-token prompt:
 | This version, 7 GB cache (default) | 3,000 | 7.79 |
 | This version, 7 GB cache (default) | 17,326 | 5.94 |
 
-Speed drops as the answer grows. In the 17,326-token run (a different prompt), it changed like this:
+Speed drops as the answer grows. In the 17,326-token run, which solved the same problem as the 3,000-token test, it changed like this:
 
 | Tokens written | tok/s |
 |---|---:|
