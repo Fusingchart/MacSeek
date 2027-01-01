@@ -160,6 +160,7 @@ struct HttpRequest {
   std::string method, path, query, version;
   std::map<std::string, std::string> headers;  // lower-case keys
   std::string body;
+  bool chunked = false;
   std::string header(const std::string& k) const {
     auto it = headers.find(k);
     return it == headers.end() ? "" : it->second;

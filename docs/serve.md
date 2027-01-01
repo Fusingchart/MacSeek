@@ -145,7 +145,9 @@ Returns live engine state as JSON (`{}` on backends without live telemetry, such
   - `431 Request Header Fields Too Large` — header block exceeds `max_header_bytes` (64 KiB), request line exceeds
     `max_request_line_bytes` (8 KiB), or header count exceeds `max_header_count` (128).
   - `500 Internal Server Error` — backend generation error or unreadable/non-regular UI file.
-  - `501 Not Implemented` — `Transfer-Encoding` request header (chunked request bodies are not supported).
+  - `501 Not Implemented` — unsupported `Transfer-Encoding` codings (HTTP/1.1 `Transfer-Encoding: chunked` request
+    bodies are supported on `POST` endpoints, bounded by `max_body_bytes` and body read timeout; other codings such
+    as `gzip` return `501`).
   - `503 Service Unavailable` — server busy (`max_connections` reached).
 
 ## Multimodal / vision

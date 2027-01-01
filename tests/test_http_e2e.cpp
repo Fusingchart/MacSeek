@@ -417,12 +417,18 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     CHECK_EQ(err, std::string("bad request line"));
   }
 
-  // 7. Transfer-Encoding: chunked rejection (case-insensitive) -> 501
+  // 7. Transfer-Encoding: chunked decoding (case-insensitive) + unsupported coding -> 501
   {
     server::HttpRequest rq;
     std::string err;
     int status = 0;
-    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n",
+    CHECK(run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: Chunked\r\n\r\n"
+                           "5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+                           1024, rq, err, nullptr, &status));
+    CHECK(rq.chunked);
+    CHECK_EQ(rq.body, std::string("{\"a\":1}"));
+
+    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n",
                             1024, rq, err, nullptr, &status));
     CHECK_EQ(status, 501);
     CHECK_EQ(err, std::string("Transfer-Encoding not supported"));
@@ -459,11 +465,80 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     CHECK(r.body.find("body too large") != std::string::npos);
   }
 
-  // 501 when Transfer-Encoding: chunked sent to live server
+  // Chunked POST /v1/completions accepted on live server + keep-alive reuse + 413 oversized + 501 gzip
   {
+    // 9a. Valid multi-chunk POST /v1/completions followed by GET /health on same keep-alive socket
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string p1 = "{\"prompt\":\"hi\",";
+    const std::string p2 = "\"max_tokens\":4}";
+    auto hex_len = [](size_t n) {
+      char b[32];
+      snprintf(b, sizeof b, "%zx", n);
+      return std::string(b);
+    };
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n" +
+                      hex_len(p1.size()) + "\r\n" + p1 + "\r\n" +
+                      hex_len(p2.size()) + "\r\n" + p2 + "\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 200);
+    {
+      json::Value j;
+      CHECK(json::parse(r.body, j));
+      CHECK_EQ(j["object"].str(), std::string("text_completion"));
+    }
+
+    std::string raw2 = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, raw2.data(), raw2.size()));
+    Resp r2;
+    CHECK(read_resp(fd, buf, r2));
+    CHECK_EQ(r2.status, 200);
+    ::close(fd);
+  }
+  {
+    // 9b. Chunked POST /v1/tokenize accepted on live server
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string raw = "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                      "13\r\n{\"content\":\"hello\"}\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 200);
+    {
+      json::Value j;
+      CHECK(json::parse(r.body, j));
+      CHECK(j["count"].as_int() > 0);
+    }
+    ::close(fd);
+  }
+  {
+    // 9c. Oversized chunked POST (> max_body_bytes=64) -> 413 Payload Too Large
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string chunk40(40, 'x');
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                      "28\r\n" + chunk40 + "\r\n28\r\n" + chunk40 + "\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 413);
+    CHECK(r.body.find("body too large") != std::string::npos);
+    ::close(fd);
+  }
+  {
+    // 9d. 501 when unsupported Transfer-Encoding: gzip sent to live server
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -778,8 +853,11 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
             std::to_string(cfg.max_body_bytes + 1) + "\r\nConnection: close\r\n\r\n",
         413);
     check_raw_head_zero_body(
-        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
         501);
+    check_raw_head_zero_body(
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        413);
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);

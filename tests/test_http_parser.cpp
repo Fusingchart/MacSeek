@@ -306,15 +306,28 @@ static void test_framing_smuggling_and_te() {
     CHECK(r2.ok);
   }
 
-  // Single Transfer-Encoding (chunked or any other coding) -> 501.
+  // Single Transfer-Encoding: chunked is supported on HTTP/1.1; other codings -> 501; empty or HTTP/1.0 -> 400.
   {
-    auto r1 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-    CHECK(!r1.ok);
-    CHECK_EQ(r1.status, 501);
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK(r1.rq.chunked);
+    CHECK(r1.rq.body.empty());
 
-    auto r2 = parse_raw("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n");
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n");
     CHECK(!r2.ok);
     CHECK_EQ(r2.status, 501);
+
+    auto r3 = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+    CHECK(!r3.ok);
+    CHECK_EQ(r3.status, 501);
+
+    auto r4 = parse_raw("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: \r\n\r\n");
+    CHECK(!r4.ok);
+    CHECK_EQ(r4.status, 400);
+
+    auto r5 = parse_raw("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    CHECK(!r5.ok);
+    CHECK_EQ(r5.status, 400);
   }
 }
 
@@ -562,11 +575,15 @@ static void test_server_status_mapping() {
     CHECK(resp.find("HTTP/1.1 431 Request Header Fields Too Large\r\n") == 0);
   }
 
-  // Transfer-Encoding -> 501 Not Implemented
+  // Unsupported Transfer-Encoding -> 501 Not Implemented; chunked body on GET /health -> 413
   {
     std::string resp = send_raw_and_read_resp(
-        port, "POST /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        port, "POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n");
     CHECK(resp.find("HTTP/1.1 501 Not Implemented\r\n") == 0);
+
+    std::string resp2 = send_raw_and_read_resp(
+        port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    CHECK(resp2.find("HTTP/1.1 413 Payload Too Large\r\n") == 0);
   }
 
   // Idle connection EOF -> silent close (empty response)
@@ -698,6 +715,133 @@ static void test_read_headers_and_body_buffer_reclaim() {
   }
 }
 
+static void test_chunked_request_bodies() {
+  // 1. Multi-chunk, mixed-case hex, chunk extensions, multi-zero terminator, and valid trailers.
+  {
+    const std::string wire =
+        "POST /v1/completions HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Transfer-Encoding: Chunked\r\n\r\n"
+        "5;ext=1\r\nHello\r\n"
+        "a ;foo=\"bar\"\r\n, chunked \r\n"
+        "6\r\nworld!\r\n"
+        "000;last=yes\r\n"
+        "X-Checksum: deadbeef\r\n"
+        "X-Trace: 123\r\n"
+        "\r\n";
+    auto r = parse_raw(wire);
+    CHECK(r.ok);
+    CHECK(r.rq.chunked);
+    CHECK_EQ(r.rq.body, std::string("Hello, chunked world!"));
+    CHECK(r.remaining_buf.empty());
+  }
+
+  // 2. Pipelined chunked request followed immediately by GET on the same connection.
+  {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const std::string wire =
+        "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+        "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    server::send_all(fds[1], wire.data(), wire.size());
+    ::close(fds[1]);
+
+    std::string buf, err;
+    server::HttpRequest rq;
+    int status = -1;
+    CHECK(server::read_request(fds[0], buf, rq, 1024, &err, &status));
+    CHECK(rq.chunked);
+    CHECK_EQ(rq.method, std::string("POST"));
+    CHECK_EQ(rq.path, std::string("/a"));
+    CHECK_EQ(rq.body, std::string("abcde"));
+
+    CHECK(server::read_request(fds[0], buf, rq, 1024, &err, &status));
+    CHECK(!rq.chunked);
+    CHECK_EQ(rq.method, std::string("GET"));
+    CHECK_EQ(rq.path, std::string("/b"));
+    CHECK(rq.body.empty());
+    ::close(fds[0]);
+  }
+
+  // 3. Invalid chunk size lines -> 400.
+  const char* bad_sizes[] = {"", "xyz", "-5", "+5", "0x5", " 5", "5 junk"};
+  for (const char* sz : bad_sizes) {
+    std::string wire = std::string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n") +
+                       sz + "\r\nhello\r\n0\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+
+  // 4. Malformed chunk terminator (missing CRLF after chunk payload) -> 400.
+  {
+    auto r = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       "5\r\nhelloXX0\r\n\r\n");
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+
+  // 5. Truncated chunked streams -> 400.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // 6. Oversized chunked bodies (single chunk, cumulative multi-chunk, and hex overflow) -> 413.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        "20\r\n" + std::string(32, 'a') + "\r\n0\r\n\r\n", /*max_body=*/16);
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 413);
+
+    auto r2 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        "a\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n", /*max_body=*/16);
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 413);
+
+    auto r3 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        "fffffffffffffffff\r\n", /*max_body=*/1024);
+    CHECK(!r3.ok);
+    CHECK_EQ(r3.status, 413);
+  }
+
+  // 7. Oversized chunk header line -> 400.
+  {
+    std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;" +
+                       std::string(9000, 'a') + "\r\nhello\r\n0\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 400);
+  }
+
+  // 8. Malformed trailer -> 400; too many trailers / oversized trailer -> 431.
+  {
+    auto r1 = parse_raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        "0\r\nBadTrailerLine\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    std::string many = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    for (int i = 0; i < 130; i++) many += "X-T: v\r\n";
+    many += "\r\n";
+    auto r2 = parse_raw(many);
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 431);
+
+    std::string big_tr = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Big: " +
+                         std::string(70000, 'z') + "\r\n\r\n";
+    auto r3 = parse_raw(big_tr);
+    CHECK(!r3.ok);
+    CHECK_EQ(r3.status, 431);
+  }
+}
+
 int main() {
   test_valid_requests();
   test_keepalive_pipelining_and_eof();
@@ -708,6 +852,7 @@ int main() {
   test_header_caps();
   test_server_status_mapping();
   test_read_headers_and_body_buffer_reclaim();
+  test_chunked_request_bodies();
   fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
