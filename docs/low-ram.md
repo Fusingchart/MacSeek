@@ -45,19 +45,29 @@ Longer answers, with a 1,205-token prompt:
 | This version, 6 GB cache | 1,000 | 6.90 |
 | This version, 7 GB cache (default) | 1,000 | 8.03 |
 | This version, 7 GB cache (default) | 3,000 | 7.79 |
-| This version, 7 GB cache (default) | 17,326 | 5.94 |
 
-Speed drops as the answer grows. In the 17,326-token run, which solved the same problem as the 3,000-token test, it changed like this:
+### Long answers
 
-| Tokens written | tok/s |
-|---|---:|
-| 3,348 to 6,477 | 6.5 |
-| 6,477 to 9,303 | 5.9 |
-| 9,303 to 11,872 | 5.4 |
-| 11,872 to 14,491 | 5.5 |
-| 14,491 to 17,031 | 5.3 |
+Speed drops as an answer grows. Full-length answers to programming problems averaged:
 
-The cause is not known yet. Swap did not grow during that run.
+| Tokens | tok/s |
+|---:|---:|
+| 17,326 | 5.94 |
+| 18,428 | 5.68 |
+| 23,346 | 5.70 |
+| 47,448 | 6.58 |
+
+The cause is the cache. As the text moves on, it needs different experts, so more of each token comes from the SSD. In one answer, reads rose from 0.73 to 1.05 GB per token over 8,500 tokens, and speed fell from 8.5 to 5.4 tok/s.
+
+The cache keeps the experts used most often, and the original settings take about 1,100 tokens to halve an old count. Forgetting faster helps a small cache. This is the same answer generated three times, averaged over tokens 3,500 to 7,050:
+
+| Counts halve every | GB read per token | tok/s |
+|---:|---:|---:|
+| about 1,100 tokens (original) | 0.94 | 6.1 |
+| about 200 tokens | 0.87 | 6.5 |
+| about 50 tokens (now the default) | 0.81 | 6.8 |
+
+The text was identical in all three. The full-length answers above were measured before this change and have not been rerun.
 
 Speed varies between runs. At 7 GB, the same 220-token test gave 6.8 in one sweep and 7.8 in another.
 
@@ -70,12 +80,13 @@ Reading a 2,899-token prompt at 7 GB:
 | 2,048 | 89.7 | 18.0 GB |
 | 4,096 | 102.0 | 18.3 GB |
 
-Not tested: speed near the end of the 49,152-token context, and images.
+Not tested: images.
 
 ## What changed in the engine
 
 1. **Settings follow installed RAM.** Below 64 GB, MacSeek picks the cache size, prompt chunk, expert group size and context length at startup. Any `MACSEEK_*` variable you set yourself wins. `MACSEEK_LOW_RAM=0` turns this off.
 2. **Early loading recovers after memory pressure.** MacSeek predicts which experts the next layer needs and loads them early. It stops doing that when macOS starts swapping. The original check compared against memory use at startup, so one burst of swap turned early loading off until restart. That made caches of 7 GB and up look slow. Now it pauses only while swap or compressed memory is growing.
+3. **The cache forgets old experts sooner.** See [Long answers](#long-answers).
 
 ## Output quality
 
@@ -95,12 +106,13 @@ Measured with a 3 GB cache unless noted. All gave the same text.
 | Early loading off | Slower: 3.5 against 4.7 tok/s |
 | Predicting two layers ahead | Slower. More reads, little gain. |
 | Loading 4, 6 or 10 experts early instead of 8 | No gain, also at 7 GB |
-| LRU, exact LFU or faster aging | No gain |
+| LRU or exact LFU | No gain |
 | 16 read threads instead of 8 | No gain |
 
 ## Tips
 
 - Restart before a long session and close large apps. Memory already in swap slows everything down.
 - If swap keeps growing, use a smaller cache: `MACSEEK_ARENA_GB=6 tools/serve.sh`.
+- At temperature 0 the model can repeat itself until it runs out of room. One 47,657-token answer probably did. Use 0.6 or higher for long answers. If you measure speed, check the text for loops, because repeated text runs faster.
 - Use Chat mode for everyday questions. High thinking can write thousands of tokens before it answers.
 - Generating text only reads from the SSD, so it does not wear it out the way writing does. Heavy swapping does write.

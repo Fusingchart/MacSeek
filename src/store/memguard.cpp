@@ -144,6 +144,9 @@ LowRamProfile apply_low_ram_defaults(uint64_t total_ram_bytes) {
   setenv("MACSEEK_MOE_GROUP", std::to_string(p.moe_group).c_str(), 0);
   setenv("MACSEEK_MAX_POS", std::to_string(p.max_pos).c_str(), 0);
   setenv("MACSEEK_SPEC", "0", 0);   // drafts add expert misses; measured slower than plain decode on 24 GB
+  // Age LFU counts every ~50 tokens instead of ~1100. A small cache has to follow topic drift within an answer:
+  // 14% fewer SSD bytes per token past 3,500 tokens on 24 GB.
+  setenv("MACSEEK_LFU_PERIOD", "12000", 0);
   return p;
 }
 
