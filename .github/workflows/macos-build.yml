@@ -2,10 +2,10 @@ name: macOS Build
 
 # Compiles the full Metal engine on a hosted Mac and runs the CPU tests. Hosted runners cannot run the model or the
 # metal_gpu tests; run those locally (see CONTRIBUTING.md).
+# Changes reach main only through pull requests, so there is no second run after a merge: hosted Macs are often scarce.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -19,5 +19,6 @@ jobs:
         run: |
           cmake -S . -B build -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
+      # test_vision_pipeline asserts a wall-clock limit that slow shared Macs miss. The Linux workflow runs it.
       - name: CPU tests
-        run: ctest --test-dir build -L cpu --no-tests=error --output-on-failure
+        run: ctest --test-dir build -L cpu -E '^test_vision_pipeline$' --no-tests=error --output-on-failure
