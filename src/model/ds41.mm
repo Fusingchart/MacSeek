@@ -1961,6 +1961,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   static id<MTLFence> vf_gu = [dev newFence];
   static id<MTLFence> vf_eng = [dev newFence];
   static const bool engram_split_sync = env_int("MACSEEK_ENGRAM_SPLIT_SYNC", 0) != 0;
+  static const bool verify_comb = env_int("MACSEEK_DEC_COMBINE", 1) != 0;
   static uint64_t vtb = 0, veb = 0;
   const uint64_t b0 = vtb;
   const uint64_t ev_eng0 = ++veb;
@@ -2090,7 +2091,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         es.barrier();
       });
       if (idxsrc) run_s(5, [&](Enc& es) { attn::encode_index_verify(es, P.ast, l, V.iq, V.iw, start, n); });
-      run_s(6, [&](Enc& es) { attn::encode_sparse_verify(es, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, true); });
+      run_s(6, [&](Enc& es) { attn::encode_sparse_verify(es, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, verify_comb); });
       run_s(7, [&](Enc& es) {
         if (o_.actq_out) { attn::encode_quant_sim(es, V.aout, (uint32_t)n * 64 * 512, 0); es.barrier(); }
         q::encode_matvec_exact_n(es, L.o_a.t, L.o_a.b, L.o_a.rows, L.o_a.cols, V.aout, V.oa, n, false, 8);
@@ -2283,7 +2284,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     // ---- indexer + sparse attention (exact decode math per token) ----
     if (true) {
       if (idxsrc) attn::encode_index_verify(e, P.ast, l, V.iq, V.iw, start, n);
-      attn::encode_sparse_verify(e, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, true);
+      attn::encode_sparse_verify(e, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, verify_comb);
     }
 
     // ---- output projections ----
