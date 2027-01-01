@@ -1,0 +1,23 @@
+name: macOS Build
+
+# Compiles the full Metal engine on a hosted Mac and runs the CPU tests. Hosted runners cannot run the model or the
+# metal_gpu tests; run those locally (see CONTRIBUTING.md).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check scripts
+        run: |
+          for f in tools/*.sh MacSeek.command; do bash -n "$f"; done
+      - name: Build
+        run: |
+          cmake -S . -B build -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+      - name: CPU tests
+        run: ctest --test-dir build -L cpu --no-tests=error --output-on-failure

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "store/experts.hpp"
@@ -432,6 +433,83 @@ void test_env_budget_request_defaults_and_opt_in() {
   unsetenv("MACSEEK_AUTO_ARENA");
 }
 
+void test_low_ram_profile() {
+  // 64GB+ and unknown hosts keep the stock defaults.
+  CHECK(!low_ram_profile(0).active);
+  CHECK(!low_ram_profile(gib(64)).active);
+  CHECK(!low_ram_profile(gib(128)).active);
+
+  // The one measured configuration.
+  const LowRamProfile p24 = low_ram_profile(gib(24));
+  CHECK(p24.active && p24.supported);
+  CHECK(p24.arena_gb == 7.0);
+
+  // Below 24 GB: still runs with the smallest arena, but reported as unsupported.
+  const LowRamProfile p16 = low_ram_profile(gib(16));
+  CHECK(p16.active && !p16.supported && p16.arena_gb == 2.5);
+
+  // More RAM never shrinks the arena, and arena + fixed footprint stays inside Metal's working set.
+  double prev = 0;
+  for (int gb : {24, 32, 36, 48}) {
+    const LowRamProfile p = low_ram_profile(gib(gb));
+    CHECK(p.active && p.supported && p.arena_gb > prev);
+    CHECK(p.arena_gb + 8.2 <= 0.74 * gb);
+    prev = p.arena_gb;
+  }
+}
+
+void test_low_ram_env_precedence() {
+  const char* vars[] = {"MACSEEK_LOW_RAM",  "MACSEEK_ARENA_GB", "MACSEEK_CHUNK",
+                        "MACSEEK_MOE_GROUP", "MACSEEK_MAX_POS",  "MACSEEK_SPEC"};
+  auto clear = [&] { for (const char* v : vars) unsetenv(v); };
+
+  clear();
+  setenv("MACSEEK_ARENA_GB", "3", 1);
+  CHECK(apply_low_ram_defaults(gib(24)).active);
+  CHECK(std::string(getenv("MACSEEK_ARENA_GB")) == "3");   // the user's value wins
+  CHECK(getenv("MACSEEK_CHUNK") && getenv("MACSEEK_MOE_GROUP") && getenv("MACSEEK_MAX_POS"));
+
+  clear();
+  setenv("MACSEEK_LOW_RAM", "0", 1);
+  CHECK(!apply_low_ram_defaults(gib(24)).active);
+  CHECK(!getenv("MACSEEK_ARENA_GB"));
+
+  clear();
+  CHECK(!apply_low_ram_defaults(gib(64)).active);
+  CHECK(!getenv("MACSEEK_ARENA_GB"));
+
+  setenv("MACSEEK_LOW_RAM", "1", 1);
+  CHECK(apply_low_ram_defaults(gib(64)).active);
+  CHECK(getenv("MACSEEK_ARENA_GB") != nullptr);
+  clear();
+}
+
+void test_pressure_tracker() {
+  MemStatus m;
+  m.swap_used = mib(500);
+  m.compressed = gib(2);
+  PressureTracker t;
+  t.reset(m);
+  CHECK(!t.update(m));
+
+  // One burst pauses for a single window, then recovers even though swap never shrinks back.
+  m.swap_used = mib(1600);
+  CHECK(t.update(m));
+  CHECK(!t.update(m));
+
+  // Slow growth accumulates until it trips.
+  m.swap_used = mib(1700);
+  CHECK(!t.update(m));
+  m.swap_used = mib(1800);
+  CHECK(t.update(m));
+
+  // Compressor growth counts too, and freed memory lowers the baseline.
+  m.compressed = gib(1);
+  CHECK(!t.update(m));
+  m.compressed = gib(2.5);
+  CHECK(t.update(m));
+}
+
 }  // namespace
 
 int main() {
@@ -443,6 +521,9 @@ int main() {
   test_expert_layout_working_set();
   test_adaptive_settle();
   test_env_budget_request_defaults_and_opt_in();
+  test_low_ram_profile();
+  test_low_ram_env_precedence();
+  test_pressure_tracker();
   printf("test_store_memguard: ALL PASSED\n");
   return 0;
 }

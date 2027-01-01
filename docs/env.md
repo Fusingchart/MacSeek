@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **227** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **228** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -67,6 +67,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
+| `MACSEEK_LOW_RAM` | auto (on below 64 GB) | `src/store/memguard.cpp` | Startup profile for Macs with less than 64 GB of RAM: sets defaults for `MACSEEK_ARENA_GB`, `MACSEEK_CHUNK`, `MACSEEK_MOE_GROUP` and `MACSEEK_MAX_POS` from installed RAM, and turns speculative decoding off (`MACSEEK_SPEC=0`). Variables you set yourself win. `0` = off, `1` = force on. |
 | `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing). |
 | `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
 | `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |

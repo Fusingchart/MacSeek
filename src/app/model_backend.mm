@@ -148,6 +148,8 @@ std::string ModelBackend::status_json() const {
   return r.dump();
 }
 
+bool ModelBackend::low_ram() const { return low_ram_profile_from_env(mem_status().total).active; }
+
 json::Value ModelBackend::props_extra() const {
   if (!m_) return json::Value();
   ds41::EngramPropsInfo einfo;

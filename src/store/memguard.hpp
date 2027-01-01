@@ -39,6 +39,50 @@ uint64_t recommend_arena_bytes(uint64_t planned_other, uint64_t headroom = 8ull 
 // true if swap use grew by more than `slack` since `before` (call before/after runs).
 bool swap_grew(const MemStatus& before, const MemStatus& after, uint64_t slack = 64ull << 20);
 
+// Decides whether optional SSD work (speculative prefetch) should pause because the host is running out of memory.
+// Each update() compares against the last rebased sample. Growth of swap or the VM compressor past the slack reports
+// pressure and rebases, so one burst (e.g. idle apps being paged out while the arena warms up) pauses prefetch for one
+// window instead of for the rest of the process. Slow growth still accumulates against the base until it trips.
+class PressureTracker {
+ public:
+  static constexpr uint64_t kSwapSlack = 128ull << 20;
+  static constexpr uint64_t kCompressedSlack = 1024ull << 20;
+  void reset(const MemStatus& base) { base_ = base; }
+  const MemStatus& base() const { return base_; }
+  bool update(const MemStatus& cur) {
+    const bool grew = swap_grew(base_, cur, kSwapSlack) || cur.compressed > base_.compressed + kCompressedSlack;
+    if (grew) {
+      base_ = cur;
+    } else {
+      if (cur.swap_used < base_.swap_used) base_.swap_used = cur.swap_used;
+      if (cur.compressed < base_.compressed) base_.compressed = cur.compressed;
+    }
+    return grew;
+  }
+
+ private:
+  MemStatus base_;
+};
+
+// Startup settings for Macs with less than 64 GB of RAM. The stock defaults assume room for a 45.5 GiB expert arena;
+// on a smaller Mac the prefill buffers, MoE group size and KV capacity have to shrink along with the arena.
+// Measured on a 24 GB M4 Pro; other sizes follow the same formula and are untested.
+struct LowRamProfile {
+  bool active = false;     // false: keep the stock 64GB+ defaults
+  bool supported = true;   // false: less RAM than the smallest configuration that leaves room for macOS
+  double arena_gb = 0;
+  int chunk = 0;
+  int moe_group = 0;
+  int max_pos = 0;
+};
+LowRamProfile low_ram_profile(uint64_t total_ram_bytes);
+
+// low_ram_profile() after MACSEEK_LOW_RAM: 0 disables it, 1 forces it on a 64GB+ Mac.
+LowRamProfile low_ram_profile_from_env(uint64_t total_ram_bytes);
+
+// Export the profile as MACSEEK_* defaults. Variables the user already set always win. Returns the profile for the host.
+LowRamProfile apply_low_ram_defaults(uint64_t total_ram_bytes);
+
 // Configuration for startup memory settling before ExpertCache arena sizing.
 struct SettleConfig {
   uint64_t planned = 2ull << 30;

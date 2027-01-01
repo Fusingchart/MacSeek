@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Preflight environment checker for MacSeek (64GB+ Macs, macOS 26+, Metal 4).
+# Preflight environment checker for MacSeek (24GB+ Macs, macOS 26+, Metal 4).
 # Checks OS, architecture, unified RAM, swap, build toolchain, free disk space,
 # and GGUF split completeness before building or downloading a ~233 GB model.
 #
-# Usage: tools/preflight.sh [--build-only] [--model-dir DIR]
+# Usage: tools/preflight.sh [--build-only] [--skip-model] [--model-dir DIR]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_ONLY=0
+SKIP_MODEL=0
 MODEL_DIR_ARG=""
 PASS_COUNT=0
 WARN_COUNT=0
@@ -22,6 +23,7 @@ building MacSeek or downloading DeepSeek-V4.1-Flash (~233 GB).
 
 Options:
   --build-only        Check platform and build toolchain only (do not fail if model is absent)
+  --skip-model        Skip the model and disk checks (used when resuming a download)
   --model-dir DIR     Override MACSEEK_MODEL_DIR for model and disk checks
   -h, --help          Show this help message
 EOF
@@ -31,6 +33,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --build-only)
       BUILD_ONLY=1
+      shift
+      ;;
+    --skip-model)
+      SKIP_MODEL=1
       shift
       ;;
     --model-dir)
@@ -86,8 +92,10 @@ if [ "$OS_NAME" = "Darwin" ] && [ "$ARCH_NAME" = "arm64" ]; then
   MEM_GIB="$((MEM_BYTES / 1073741824))"
   if [ "$MEM_GIB" -ge 64 ]; then
     ok "Unified memory: ${MEM_GIB} GiB (>= 64 GiB)"
+  elif [ "$MEM_GIB" -ge 24 ]; then
+    ok "Unified memory: ${MEM_GIB} GiB (low-RAM profile, see docs/low-ram.md)"
   else
-    fail "Unified memory: ${MEM_GIB} GiB (< 64 GiB required for DeepSeek-V4.1-Flash streaming)"
+    fail "Unified memory: ${MEM_GIB} GiB (24 GiB is the smallest size known to work)"
   fi
 
   SWAP_INFO="$(sysctl -n vm.swapusage 2>/dev/null || true)"
@@ -172,6 +180,7 @@ else
   warn "Hugging Face CLI not found (install with: pip install -U huggingface_hub)"
 fi
 
+if [ "$SKIP_MODEL" -eq 0 ]; then
 echo ""
 echo "3. Model & Storage"
 if [ -n "$MODEL_DIR_ARG" ]; then
@@ -246,6 +255,7 @@ else
       fail "Free disk space on ${CHECK_DIR}: ${AVAIL_GIB} GiB (< 245 GiB required for ~233 GB model download)"
     fi
   fi
+fi
 fi
 
 echo ""

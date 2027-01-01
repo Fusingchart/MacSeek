@@ -138,6 +138,7 @@ class Backend {
   virtual std::string status_json() const { return "{}"; }
   // optional extra read-only properties merged into GET /props and GET /v1/props
   virtual json::Value props_extra() const { return json::Value(); }
+  virtual bool low_ram() const { return false; }
   virtual int max_context() const { return 0; }
   virtual BackendCapabilities capabilities() const { return {}; }
 };

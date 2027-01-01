@@ -74,7 +74,8 @@ struct Model::Impl {
   Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts
   bool weights_resident = false;
   bool cache_flushed = false;
-  MemStatus mem_base;
+  MemStatus mem_base;        // after-load sample reported by telemetry
+  PressureTracker pressure;  // rolling swap/compressor growth detector behind mem_pressure
   std::atomic<bool> mem_pressure{false};
   uint64_t dec_steps = 0;
   // Next-token decode command buffer pre-encoded during the previous token's encode_head GPU tail.
@@ -583,6 +584,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
   P.mem_base = mem_status();
+  P.pressure.reset(P.mem_base);
   if (o.verbose) {
     fprintf(stderr, "macseek: %s\n", ms0.str().c_str());
     fprintf(stderr, "macseek: %s\n", cache_->describe().c_str());
@@ -1850,11 +1852,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       last_margin_ = (m1 > -1e29f && m2 > -1e29f) ? (m1 - m2) : 0.f;
     }
     if ((++P.dec_steps & 63) == 0) {
-      MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
-      P.mem_pressure.store(swap_grew(P.mem_base, cur, 128ull << 20) ||
-                           (cur.compressed > P.mem_base.compressed + (1024ull << 20)),
-                           std::memory_order_relaxed);
+      P.mem_pressure.store(P.pressure.update(mem_status()), std::memory_order_relaxed);
     }
     if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
       cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);

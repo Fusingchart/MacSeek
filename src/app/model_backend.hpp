@@ -37,6 +37,7 @@ class ModelBackend : public server::Backend {
   server::GenError last_error() const override;
   std::string status_json() const override;
   json::Value props_extra() const override;
+  bool low_ram() const override;   // /props "low_ram": the chat page picks faster defaults
   int max_context() const override { return max_ctx_; }
   server::BackendCapabilities capabilities() const override;
 

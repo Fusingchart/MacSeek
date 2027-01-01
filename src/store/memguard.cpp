@@ -12,7 +12,9 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace ms {
@@ -109,6 +111,41 @@ uint64_t recommend_arena_bytes(uint64_t planned_other, uint64_t headroom, uint64
 }
 
 bool swap_grew(const MemStatus& a, const MemStatus& b, uint64_t slack) { return b.swap_used > a.swap_used + slack; }
+
+LowRamProfile low_ram_profile(uint64_t total_ram_bytes) {
+  LowRamProfile p;
+  const double total = total_ram_bytes / 1073741824.0;
+  if (total_ram_bytes == 0 || total >= 63.0) return p;
+  p.active = true;
+  p.supported = total >= 23.0;
+  // ~8.2 GiB of weights, KV and scratch sit next to the arena. Leave the rest for macOS and apps, and stay below
+  // Metal's recommended working set (74% of RAM on the 24 GB Mac).
+  const double arena = std::min(total - 17.0, 0.74 * total - 8.7);
+  p.arena_gb = std::max(2.5, std::floor(arena * 2.0) / 2.0);
+  p.chunk = 1024;   // 1.5x the prefill speed of 512 for ~0.5 GB; 2048 adds 12% for another 0.8 GB
+  p.moe_group = p.arena_gb >= 12.0 ? 32 : 16;
+  p.max_pos = 49152;
+  return p;
+}
+
+LowRamProfile low_ram_profile_from_env(uint64_t total_ram_bytes) {
+  const long mode = env_int("MACSEEK_LOW_RAM", -1);
+  if (mode == 0) return {};
+  return low_ram_profile(mode == 1 ? std::min<uint64_t>(total_ram_bytes, 48ull << 30) : total_ram_bytes);
+}
+
+LowRamProfile apply_low_ram_defaults(uint64_t total_ram_bytes) {
+  const LowRamProfile p = low_ram_profile_from_env(total_ram_bytes);
+  if (!p.active) return p;
+  char arena[32];
+  snprintf(arena, sizeof arena, "%.1f", p.arena_gb);
+  setenv("MACSEEK_ARENA_GB", arena, 0);
+  setenv("MACSEEK_CHUNK", std::to_string(p.chunk).c_str(), 0);
+  setenv("MACSEEK_MOE_GROUP", std::to_string(p.moe_group).c_str(), 0);
+  setenv("MACSEEK_MAX_POS", std::to_string(p.max_pos).c_str(), 0);
+  setenv("MACSEEK_SPEC", "0", 0);   // drafts add expert misses; measured slower than plain decode on 24 GB
+  return p;
+}
 
 uint64_t settle_target_bytes(const MemStatus& ms0, const SettleConfig& cfg) {
   if (!cfg.adaptive) {
