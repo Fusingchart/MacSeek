@@ -1,6 +1,6 @@
 # AGENTS.md
 
-MacSeek is a from-scratch C++20 / Objective-C++ / Metal 4 inference engine that runs DeepSeek-V4.1-Flash (223–233 GB GGUF) with 200K context on 64GB+ Macs by streaming mixture-of-experts weights from SSD.
+MacSeek is a from-scratch C++20 / Objective-C++ / Metal 4 inference engine that runs DeepSeek-V4.1-Flash (223–233 GB GGUF) on 24GB+ Macs (200K context on 64GB+) by streaming mixture-of-experts weights from SSD.
 
 ## Claude models
 

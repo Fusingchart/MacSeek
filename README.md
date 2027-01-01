@@ -2,20 +2,59 @@
 
 # MacSeek
 
-**Run DeepSeek-V4.1-Flash (200K context) on 64GB+ Macs.**
+**Run DeepSeek-V4.1-Flash, a 748-billion-parameter model, on a Mac with 24 GB of RAM.**
 
-From-scratch C++20 / Objective-C++ / Metal 4 inference engine streaming 223–233 GB MoE GGUFs from SSD.
+MacSeek keeps the parts of the model in use in RAM and streams the rest from the SSD.
 
-[![Platform](https://img.shields.io/badge/platform-macOS%20·%2064GB%2B%20Macs-000000?logo=apple&logoColor=white)](#requirements)
-[![Metal 4](https://img.shields.io/badge/GPU-Metal%204-7b61ff)](#docs)
-[![API](https://img.shields.io/badge/API-OpenAI--compatible-10a37f)](#quick-start)
+[![CPU tests](https://github.com/Fusingchart/MacSeek/actions/workflows/cpu-tests.yml/badge.svg)](https://github.com/Fusingchart/MacSeek/actions/workflows/cpu-tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-
-<img src="assets/benchmark.svg" alt="MacSeek on DeepSeek-V4.1-Flash-1214 (64GB+ Macs): 499 tok/s prefill, 26.9 tok/s at 200K depth, up to 44.9 tok/s 0-ULP bit-exact speculative decode" width="860">
 
 </div>
 
-## Highlights (64GB+ Macs · DeepSeek-V4.1-Flash-1214 `UD-IQ1_S`)
+This is a fork of [arnavprabhu/MacSeek](https://github.com/arnavprabhu/MacSeek), which wrote the engine and targets Macs with 64 GB or more. This fork adds support for smaller Macs: automatic memory settings, a fix that makes larger caches pay off when RAM is tight, one-command setup, and measured results on 24 GB.
+
+## Speed on a 24 GB Mac
+
+MacBook Pro, M4 Pro, 24 GB, `UD-IQ1_S` weights, 1,205-token prompt, 1,000-token answer:
+
+| | Expert cache | tok/s |
+|---|---:|---:|
+| Original MacSeek, hand-tuned to fit | 3 GB | 5.1 |
+| This fork, default settings | 7 GB | 8.0 |
+
+A 3,000-token answer averaged 7.8 tok/s. At the same prompt settings, the text matches the original build exactly. The method, other cache sizes, and what did not help are in [docs/low-ram.md](docs/low-ram.md). Sizes between 24 GB and 64 GB should work but are untested.
+
+## Requirements
+
+- Apple silicon Mac with 24 GB of RAM or more and macOS 26 or later
+- About 245 GB of free space on the internal SSD
+- Xcode Command Line Tools, CMake 3.26 or later, and the Hugging Face CLI:
+
+```sh
+xcode-select --install
+brew install cmake ninja hf
+```
+
+## Quick start
+
+```sh
+git clone https://github.com/Fusingchart/MacSeek.git && cd MacSeek
+tools/setup.sh       # checks your Mac, builds, downloads 233 GB, verifies it
+tools/serve.sh       # chat page and OpenAI-compatible API at http://127.0.0.1:8080
+```
+
+Or double-click `MacSeek.command` in Finder to start it and open the chat page.
+
+- To keep the model somewhere else, run `tools/setup.sh --model-dir /path/to/folder`.
+- If the download stops, rerun `tools/setup.sh`. It continues where it left off.
+- If you already have the model, set `MACSEEK_MODEL_DIR` to the folder with the `.gguf` files.
+- To leave more memory for other apps, run `MACSEEK_ARENA_GB=6 tools/serve.sh`.
+
+Only one copy of the model can run at a time.
+
+## Speed on 64 GB Macs
+
+Measured by the original project with `UD-IQ1_S` weights. Not re-measured in this fork.
 
 | Metric | Result |
 |---|---:|
@@ -28,34 +67,9 @@ From-scratch C++20 / Objective-C++ / Metal 4 inference engine streaming 223–23
 - **Streams MoE experts from internal SSD** while keeping dense weights + hot expert arena resident on GPU (zero swap growth).
 - **Native Metal 4 kernels** across all GGUF quantizations, built-in 0-ULP speculative decoding, external/in-GGUF Engram, optional `mmproj` vision, state snapshots, and an OpenAI-compatible server + web chat UI.
 
-## Requirements
-
-- **64GB+ Macs** running **macOS 26+** (Metal 4) with a fast internal SSD and ~240 GB free disk
-- Xcode Command Line Tools, CMake ≥ 3.26, Ninja (`brew install cmake ninja ccache`)
-
-## Quick start
-
-```sh
-# 0. Check macOS 26+, 64GB+ RAM, build tools, and free disk space (~245 GB)
-git clone https://github.com/arnavprabhu/MacSeek.git && cd MacSeek
-tools/preflight.sh
-
-# 1. Download DeepSeek-V4.1-Flash-1214 (233 GB, 5 splits; auto-discovered from HF cache or ~/.omlx/models)
-pip install -U huggingface_hub
-hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --include "UD-IQ1_S/*.gguf"
-
-# 2. Build & test (or download a prebuilt tarball from GitHub Releases)
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
-(cd build && ctest)
-
-# 3. Start OpenAI-compatible server + web UI (http://127.0.0.1:8080)
-tools/serve.sh
-```
-
-Point to a custom model folder with `export MACSEEK_MODEL_DIR="/path/to/splits"` (check with `python3 tools/model_path.py`). Only one process should load the model at a time (`tools/modellock.sh`). For CPU-only builds/tests on Linux, configure with `-DMACSEEK_BUILD_METAL=OFF` and run `ctest -L cpu`.
-
 ## Docs
 
+- [docs/low-ram.md](docs/low-ram.md) — running on Macs with less than 64 GB of RAM
 - [SPEC.md](SPEC.md) — architecture, forward pass, memory plan, correctness gates
 - [docs/serve.md](docs/serve.md) — HTTP/SSE API, vision (`--mmproj`), web chat UI, security flags
 - [docs/speculative.md](docs/speculative.md) — 0-ULP bit-exact speculative decoding (`MACSEEK_SPEC=8`)
@@ -66,4 +80,4 @@ Point to a custom model folder with `export MACSEEK_MODEL_DIR="/path/to/splits"`
 
 ## License
 
-[MIT](LICENSE) — built on [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai), Unsloth's `UD-IQ1_S` quant, and [llama.cpp](https://github.com/ggml-org/llama.cpp) as correctness oracle/baseline.
+[MIT](LICENSE). The engine is by [Arnav Prabhu and the MacSeek contributors](https://github.com/arnavprabhu/MacSeek). Built on [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai), Unsloth's `UD-IQ1_S` quant, and [llama.cpp](https://github.com/ggml-org/llama.cpp) as correctness oracle/baseline.
