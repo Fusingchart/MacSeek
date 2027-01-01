@@ -67,7 +67,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_LOW_RAM` | auto (on below 64 GB) | `src/store/memguard.cpp` | Startup profile for Macs with less than 64 GB of RAM: sets defaults for `MACSEEK_ARENA_GB`, `MACSEEK_CHUNK`, `MACSEEK_MOE_GROUP` and `MACSEEK_MAX_POS` from installed RAM, and turns speculative decoding off (`MACSEEK_SPEC=0`). Variables you set yourself win. `0` = off, `1` = force on. |
+| `MACSEEK_LOW_RAM` | auto (on below 64 GB) | `src/store/memguard.cpp` | Startup profile for Macs with less than 64 GB of RAM: sets defaults for `MACSEEK_ARENA_GB`, `MACSEEK_CHUNK`, `MACSEEK_MOE_GROUP` and `MACSEEK_MAX_POS` from installed RAM, turns speculative decoding off (`MACSEEK_SPEC=0`), and ages cache counts faster (`MACSEEK_LFU_PERIOD=12000`). Variables you set yourself win. `0` = off, `1` = force on. |
 | `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing). |
 | `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
 | `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
@@ -85,7 +85,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ROUTING_STATS` | `""` | `src/store/experts.mm` | Path to routing statistics file used by the `static` policy and class sizing. |
 | `MACSEEK_LFU_SAMPLE` | `64` | `src/store/experts.mm` | Random candidate sample count for LFU victim selection (`0` = exact scan). |
 | `MACSEEK_LFU_DECAY` | `0.5` | `src/store/experts.mm` | Aging multiplier applied to LFU counts every `MACSEEK_LFU_PERIOD` demand accesses. |
-| `MACSEEK_LFU_PERIOD` | `262144` | `src/store/experts.mm` | Number of demand accesses between LFU aging passes. |
+| `MACSEEK_LFU_PERIOD` | `262144` (`12000` with the low-RAM profile) | `src/store/experts.mm` | Number of demand accesses between LFU aging passes. |
 | `MACSEEK_LFU_COST_ALPHA` | `0.0` | `src/model/ds41.mm` | Stall-weighted per-layer LFU cost weight (`0.0` = uniform). |
 | `MACSEEK_RING_SLOTS` | `0` | `src/store/experts.mm` | Number of bulk-stream staging ring slots (`0` disables `stream()`). |
 | `MACSEEK_IO_THREADS` | `8` | `src/store/experts.mm` | Number of `pread` worker threads in the expert `IoPool`. |

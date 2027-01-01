@@ -460,7 +460,8 @@ void test_low_ram_profile() {
 
 void test_low_ram_env_precedence() {
   const char* vars[] = {"MACSEEK_LOW_RAM",  "MACSEEK_ARENA_GB", "MACSEEK_CHUNK",
-                        "MACSEEK_MOE_GROUP", "MACSEEK_MAX_POS",  "MACSEEK_SPEC"};
+                        "MACSEEK_MOE_GROUP", "MACSEEK_MAX_POS",  "MACSEEK_SPEC",
+                        "MACSEEK_LFU_PERIOD"};
   auto clear = [&] { for (const char* v : vars) unsetenv(v); };
 
   clear();
