@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION=""
 BUILD_DIR="$REPO_ROOT/build"
 OUT_DIR="$REPO_ROOT/dist"
+APPLE_MCPU="${MACSEEK_APPLE_MCPU:-apple-m1}"
 SKIP_BUILD=0
 
 usage() {
@@ -20,6 +21,7 @@ Options:
   --version TAG       Release version label (default: git describe --tags --always)
   --build-dir DIR     CMake build directory (default: <repo>/build)
   --out-dir DIR       Output directory for release artifacts (default: <repo>/dist)
+  --mcpu CPU          Apple Silicon -mcpu target (default: apple-m1 for portable releases)
   --skip-build        Reuse existing build artifacts in --build-dir
   -h, --help          Show this help message
 EOF
@@ -40,6 +42,11 @@ while [ $# -gt 0 ]; do
     --out-dir)
       [ $# -ge 2 ] || { echo "error: --out-dir requires a path" >&2; exit 2; }
       OUT_DIR="$2"
+      shift 2
+      ;;
+    --mcpu)
+      [ $# -ge 2 ] || { echo "error: --mcpu requires a CPU target" >&2; exit 2; }
+      APPLE_MCPU="$2"
       shift 2
       ;;
     --skip-build)
@@ -77,7 +84,7 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release)
+  CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release "-DMACSEEK_APPLE_MCPU=${APPLE_MCPU}")
   if [ ! -f "$BUILD_DIR/CMakeCache.txt" ] && command -v ninja >/dev/null 2>&1; then
     CMAKE_ARGS+=(-G Ninja)
   fi

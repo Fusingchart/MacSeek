@@ -97,7 +97,7 @@ jobs:
 
       - name: Build all targets and run Metal GPU test suite
         run: |
-          cmake -S . -B build-release -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-release -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release -DMACSEEK_APPLE_MCPU=apple-m1
           cmake --build build-release --parallel
           ctest --test-dir build-release -L metal_gpu --no-tests=error --output-on-failure
 
